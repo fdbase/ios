@@ -1,0 +1,616 @@
+import FDBCore
+import Foundation
+
+/// Immutable runtime snapshot published by ``VoiceCaptureEngine`` for UI binding and testing.
+public struct VoiceCaptureSnapshot: Sendable, Equatable, Hashable {
+    public let state: CaptureSessionLifecycleState
+    public let localSessionID: String?
+    public let remoteSessionID: String?
+    public let elapsedMs: Int64
+    public let sealedSegmentCount: Int
+    public let pendingUploadCount: Int
+    public let currentRoute: AudioRouteDescriptor
+    public let routeHistory: [AudioRouteTransition]
+    public let interruptionCount: Int
+    public let isVoiceDetected: Bool
+    public let voiceProcessingCapabilities: VoiceProcessingCapabilities
+    public let lastError: HumanError?
+
+    public init(
+        state: CaptureSessionLifecycleState = .idle,
+        localSessionID: String? = nil,
+        remoteSessionID: String? = nil,
+        elapsedMs: Int64 = 0,
+        sealedSegmentCount: Int = 0,
+        pendingUploadCount: Int = 0,
+        currentRoute: AudioRouteDescriptor = .builtInDefault,
+        routeHistory: [AudioRouteTransition] = [],
+        interruptionCount: Int = 0,
+        isVoiceDetected: Bool = false,
+        voiceProcessingCapabilities: VoiceProcessingCapabilities = VoiceProcessingCapabilities(),
+        lastError: HumanError? = nil
+    ) {
+        self.state = state
+        self.localSessionID = localSessionID
+        self.remoteSessionID = remoteSessionID
+        self.elapsedMs = elapsedMs
+        self.sealedSegmentCount = sealedSegmentCount
+        self.pendingUploadCount = pendingUploadCount
+        self.currentRoute = currentRoute
+        self.routeHistory = routeHistory
+        self.interruptionCount = interruptionCount
+        self.isVoiceDetected = isVoiceDetected
+        self.voiceProcessingCapabilities = voiceProcessingCapabilities
+        self.lastError = lastError
+    }
+}
+
+/// Result returned when finalizing a capture session.
+public struct VoiceCaptureFinalizeResult: Sendable, Equatable, Hashable {
+    public let localSessionID: String
+    public let remoteSession: CaptureSessionDTO?
+    public let sealedSegments: [PersistedAudioSegment]
+    public let sessionAudioFingerprint: String
+    public let queueFlushSummary: SegmentQueueFlushSummary?
+    public let remainingPendingUploads: Int
+
+    public init(
+        localSessionID: String,
+        remoteSession: CaptureSessionDTO?,
+        sealedSegments: [PersistedAudioSegment],
+        sessionAudioFingerprint: String,
+        queueFlushSummary: SegmentQueueFlushSummary?,
+        remainingPendingUploads: Int
+    ) {
+        self.localSessionID = localSessionID
+        self.remoteSession = remoteSession
+        self.sealedSegments = sealedSegments
+        self.sessionAudioFingerprint = sessionAudioFingerprint
+        self.queueFlushSummary = queueFlushSummary
+        self.remainingPendingUploads = remainingPendingUploads
+    }
+}
+
+/// 6-Layer Pure-Native Anti-Interference Voice Capture Engine (ADR-0011 Step 2):
+/// 1. `AudioSessionConfiguring` + lifecycle state machine (`idle`/`recording`/`interrupted`/`reconnecting`/`finalizing`/`error`)
+/// 2. System interruption auto-seal & seamless resume without audio loss
+/// 3. Audio route hot-swap (Bluetooth / wired mic) with metadata logging & zero session reset
+/// 4. Hardware VoiceProcessingIO (AEC/AGC/NS) + pure-Swift lightweight VAD & `env32:v1` fingerprint
+/// 5. 30s–60s atomic rolling segment persistence + `SHA-256` + crash-safe offline upload retry queue
+/// 6. Step 2 control-plane sync (`capture-sessions`, `segments`, `finalize`) & explicit `promote` gate
+public actor VoiceCaptureEngine {
+    public let config: VoiceCaptureConfig
+
+    private let sessionConfigurator: any AudioSessionConfiguring
+    private let audioInput: any VoiceProcessingAudioInputProtocol
+    private let segmentStore: AtomicSegmentStore
+    private let uploadQueue: OfflineSegmentUploadQueue
+    private let syncClient: any CaptureSessionSyncClientProtocol
+    private let nowEpochMs: @Sendable () -> Int64
+    private let idGenerator: @Sendable () -> String
+
+    private var stateMachine = CaptureSessionStateMachine()
+    private var vad: LightweightVAD
+
+    private var activeEndpoint: ServerEndpoint?
+    private var activeSpaceID: String?
+    private var activeSpaceSlug: String?
+    private var activeDeviceID: String = "ios-device"
+    private var activeTitle: String?
+    private var localSessionID: String?
+    private var remoteSessionID: String?
+    private var sessionStartedAtISO: String?
+
+    private var currentRoute: AudioRouteDescriptor = .builtInDefault
+    private var routeHistory: [AudioRouteTransition] = []
+    private var voiceProcessingCapabilities = VoiceProcessingCapabilities()
+    private var interruptionCount: Int = 0
+    private var isVoiceDetected: Bool = false
+    private var lastError: HumanError?
+
+    private var activeSamplesBuffer: [Float] = []
+    private var activeSegmentStartMs: Int64 = 0
+    private var activeSegmentSpeechFrames: Int = 0
+    private var activeSegmentTotalFrames: Int = 0
+    private var totalCapturedSamples: Int64 = 0
+    private var nextSeqNo: Int = 1
+    private var sealedSegments: [PersistedAudioSegment] = []
+    /// Compact downsampled energy trace across the whole session for session-level `env32:v1`.
+    private var sessionEnergyEnvelopeSamples: [Float] = []
+
+    public init(
+        config: VoiceCaptureConfig = .production(),
+        sessionConfigurator: any AudioSessionConfiguring = AVAudioSessionAdapter(),
+        audioInput: any VoiceProcessingAudioInputProtocol = AVAudioEngineVoiceProcessingAdapter(),
+        segmentStore: AtomicSegmentStore? = nil,
+        uploadQueue: OfflineSegmentUploadQueue? = nil,
+        syncClient: any CaptureSessionSyncClientProtocol = CaptureSessionSyncClient(),
+        vadConfig: LightweightVADConfig = LightweightVADConfig(),
+        nowEpochMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+        idGenerator: @escaping @Sendable () -> String = { UUID().uuidString.lowercased() }
+    ) {
+        self.config = config
+        self.sessionConfigurator = sessionConfigurator
+        self.audioInput = audioInput
+        let resolvedBaseDir = AtomicSegmentStore.defaultBaseDirectory()
+        self.segmentStore = segmentStore ?? AtomicSegmentStore(baseDirectory: resolvedBaseDir)
+        self.uploadQueue = uploadQueue ?? OfflineSegmentUploadQueue(
+            directory: resolvedBaseDir,
+            baseRetryDelaySeconds: config.baseRetryDelaySeconds,
+            maxRetryDelaySeconds: config.maxRetryDelaySeconds,
+            maxAttempts: config.maxUploadAttempts
+        )
+        self.syncClient = syncClient
+        self.vad = LightweightVAD(config: vadConfig)
+        self.nowEpochMs = nowEpochMs
+        self.idGenerator = idGenerator
+    }
+
+    // MARK: - Layer 1: Session Lifecycle
+
+    /// Starts a new capture session. If the control plane is temporarily unreachable (offline),
+    /// recording STILL begins immediately and segments are persisted durably for deferred sync.
+    @discardableResult
+    public func startSession(
+        endpoint: ServerEndpoint?,
+        spaceID: String? = nil,
+        spaceSlug: String? = nil,
+        deviceID: String,
+        title: String? = nil
+    ) async throws -> VoiceCaptureSnapshot {
+        guard stateMachine.state == .idle || stateMachine.state == .error else {
+            throw CaptureStateTransitionError.invalidTransition(from: stateMachine.state, to: .recording)
+        }
+
+        let nowMs = nowEpochMs()
+        let audioConfig = AudioSessionConfiguration.from(config)
+
+        do {
+            let route = try await sessionConfigurator.configureAndActivate(audioConfig)
+            let caps = try await audioInput.startCapture(
+                sampleRate: config.sampleRate,
+                enableVoiceProcessing: config.enableVoiceProcessingIO,
+                mode: config.sessionMode
+            )
+
+            if stateMachine.state == .error {
+                try stateMachine.transition(to: .idle, reason: "reset_before_start", timestampMs: nowMs)
+            }
+            try stateMachine.transition(to: .recording, reason: "user_started", timestampMs: nowMs)
+
+            let newLocalID = "cap-\(idGenerator())"
+            let startedISO = Self.isoString(fromEpochMs: nowMs)
+
+            activeEndpoint = endpoint
+            activeSpaceID = spaceID
+            activeSpaceSlug = spaceSlug
+            activeDeviceID = deviceID
+            activeTitle = title
+            localSessionID = newLocalID
+            remoteSessionID = nil
+            sessionStartedAtISO = startedISO
+            currentRoute = route
+            routeHistory = []
+            voiceProcessingCapabilities = caps
+            interruptionCount = 0
+            isVoiceDetected = false
+            lastError = nil
+            activeSamplesBuffer = []
+            activeSegmentStartMs = 0
+            activeSegmentSpeechFrames = 0
+            activeSegmentTotalFrames = 0
+            totalCapturedSamples = 0
+            nextSeqNo = 1
+            sealedSegments = []
+            sessionEnergyEnvelopeSamples = []
+            vad.reset()
+
+            // Best-effort remote session registration (offline-first: failure never blocks recording).
+            if let endpoint {
+                let createReq = makeCreateSessionRequest(startedAtISO: startedISO)
+                if let remote = try? await syncClient.createCaptureSession(endpoint: endpoint, request: createReq),
+                   !remote.id.isEmpty {
+                    remoteSessionID = remote.id
+                }
+            }
+
+            return await snapshot()
+        } catch {
+            let human = HumanError.present(anyError: error)
+            lastError = human
+            _ = try? stateMachine.transition(to: .error, reason: "start_failed", timestampMs: nowMs)
+            throw error
+        }
+    }
+
+    /// Feeds incoming mono PCM float audio frames into VAD + rolling atomic segment buffer.
+    /// Automatically seals and enqueues an atomic segment whenever the rolling threshold is met.
+    @discardableResult
+    public func ingestAudioBuffer(_ samples: [Float]) async throws -> PersistedAudioSegment? {
+        guard stateMachine.state == .recording, !samples.isEmpty else {
+            return nil
+        }
+
+        let vadResult = vad.processFrame(samples)
+        isVoiceDetected = vadResult.isSpeech
+        activeSegmentTotalFrames += 1
+        if vadResult.isSpeech {
+            activeSegmentSpeechFrames += 1
+        }
+
+        activeSamplesBuffer.append(contentsOf: samples)
+        totalCapturedSamples += Int64(samples.count)
+        appendToSessionEnvelope(samples)
+
+        let targetSamplesPerSegment = max(1, Int(config.sampleRate * config.segmentDurationSeconds))
+        if activeSamplesBuffer.count >= targetSamplesPerSegment {
+            return try await sealCurrentSegment(reason: "rolling_window_reached")
+        }
+        return nil
+    }
+
+    // MARK: - Layer 2: System Interruption Anti-Loss
+
+    /// Handles phone call / Siri / system audio interruptions without dropping buffered audio.
+    @discardableResult
+    public func handleInterruption(_ event: AudioInterruptionEvent) async throws -> PersistedAudioSegment? {
+        let nowMs = nowEpochMs()
+        switch event {
+        case .began:
+            guard stateMachine.state == .recording || stateMachine.state == .reconnecting else {
+                return nil
+            }
+            interruptionCount += 1
+            // Immediately seal any buffered audio atomically to disk BEFORE suspending IO.
+            let sealed = try await sealCurrentSegment(reason: "system_interruption_began")
+            await audioInput.pauseCapture()
+            isVoiceDetected = false
+            try stateMachine.transition(to: .interrupted, reason: "interruption_began", timestampMs: nowMs)
+            return sealed
+
+        case let .ended(shouldResume):
+            guard stateMachine.state == .interrupted else {
+                return nil
+            }
+            guard shouldResume else {
+                // Keep session safely parked in `.interrupted` until user manually resumes or finalizes.
+                return nil
+            }
+            try await resumeAfterInterruption()
+            return nil
+        }
+    }
+
+    /// Explicitly resumes a previously interrupted session (also called on `.ended(shouldResume: true)`).
+    public func resumeAfterInterruption() async throws {
+        guard stateMachine.state == .interrupted else {
+            return
+        }
+        let nowMs = nowEpochMs()
+        try stateMachine.transition(to: .reconnecting, reason: "interruption_resuming", timestampMs: nowMs)
+        do {
+            let route = try await sessionConfigurator.configureAndActivate(AudioSessionConfiguration.from(config))
+            if route != currentRoute {
+                let transition = AudioRouteTransition(
+                    previousRoute: currentRoute,
+                    currentRoute: route,
+                    reason: .wakeFromSleep,
+                    timestampMs: nowMs
+                )
+                routeHistory.append(transition)
+                currentRoute = route
+                try await audioInput.rebindInputRoute(route)
+            }
+            try await audioInput.resumeCapture()
+            try stateMachine.transition(to: .recording, reason: "interruption_resumed", timestampMs: nowEpochMs())
+        } catch {
+            lastError = HumanError.present(anyError: error)
+            _ = try? stateMachine.transition(to: .error, reason: "resume_failed", timestampMs: nowEpochMs())
+            throw error
+        }
+    }
+
+    // MARK: - Layer 3: Audio Route Hot-Swap
+
+    /// Handles Bluetooth headset / wired microphone plug & unplug dynamically without terminating
+    /// the recording session or discarding buffered samples.
+    @discardableResult
+    public func handleRouteChange(
+        reason: AudioRouteChangeReason,
+        observedRoute: AudioRouteDescriptor? = nil
+    ) async throws -> AudioRouteTransition {
+        let nowMs = nowEpochMs()
+        let previous = currentRoute
+        let reboundRoute = try await sessionConfigurator.rebindPreferredInputRoute()
+        let resolvedRoute = observedRoute ?? reboundRoute
+
+        if stateMachine.state == .recording {
+            try stateMachine.transition(to: .reconnecting, reason: "route_change_\(reason.rawValue)", timestampMs: nowMs)
+            do {
+                try await audioInput.rebindInputRoute(resolvedRoute)
+                try stateMachine.transition(to: .recording, reason: "route_rebound", timestampMs: nowEpochMs())
+            } catch {
+                lastError = HumanError.present(anyError: error)
+                _ = try? stateMachine.transition(to: .error, reason: "route_rebind_failed", timestampMs: nowEpochMs())
+                throw error
+            }
+        } else {
+            try? await audioInput.rebindInputRoute(resolvedRoute)
+        }
+
+        currentRoute = resolvedRoute
+        let transition = AudioRouteTransition(
+            previousRoute: previous,
+            currentRoute: resolvedRoute,
+            reason: reason,
+            timestampMs: nowMs
+        )
+        routeHistory.append(transition)
+        return transition
+    }
+
+    // MARK: - Layer 5 & Layer 6: Offline Flush, Finalize & Explicit Promotion
+
+    /// Flushes pending offline segments to the control plane, registering the remote session first
+    /// if capture began while offline.
+    public func flushPendingUploads(endpoint overrideEndpoint: ServerEndpoint? = nil) async throws -> SegmentQueueFlushSummary {
+        guard let endpoint = overrideEndpoint ?? activeEndpoint else {
+            let remaining = await uploadQueue.pendingCount()
+            return SegmentQueueFlushSummary(
+                uploadedCount: 0,
+                deduplicatedCount: 0,
+                deferredCount: remaining,
+                failedCount: 0,
+                remainingCount: remaining
+            )
+        }
+
+        if let localSessionID, remoteSessionID == nil {
+            let startedISO = sessionStartedAtISO ?? Self.isoString(fromEpochMs: nowEpochMs())
+            let created = try await syncClient.createCaptureSession(
+                endpoint: endpoint,
+                request: makeCreateSessionRequest(startedAtISO: startedISO)
+            )
+            if !created.id.isEmpty {
+                remoteSessionID = created.id
+                try await uploadQueue.attachRemoteSessionID(created.id, forLocalSessionID: localSessionID)
+            }
+        }
+
+        let currentRemoteID = remoteSessionID
+        let createReq = makeCreateSessionRequest(startedAtISO: sessionStartedAtISO ?? Self.isoString(fromEpochMs: nowEpochMs()))
+        let syncClientRef = syncClient
+
+        return try await uploadQueue.flush(
+            endpoint: endpoint,
+            syncClient: syncClientRef,
+            segmentStore: segmentStore,
+            resolveRemoteSessionID: { _ in
+                if let currentRemoteID, !currentRemoteID.isEmpty {
+                    return currentRemoteID
+                }
+                let remote = try await syncClientRef.createCaptureSession(endpoint: endpoint, request: createReq)
+                return remote.id
+            }
+        )
+    }
+
+    /// Seals any remaining buffered audio, flushes pending segments, calls `POST .../finalize`,
+    /// deactivates the audio session, and transitions cleanly back to `.idle`.
+    public func finalizeSession(
+        title: String? = nil,
+        summary: String? = nil,
+        autoTranscribe: Bool? = true
+    ) async throws -> VoiceCaptureFinalizeResult {
+        guard stateMachine.state == .recording
+            || stateMachine.state == .interrupted
+            || stateMachine.state == .reconnecting else {
+            throw CaptureStateTransitionError.invalidTransition(from: stateMachine.state, to: .finalizing)
+        }
+
+        let nowMs = nowEpochMs()
+        try stateMachine.transition(to: .finalizing, reason: "user_finalized", timestampMs: nowMs)
+
+        await audioInput.stopCapture()
+        isVoiceDetected = false
+
+        // Seal final tail buffer if non-empty.
+        _ = try await sealCurrentSegment(reason: "session_finalizing")
+
+        let finishedLocalID = localSessionID ?? "cap-unknown"
+        let sessionFingerprint = computeSessionFingerprint()
+        let totalDurationMs = currentElapsedMs()
+
+        var flushSummary: SegmentQueueFlushSummary?
+        var remoteFinalized: CaptureSessionDTO?
+
+        if let endpoint = activeEndpoint {
+            flushSummary = try? await flushPendingUploads(endpoint: endpoint)
+            if let remoteID = remoteSessionID, !remoteID.isEmpty {
+                let finalizeReq = FinalizeCaptureSessionRequest(
+                    endedAt: Self.isoString(fromEpochMs: nowEpochMs()),
+                    audioFingerprint: sessionFingerprint,
+                    qualityScore: computeQualityScore(),
+                    totalSegments: sealedSegments.count,
+                    totalDurationMs: totalDurationMs,
+                    title: title ?? activeTitle,
+                    summary: summary,
+                    autoTranscribe: autoTranscribe,
+                    metadata: buildSessionMetadata()
+                )
+                remoteFinalized = try? await syncClient.finalizeCaptureSession(
+                    endpoint: endpoint,
+                    sessionID: remoteID,
+                    request: finalizeReq
+                )
+            }
+        }
+
+        try? await sessionConfigurator.deactivate()
+        try stateMachine.transition(to: .idle, reason: "finalized", timestampMs: nowEpochMs())
+
+        let resultSegments = sealedSegments
+        let remainingPending = await uploadQueue.pendingCount()
+        return VoiceCaptureFinalizeResult(
+            localSessionID: finishedLocalID,
+            remoteSession: remoteFinalized,
+            sealedSegments: resultSegments,
+            sessionAudioFingerprint: sessionFingerprint,
+            queueFlushSummary: flushSummary,
+            remainingPendingUploads: remainingPending
+        )
+    }
+
+    /// Explicit user-confirmed promotion from personal space to a team space.
+    /// Never called automatically on finalize.
+    public func promoteMeeting(
+        endpoint: ServerEndpoint,
+        meetingID: String,
+        request: PromoteMeetingRequest
+    ) async throws -> PromotedMeetingDTO {
+        try await syncClient.promoteMeeting(endpoint: endpoint, meetingID: meetingID, request: request)
+    }
+
+    // MARK: - Observability & Snapshots
+
+    public func snapshot() async -> VoiceCaptureSnapshot {
+        let pending = await uploadQueue.pendingCount()
+        return VoiceCaptureSnapshot(
+            state: stateMachine.state,
+            localSessionID: localSessionID,
+            remoteSessionID: remoteSessionID,
+            elapsedMs: currentElapsedMs(),
+            sealedSegmentCount: sealedSegments.count,
+            pendingUploadCount: pending,
+            currentRoute: currentRoute,
+            routeHistory: routeHistory,
+            interruptionCount: interruptionCount,
+            isVoiceDetected: isVoiceDetected,
+            voiceProcessingCapabilities: voiceProcessingCapabilities,
+            lastError: lastError
+        )
+    }
+
+    public func stateHistory() -> [CaptureStateTransitionRecord] {
+        stateMachine.history
+    }
+
+    public func currentSealedSegments() -> [PersistedAudioSegment] {
+        sealedSegments
+    }
+
+    // MARK: - Private Helpers
+
+    @discardableResult
+    private func sealCurrentSegment(reason: String) async throws -> PersistedAudioSegment? {
+        guard !activeSamplesBuffer.isEmpty, let localSessionID else {
+            return nil
+        }
+
+        let samplesToSeal = activeSamplesBuffer
+        activeSamplesBuffer = []
+
+        let startMs = activeSegmentStartMs
+        let durationMs = Int64((Double(samplesToSeal.count) / config.sampleRate) * 1000.0)
+        let endMs = startMs + max(1, durationMs)
+        let speechRatio = activeSegmentTotalFrames > 0
+            ? Double(activeSegmentSpeechFrames) / Double(activeSegmentTotalFrames)
+            : LightweightVAD.speechRatio(in: samplesToSeal)
+
+        let seqNo = nextSeqNo
+        nextSeqNo += 1
+        activeSegmentStartMs = endMs
+        activeSegmentSpeechFrames = 0
+        activeSegmentTotalFrames = 0
+
+        let persisted = try await segmentStore.persistSegment(
+            localSessionID: localSessionID,
+            seqNo: seqNo,
+            startMs: startMs,
+            endMs: endMs,
+            samples: samplesToSeal,
+            sampleRate: config.sampleRate,
+            route: currentRoute,
+            speechRatio: speechRatio
+        )
+        sealedSegments.append(persisted)
+        try await uploadQueue.enqueue(persisted, remoteSessionID: remoteSessionID)
+        return persisted
+    }
+
+    private func currentElapsedMs() -> Int64 {
+        guard config.sampleRate > 0 else { return 0 }
+        return Int64((Double(totalCapturedSamples) / config.sampleRate) * 1000.0)
+    }
+
+    private func appendToSessionEnvelope(_ samples: [Float]) {
+        // Store compact 160-sample (~10ms @ 16kHz) RMS summaries so multi-hour sessions stay tiny in RAM.
+        let stride = max(1, Int(config.sampleRate * 0.01))
+        var idx = 0
+        while idx < samples.count {
+            let end = min(idx + stride, samples.count)
+            var sumSq: Double = 0.0
+            for i in idx..<end {
+                let s = samples[i].isFinite ? Double(samples[i]) : 0.0
+                sumSq += s * s
+            }
+            let rms = Float(Foundation.sqrt(sumSq / Double(end - idx)))
+            sessionEnergyEnvelopeSamples.append(rms)
+            idx = end
+        }
+    }
+
+    private func computeSessionFingerprint() -> String {
+        if sealedSegments.count == 1, let only = sealedSegments.first {
+            return only.audioFingerprint
+        }
+        return AudioFingerprint.computeEnv32V1(samples: sessionEnergyEnvelopeSamples)
+    }
+
+    private func computeQualityScore() -> Double {
+        var score = 80.0
+        if voiceProcessingCapabilities.hardwareAECEnabled {
+            score += 5.0
+        }
+        if currentRoute.kind == .wiredHeadset || currentRoute.kind == .usbAudio {
+            score += 5.0
+        } else if currentRoute.kind == .bluetoothHFP {
+            score -= 5.0
+        }
+        score -= Double(min(interruptionCount * 3, 15))
+        return min(100.0, max(10.0, score))
+    }
+
+    private func makeCreateSessionRequest(startedAtISO: String) -> CreateCaptureSessionRequest {
+        CreateCaptureSessionRequest(
+            spaceID: activeSpaceID,
+            spaceSlug: activeSpaceSlug,
+            deviceID: activeDeviceID,
+            sourceType: .mobileIOS,
+            channelLayout: config.channelCount == 1 ? .mono : .stereo,
+            startedAt: startedAtISO,
+            qualityScore: computeQualityScore(),
+            title: activeTitle,
+            metadata: buildSessionMetadata()
+        )
+    }
+
+    private func buildSessionMetadata() -> [String: AnyJSONValue] {
+        [
+            "route_kind": .string(currentRoute.kind.rawValue),
+            "route_name": .string(currentRoute.name),
+            "route_changes": .int(Int64(routeHistory.count)),
+            "interruptions": .int(Int64(interruptionCount)),
+            "hardware_aec": .bool(voiceProcessingCapabilities.hardwareAECEnabled),
+            "hardware_agc": .bool(voiceProcessingCapabilities.hardwareAGCEnabled),
+            "hardware_ns": .bool(voiceProcessingCapabilities.hardwareNSEnabled),
+            "audio_mode": .string(config.sessionMode.rawValue),
+        ]
+    }
+
+    private static func isoString(fromEpochMs epochMs: Int64) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: Date(timeIntervalSince1970: Double(epochMs) / 1000.0))
+    }
+}

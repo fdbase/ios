@@ -3,6 +3,7 @@ import FDBDiagnostics
 import FDBNetworking
 import FDBPersistence
 import FDBSecurity
+import FDBVoiceCapture
 import Foundation
 #if canImport(UIKit)
 import UIKit
@@ -69,6 +70,8 @@ public final class AppContainer {
     public let diagnosticsStore: DiagnosticsStore
     public let crashObserver: MetricKitCrashObserver
     public let diagnosticsService: any DiagnosticsServiceProtocol
+    public let captureSyncClient: any CaptureSessionSyncClientProtocol
+    public let voiceCaptureEngine: VoiceCaptureEngine
     public let clientVersion: String
     public let allowLoopbackHTTP: Bool
     public let deviceName: String
@@ -87,6 +90,8 @@ public final class AppContainer {
         diagnosticsStore: DiagnosticsStore? = nil,
         crashObserver: MetricKitCrashObserver? = nil,
         diagnosticsService: (any DiagnosticsServiceProtocol)? = nil,
+        captureSyncClient: (any CaptureSessionSyncClientProtocol)? = nil,
+        voiceCaptureEngine: VoiceCaptureEngine? = nil,
         clientVersion: String = "0.1.0",
         allowLoopbackHTTP: Bool = AppContainer.defaultAllowLoopbackHTTP,
         deviceName: String? = nil
@@ -110,6 +115,14 @@ public final class AppContainer {
         self.diagnosticsService = diagnosticsService ?? DiagnosticsClient(
             store: resolvedDiagnosticsStore,
             appVersion: clientVersion
+        )
+        let resolvedCaptureSyncClient = captureSyncClient ?? CaptureSessionSyncClient(
+            credentialVault: credentialVault
+        )
+        self.captureSyncClient = resolvedCaptureSyncClient
+        self.voiceCaptureEngine = voiceCaptureEngine ?? VoiceCaptureEngine(
+            config: .production(),
+            syncClient: resolvedCaptureSyncClient
         )
         self.clientVersion = clientVersion
         self.allowLoopbackHTTP = allowLoopbackHTTP
