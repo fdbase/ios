@@ -240,4 +240,114 @@ struct VoiceCaptureBridgeTests {
         #expect(await mockInputA.isCapturing == false)
         #expect(FileManager.default.fileExists(atPath: dirA.path) == false)
     }
+
+    @Test("Actor reentrancy: abortAndPurgeStorage during suspended startSession and concurrent ingestAudioBuffer leaves zero files")
+    func reentrantAbortDuringStartAndSealLeavesZeroFiles() async throws {
+        actor GatedStartAudioInput: VoiceProcessingAudioInputProtocol {
+            private(set) var isCapturing = false
+            private(set) var stopCount = 0
+            private var startEnteredContinuation: CheckedContinuation<Void, Never>?
+            private var releaseStartContinuation: CheckedContinuation<Void, Never>?
+            private var startEntered = false
+            private var releaseRequested = false
+
+            func waitUntilStartEntered() async {
+                if startEntered { return }
+                await withCheckedContinuation { cont in
+                    startEnteredContinuation = cont
+                }
+            }
+
+            func releaseStart() {
+                releaseRequested = true
+                releaseStartContinuation?.resume()
+                releaseStartContinuation = nil
+            }
+
+            func startCapture(
+                sampleRate: Double,
+                enableVoiceProcessing: Bool,
+                mode: AudioSessionModeChoice
+            ) async throws -> VoiceProcessingCapabilities {
+                startEntered = true
+                startEnteredContinuation?.resume()
+                startEnteredContinuation = nil
+                if !releaseRequested {
+                    await withCheckedContinuation { cont in
+                        releaseStartContinuation = cont
+                    }
+                }
+                isCapturing = true
+                return VoiceProcessingCapabilities(hardwareAECEnabled: true)
+            }
+
+            func pauseCapture() async {}
+            func resumeCapture() async throws {}
+            func rebindInputRoute(_ route: AudioRouteDescriptor) async throws {}
+
+            func stopCapture() async {
+                isCapturing = false
+                stopCount += 1
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fdbase_reentrancy_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Case 1: abortCapture while startSession is suspended inside audioInput.startCapture()
+        let gatedInput = GatedStartAudioInput()
+        let gatedSession = TestMockAudioSession()
+        let startRaceEngine = VoiceCaptureEngine(
+            config: VoiceCaptureConfig(sampleRate: 16_000, segmentDurationSeconds: 1.0),
+            sessionConfigurator: gatedSession,
+            audioInput: gatedInput,
+            segmentStore: AtomicSegmentStore(baseDirectory: tempDir.appendingPathComponent("start_race", isDirectory: true)),
+            uploadQueue: OfflineSegmentUploadQueue(directory: tempDir.appendingPathComponent("start_race", isDirectory: true))
+        )
+
+        let startTask = Task {
+            try await startRaceEngine.startSession(endpoint: nil, deviceID: "ios-start-race")
+        }
+        await gatedInput.waitUntilStartEntered()
+        let abortTask = Task {
+            await startRaceEngine.abortAndPurgeStorage(reason: "logout_during_start")
+        }
+        await Task.yield()
+        await gatedInput.releaseStart()
+        _ = try await startTask.value
+        await abortTask.value
+
+        #expect(await startRaceEngine.snapshot().state == .idle)
+        #expect(await gatedInput.isCapturing == false)
+        #expect(await gatedInput.stopCount >= 1)
+
+        // Case 2: concurrent ingestAudioBuffer (sealing WAV + enqueue) racing with abortAndPurgeStorage
+        let sealDir = tempDir.appendingPathComponent("seal_race", isDirectory: true)
+        let sealInput = TestMockAudioInput()
+        let sealEngine = VoiceCaptureEngine(
+            config: VoiceCaptureConfig(sampleRate: 16_000, segmentDurationSeconds: 1.0),
+            sessionConfigurator: TestMockAudioSession(),
+            audioInput: sealInput,
+            segmentStore: AtomicSegmentStore(baseDirectory: sealDir),
+            uploadQueue: OfflineSegmentUploadQueue(directory: sealDir)
+        )
+        let frame = [Float](repeating: 0.3, count: 16_000)
+
+        for _ in 0..<8 {
+            _ = try await sealEngine.startSession(endpoint: nil, deviceID: "ios-seal-race")
+            async let ingest1 = sealEngine.ingestAudioBuffer(frame)
+            async let ingest2 = sealEngine.ingestAudioBuffer(frame)
+            async let purge: Void = sealEngine.abortAndPurgeStorage(reason: "logout_during_seal")
+            _ = try? await ingest1
+            _ = try? await ingest2
+            _ = await purge
+
+            let snap = await sealEngine.snapshot()
+            #expect(snap.state == .idle)
+            #expect(snap.pendingUploadCount == 0)
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: sealDir.path)) ?? []
+            #expect(files.isEmpty, "Expected zero leftover WAV/manifest files after reentrant abortAndPurgeStorage, found \(files)")
+        }
+    }
 }
