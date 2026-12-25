@@ -1,0 +1,589 @@
+import FDBCore
+import FDBNetworking
+import FDBSecurity
+import Foundation
+import os
+import Testing
+
+@Suite("URLSessionFDBAPIClient")
+struct URLSessionFDBAPIClientTests {
+    private static func makeHarness(
+        unauthorizedHandler: @escaping UnauthorizedCoordinator.Handler = { _ in false },
+        handler: @escaping StubURLProtocol.Handler
+    ) -> (
+        host: String,
+        baseURL: String,
+        endpoint: ServerEndpoint,
+        vault: KeychainStore,
+        pinningDelegate: SPKIPinningDelegate,
+        client: URLSessionFDBAPIClient
+    ) {
+        let host = "api-\(UUID().uuidString.lowercased()).fdbase.test"
+        let baseURL = "https://\(host)"
+        let endpoint = ServerEndpoint(serverID: "srv-\(host)", baseURL: baseURL)
+        StubURLProtocol.register(host: host, handler: handler)
+
+        let vault = KeychainStore(backend: InMemoryKeychainBackend())
+        let pinningDelegate = SPKIPinningDelegate(credentialVault: vault)
+        let session = StubURLProtocol.makeSession(delegate: pinningDelegate)
+        let client = URLSessionFDBAPIClient(
+            session: session,
+            credentialVault: vault,
+            pinningDelegate: pinningDelegate,
+            unauthorizedCoordinator: UnauthorizedCoordinator(handler: unauthorizedHandler)
+        )
+        return (host, baseURL, endpoint, vault, pinningDelegate, client)
+    }
+
+    @Test("Capabilities supports ETag 304 Not Modified, explicit User-Agent, and VersionSkewEvaluator")
+    func capabilitiesETag304AndVersionSkew() async throws {
+        let capturedRequests = OSAllocatedUnfairLock<[CapturedHTTPRequest]>(initialState: [])
+        let h = Self.makeHarness { req in
+            capturedRequests.withLock { $0.append(req) }
+            if req.header("If-None-Match") == "\"caps-v1\"" {
+                return StubHTTPResponse(statusCode: 304, headers: ["ETag": "\"caps-v1\""])
+            }
+            return StubHTTPResponse(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json", "ETag": "\"caps-v1\""],
+                json: """
+                {
+                  "server_version": "0.9.0",
+                  "api_version": "v1",
+                  "min_mobile_version": "0.2.0",
+                  "hard_block_below": "0.1.0",
+                  "password_login_enabled": true,
+                  "oidc_enabled": true,
+                  "features": ["capabilities", "sessions", "pair_codes"]
+                }
+                """
+            )
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        let first = try await h.client.fetchCapabilities(baseURL: h.baseURL, ifNoneMatch: nil)
+        #expect(first.notModified == false)
+        #expect(first.etag == "\"caps-v1\"")
+        #expect(first.value?.serverVersion == "0.9.0")
+        #expect(first.value?.oidcEnabled == true)
+
+        let second = try await h.client.fetchCapabilities(baseURL: h.baseURL, ifNoneMatch: first.etag)
+        #expect(second.notModified == true)
+        #expect(second.value == nil)
+        #expect(second.etag == "\"caps-v1\"")
+
+        let reqs = capturedRequests.withLock { $0 }
+        #expect(reqs.count == 2)
+        #expect(reqs[0].header("User-Agent") == URLSessionFDBAPIClient.defaultUserAgent)
+        #expect(reqs[1].header("If-None-Match") == "\"caps-v1\"")
+
+        // VersionSkewEvaluator integration
+        let caps = try #require(first.value)
+        #expect(try h.client.evaluateVersionSkew(clientVersion: "0.2.0", capabilities: caps) == .compatible)
+        #expect(
+            try h.client.evaluateVersionSkew(clientVersion: "0.1.5", capabilities: caps)
+                == .warn(clientVersion: "0.1.5", recommendedMinVersion: "0.2.0")
+        )
+        #expect(throws: FDBAppError.versionHardBlocked(clientVersion: "0.0.9", requiredVersion: "0.1.0")) {
+            _ = try h.client.evaluateVersionSkew(clientVersion: "0.0.9", capabilities: caps)
+        }
+    }
+
+    @Test("Shell bootstrap automatically falls back in parallel when /shell/bootstrap returns 404")
+    func shellBootstrap404Fallback() async throws {
+        let hitPaths = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+        let h = Self.makeHarness { req in
+            let path = req.url.path
+            hitPaths.withLock { _ = $0.insert(path) }
+            switch path {
+            case "/api/v1/shell/bootstrap":
+                return StubHTTPResponse(statusCode: 404, json: #"{"status":404,"title":"Not Found"}"#)
+            case "/api/v1/brand":
+                return StubHTTPResponse(statusCode: 200, json: #"{"brandName":"Acme Ops","brandNameZh":"星核"}"#)
+            case "/api/v1/auth/me":
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"user":{"id":"u1","username":"alice","display_name":"Alice"},"auth_method":"bearer"}"#
+                )
+            case "/api/v1/spaces":
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"items":[{"id":"sp1","slug":"engineering","name":"Engineering"}]}"#
+                )
+            case "/api/v1/approvals/count":
+                return StubHTTPResponse(statusCode: 200, json: #"{"count":3,"pending":3}"#)
+            case "/api/v1/extensions/ui-manifest":
+                return StubHTTPResponse(statusCode: 200, json: #"{"slots":[],"allowed_entry_origins":[]}"#)
+            default:
+                return StubHTTPResponse(statusCode: 404)
+            }
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        try await h.vault.saveBearerToken("fdb_boot_token", for: h.endpoint.serverID)
+        let res = try await h.client.fetchShellBootstrap(endpoint: h.endpoint, ifNoneMatch: nil)
+        let bootstrap = try #require(res.value)
+
+        #expect(bootstrap.brand.brandName == "Acme Ops")
+        #expect(bootstrap.me?.user.username == "alice")
+        #expect(bootstrap.spaces.map(\.slug) == ["engineering"])
+        #expect(bootstrap.pendingApprovalsCount == 3)
+
+        let paths = hitPaths.withLock { $0 }
+        #expect(paths.contains("/api/v1/shell/bootstrap"))
+        #expect(paths.contains("/api/v1/brand"))
+        #expect(paths.contains("/api/v1/auth/me"))
+        #expect(paths.contains("/api/v1/spaces"))
+        #expect(paths.contains("/api/v1/approvals/count"))
+        #expect(paths.contains("/api/v1/extensions/ui-manifest"))
+    }
+
+    @Test("Login captures Set-Cookie and session management/logout prefer Cookie over Bearer")
+    func loginSetCookieAndSessionCookiePreference() async throws {
+        let requests = OSAllocatedUnfairLock<[CapturedHTTPRequest]>(initialState: [])
+        let h = Self.makeHarness { req in
+            requests.withLock { $0.append(req) }
+            switch (req.method, req.url.path) {
+            case ("POST", "/api/v1/auth/login"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    headers: [
+                        "Content-Type": "application/json",
+                        "Set-Cookie": "fdbase_session=sess_cookie_live_42; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; HttpOnly; SameSite=Lax",
+                    ],
+                    json: """
+                    {
+                      "session_id": "sid_1",
+                      "desktop_token": "fdb_bearer_live_99",
+                      "user": {"id": "u1", "username": "dahuang", "display_name": "Dahuang"}
+                    }
+                    """
+                )
+            case ("GET", "/api/v1/auth/me"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"user":{"id":"u1","username":"dahuang","display_name":"Dahuang"},"auth_method":"bearer"}"#
+                )
+            case ("GET", "/api/v1/auth/sessions"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"sessions":[{"id":"sid_1","client_label":"iPhone 17","client_kind":"mobile","current":true}]}"#
+                )
+            case ("DELETE", "/api/v1/auth/sessions/sid_2"):
+                return StubHTTPResponse(statusCode: 200, json: #"{"deleted":true}"#)
+            case ("POST", "/api/v1/auth/sessions/revoke-others"):
+                return StubHTTPResponse(statusCode: 200, json: #"{"ok":true}"#)
+            case ("POST", "/api/v1/auth/logout"):
+                return StubHTTPResponse(statusCode: 200, json: #"{"ok":true}"#)
+            default:
+                return StubHTTPResponse(statusCode: 404)
+            }
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        let loginRes = try await h.client.login(
+            endpoint: h.endpoint,
+            request: LoginRequest(username: "dahuang", password: "secret", deviceName: "iPhone 17")
+        )
+        #expect(loginRes.desktopToken == "fdb_bearer_live_99")
+        #expect(loginRes.sessionCookie == "sess_cookie_live_42")
+
+        try await h.vault.saveCredentials(
+            ServerCredentials(bearerToken: loginRes.desktopToken, sessionCookie: loginRes.sessionCookie),
+            for: h.endpoint.serverID
+        )
+
+        _ = try await h.client.fetchAuthMe(endpoint: h.endpoint)
+        let sessions = try await h.client.listAuthSessions(endpoint: h.endpoint)
+        #expect(sessions.count == 1)
+        #expect(sessions[0].clientLabel == "iPhone 17")
+        #expect(sessions[0].current == true)
+        #expect(try await h.client.revokeAuthSession(endpoint: h.endpoint, sessionID: "sid_2") == true)
+        #expect(try await h.client.revokeOtherAuthSessions(endpoint: h.endpoint) == true)
+        #expect(try await h.client.logout(endpoint: h.endpoint) == true)
+
+        let captured = requests.withLock { $0 }
+        let meReq = try #require(captured.first { $0.url.path == "/api/v1/auth/me" })
+        #expect(meReq.header("Authorization") == "Bearer fdb_bearer_live_99")
+        #expect(meReq.header("Cookie") == nil)
+
+        for cookiePath in [
+            "/api/v1/auth/sessions",
+            "/api/v1/auth/sessions/sid_2",
+            "/api/v1/auth/sessions/revoke-others",
+            "/api/v1/auth/logout",
+        ] {
+            let req = try #require(captured.first { $0.url.path == cookiePath })
+            #expect(req.header("Cookie") == "fdbase_session=sess_cookie_live_42")
+            #expect(req.header("Authorization") == nil)
+        }
+    }
+
+    @Test("Pair-code preview and redeem default enroll_node=false and capture token + Set-Cookie")
+    func pairCodePreviewAndRedeem() async throws {
+        let redeemBody = OSAllocatedUnfairLock<String>(initialState: "")
+        let h = Self.makeHarness { req in
+            switch req.url.path {
+            case "/api/v1/auth/pair-codes/preview":
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: """
+                    {
+                      "org_name": "FDBase Labs",
+                      "origin": "https://fdbase.corp.example",
+                      "username": "alice",
+                      "display_name": "Alice",
+                      "expires_at": "2026-12-31T00:00:00Z"
+                    }
+                    """
+                )
+            case "/api/v1/auth/pair-codes/redeem":
+                redeemBody.withLock { $0 = req.bodyString }
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    headers: [
+                        "Content-Type": "application/json",
+                        "Set-Cookie": "fdbase_session=pair_sess_777; Path=/; HttpOnly",
+                    ],
+                    json: """
+                    {
+                      "desktop_token": "fdb_paired_888",
+                      "desktop_token_id": "tok_1",
+                      "desktop_token_scopes": ["read", "write"],
+                      "session_id": "sess_pair_1",
+                      "user": {"id": "u1", "username": "alice", "display_name": "Alice"}
+                    }
+                    """
+                )
+            default:
+                return StubHTTPResponse(statusCode: 404)
+            }
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        let preview = try await h.client.previewPairCode(baseURL: h.baseURL, code: "ONE_TIME_CODE")
+        #expect(preview.orgName == "FDBase Labs")
+        #expect(preview.username == "alice")
+
+        let redeem = try await h.client.redeemPairCode(
+            baseURL: h.baseURL,
+            request: PairCodeRedeemRequest(code: "ONE_TIME_CODE", deviceID: "dev-ios-1", deviceName: "iPhone 17")
+        )
+        #expect(redeem.result.desktopToken == "fdb_paired_888")
+        #expect(redeem.sessionCookie == "pair_sess_777")
+        #expect(redeemBody.withLock { $0 }.contains("\"enroll_node\":false"))
+    }
+
+    @Test("Huma 422 / RFC 9457 problem+json decodes into FDBAppError.problem and maps to HumanError")
+    func problemDetailAndHuma422Mapping() async throws {
+        let h = Self.makeHarness { _ in
+            StubHTTPResponse(
+                statusCode: 422,
+                headers: ["Content-Type": "application/problem+json"],
+                json: """
+                {
+                  "type": "about:blank",
+                  "code": "validation_failed",
+                  "status": 422,
+                  "title": "Unprocessable Entity",
+                  "detail": "validation failed",
+                  "request_id": "req_422_xyz",
+                  "errors": [
+                    {"location": "body.title", "message": "expected length >= 1", "value": ""}
+                  ]
+                }
+                """
+            )
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        do {
+            _ = try await h.client.createConversation(
+                endpoint: h.endpoint,
+                request: CreateConversationRequest(title: "")
+            )
+            Issue.record("Expected 422 problem error")
+        } catch let appError as FDBAppError {
+            if case let .problem(problem) = appError {
+                #expect(problem.status == 422)
+                #expect(problem.code == "validation_failed")
+                #expect(problem.requestID == "req_422_xyz")
+                #expect(problem.errors.count == 1)
+                let human = HumanErrorPresenter.present(appError, locale: .zh)
+                #expect(human.recoveryAction == .fixInput)
+                #expect(human.fieldErrors.first?.field == "title")
+                #expect(human.fieldErrors.first?.label == "标题")
+                #expect(human.diagnostic.contains("req_422_xyz"))
+            } else {
+                Issue.record("Expected FDBAppError.problem, got \(appError)")
+            }
+        }
+    }
+
+    @Test("Approval decide sends Idempotency-Key strictly in HTTP header and NEVER in JSON body")
+    func approvalDecideHeaderOnlyIdempotencyKey() async throws {
+        let captured = OSAllocatedUnfairLock<CapturedHTTPRequest?>(initialState: nil)
+        let h = Self.makeHarness { req in
+            captured.withLock { $0 = req }
+            return StubHTTPResponse(
+                statusCode: 200,
+                json: #"{"id":"apr_1","status":"approved"}"#
+            )
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        let key = UUID().uuidString
+        let res = try await h.client.decideApproval(
+            endpoint: h.endpoint,
+            approvalID: "apr_1",
+            decision: ApprovalDecision(decision: .approve, note: "Looks good"),
+            idempotencyKey: key
+        )
+        #expect(res.id == "apr_1")
+        #expect(res.status == .approved)
+
+        let req = try #require(captured.withLock { $0 })
+        #expect(req.header("Idempotency-Key") == key)
+        #expect(!req.bodyString.contains("idempotency_key"))
+        #expect(req.bodyString.contains("\"decision\":\"approve\""))
+    }
+
+    @Test("Single-flight 401 gate coalesces concurrent 401 storms into exactly one refresh call")
+    func singleFlight401GateCoalescesStorm() async throws {
+        let refreshCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let vaultHolder = OSAllocatedUnfairLock<KeychainStore?>(initialState: nil)
+        let serverIDHolder = OSAllocatedUnfairLock<String>(initialState: "")
+
+        let h = Self.makeHarness(
+            unauthorizedHandler: { serverID in
+                refreshCalls.withLock { $0 += 1 }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+                if let vault = vaultHolder.withLock({ $0 }) {
+                    try? await vault.saveBearerToken("fdb_refreshed_token", for: serverID)
+                }
+                return true
+            },
+            handler: { req in
+                if req.header("Authorization") == "Bearer fdb_refreshed_token" {
+                    return StubHTTPResponse(statusCode: 200, json: #"{"items":[{"id":"s1","slug":"ops","name":"Ops"}]}"#)
+                }
+                return StubHTTPResponse(statusCode: 401, json: #"{"status":401,"code":"auth.token_expired"}"#)
+            }
+        )
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        vaultHolder.withLock { $0 = h.vault }
+        serverIDHolder.withLock { $0 = h.endpoint.serverID }
+        try await h.vault.saveBearerToken("fdb_expired_token", for: h.endpoint.serverID)
+
+        let results = try await withThrowingTaskGroup(of: [SpaceSummary].self) { group in
+            for _ in 0..<5 {
+                group.addTask {
+                    try await h.client.listSpaces(endpoint: h.endpoint)
+                }
+            }
+            var collected: [[SpaceSummary]] = []
+            for try await list in group {
+                collected.append(list)
+            }
+            return collected
+        }
+
+        #expect(results.count == 5)
+        #expect(results.allSatisfy { $0.first?.slug == "ops" })
+        #expect(refreshCalls.withLock { $0 } == 1)
+    }
+
+    @Test("Spaces, tree, plain/JSON file, search, conversations, messages 202, stop, read & dashboard round-trip")
+    func workspaceEndpointsRoundTrip() async throws {
+        let h = Self.makeHarness { req in
+            switch (req.method, req.url.path) {
+            case ("GET", "/api/v1/health"):
+                return StubHTTPResponse(statusCode: 200, json: #"{"status":"ok","version":"0.9.0"}"#)
+            case ("GET", "/api/v1/spaces/eng/tree"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"entries":[{"rel_path":"docs/README.md","is_dir":false,"size_bytes":42}]}"#
+                )
+            case ("GET", "/api/v1/spaces/eng/file"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    headers: ["Content-Type": "text/markdown; charset=utf-8", "ETag": "\"f1\""],
+                    body: Data("# Hello FDBase".utf8)
+                )
+            case ("GET", "/api/v1/search"):
+                #expect(req.url.query?.contains("q=README") == true)
+                #expect(req.url.query?.contains("space=eng") == true)
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"items":[{"id":"h1","space_slug":"eng","title":"README","meta":{"rel_path":"docs/README.md"}}]}"#
+                )
+            case ("GET", "/api/v1/conversations"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"items":[{"id":"c1","title":"Ops Chat","unread_count":2,"pinned":true}]}"#
+                )
+            case ("GET", "/api/v1/conversations/unread-summary"):
+                return StubHTTPResponse(statusCode: 200, json: #"{"total_unread":2,"total_unread_mentions":1,"items":[]}"#)
+            case ("GET", "/api/v1/conversations/c1/messages"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"items":[{"id":"m1","sender_type":"agent","content_md":"Hi there","seq":5}]}"#
+                )
+            case ("POST", "/api/v1/conversations/c1/messages"):
+                return StubHTTPResponse(
+                    statusCode: 202,
+                    json: #"{"run":{"id":"run_1","status":"running"},"user_message":{"id":"m2","role":"user","content":"Ping","seq":6}}"#
+                )
+            case ("POST", "/api/v1/conversations/c1/stop"):
+                return StubHTTPResponse(statusCode: 200, json: #"{"aborted":true}"#)
+            case ("POST", "/api/v1/conversations/c1/read"):
+                #expect(req.bodyString.contains("\"last_read_seq\":6"))
+                return StubHTTPResponse(statusCode: 200, json: #"{"ok":true}"#)
+            case ("GET", "/api/v1/dashboard/overview"):
+                return StubHTTPResponse(statusCode: 200, json: #"{"pending_approvals_count":4,"active_spaces_count":2}"#)
+            default:
+                return StubHTTPResponse(statusCode: 404)
+            }
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        let health = try await h.client.fetchHealth(baseURL: h.baseURL)
+        #expect(health.status == "ok")
+
+        let tree = try await h.client.fetchSpaceTree(endpoint: h.endpoint, spaceSlug: "eng", path: "docs")
+        #expect(tree.first?.path == "docs/README.md")
+
+        let file = try await h.client.fetchSpaceFile(endpoint: h.endpoint, spaceSlug: "eng", path: "docs/README.md")
+        #expect(file.content == "# Hello FDBase")
+        #expect(file.etag == "\"f1\"")
+
+        let hits = try await h.client.search(endpoint: h.endpoint, query: "README", spaceSlug: "eng", limit: 10)
+        #expect(hits.first?.path == "docs/README.md")
+
+        let convs = try await h.client.listConversations(endpoint: h.endpoint, spaceSlug: nil, limit: 20, offset: 0)
+        #expect(convs.first?.isPinned == true)
+
+        let unread = try await h.client.fetchUnreadSummary(endpoint: h.endpoint, spaceSlug: nil)
+        #expect(unread.totalUnread == 2)
+
+        let msgs = try await h.client.listMessages(endpoint: h.endpoint, conversationID: "c1", afterSeq: nil, limit: 50)
+        #expect(msgs.first?.conversationID == "c1")
+        #expect(msgs.first?.role == .assistant)
+        #expect(msgs.first?.content == "Hi there")
+
+        let sendRes = try await h.client.sendMessage(
+            endpoint: h.endpoint,
+            conversationID: "c1",
+            request: SendMessageRequest(content: "Ping")
+        )
+        #expect(sendRes.run?.id == "run_1")
+        #expect(sendRes.lastSeq == 6)
+
+        #expect(try await h.client.stopConversation(endpoint: h.endpoint, conversationID: "c1") == true)
+        #expect(try await h.client.markConversationRead(endpoint: h.endpoint, conversationID: "c1", lastReadSeq: 6) == true)
+
+        let overview = try await h.client.fetchDashboardOverview(endpoint: h.endpoint, days: 7, spaceSlug: nil)
+        #expect(overview.pendingApprovalsCount == 4)
+    }
+
+    @Test("SPKIPinningDelegate rejections map cleanly to FDBAppError.spkiPinMismatch and tlsError")
+    func spkiRejectionErrorMapping() async throws {
+        let h = Self.makeHarness { _ in
+            StubHTTPResponse.failure(URLError(.cancelled))
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        let expectedPin = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        let actualPin = "sha256/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+        h.pinningDelegate.recordTLSError(
+            .pinMismatch(
+                SPKIPinMismatchInfo(
+                    host: h.host,
+                    subject: "CN=mitm",
+                    expectedPins: [expectedPin],
+                    actualSPKISHA256: actualPin
+                )
+            ),
+            forHost: h.host
+        )
+
+        do {
+            _ = try await h.client.fetchHealth(baseURL: h.baseURL)
+            Issue.record("Expected spkiPinMismatch error")
+        } catch let error as FDBAppError {
+            #expect(error == .spkiPinMismatch(expected: expectedPin, actual: actualPin))
+            let human = HumanErrorPresenter.present(error)
+            #expect(human.recoveryAction == .trustCertificate)
+        }
+    }
+
+    @Test("OIDC providers, desktop exchange, approvals list/detail/timeline, and UI manifest round-trip")
+    func oidcApprovalsAndManifestRoundTrip() async throws {
+        let h = Self.makeHarness { req in
+            switch (req.method, req.url.path) {
+            case ("GET", "/api/v1/auth/oidc/providers"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"items":[{"slug":"okta","display_name":"Okta SSO","issuer_url":"https://id.corp.example"}]}"#
+                )
+            case ("POST", "/api/v1/auth/desktop/exchange"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    headers: [
+                        "Content-Type": "application/json",
+                        "Set-Cookie": "fdbase_session=oidc_sess_555; Path=/; HttpOnly",
+                    ],
+                    json: #"{"desktop_token":"fdb_oidc_tok_555","user":{"id":"u9","username":"sso_user"}}"#
+                )
+            case ("GET", "/api/v1/approvals"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"items":[{"id":"apr_9","title":"Rotate key","risk_level":"high","status":"pending"}]}"#
+                )
+            case ("GET", "/api/v1/approvals/apr_9"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"id":"apr_9","title":"Rotate key","risk_level":"high","status":"pending"}"#
+                )
+            case ("GET", "/api/v1/approvals/apr_9/timeline"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"items":[{"id":"tl_1","actor_name":"Alice","event":"approval.created","created_at":"2026-12-25T00:00:00Z"}]}"#
+                )
+            case ("GET", "/api/v1/extensions/ui-manifest"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"slots":[{"id":"slot_1","slot":"space.tab","extension":"ext.kb","title":"Docs"}],"allowed_entry_origins":["https://fdbase.corp.example"]}"#
+                )
+            default:
+                return StubHTTPResponse(statusCode: 404)
+            }
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        let providers = try await h.client.listOIDCProviders(baseURL: h.baseURL)
+        #expect(providers.first?.slug == "okta")
+        #expect(providers.first?.issuer == "https://id.corp.example")
+
+        let exchange = try await h.client.exchangeDesktopOIDCCode(
+            baseURL: h.baseURL,
+            request: DesktopExchangeRequest(code: "c1", codeVerifier: "v1", deviceName: "iPhone 17")
+        )
+        #expect(exchange.desktopToken == "fdb_oidc_tok_555")
+        #expect(exchange.sessionCookie == "oidc_sess_555")
+
+        let approvals = try await h.client.listApprovals(endpoint: h.endpoint, status: "pending", spaceSlug: nil, limit: 20, offset: 0)
+        #expect(approvals.first?.riskLevel == .l3)
+
+        let detail = try await h.client.fetchApproval(endpoint: h.endpoint, approvalID: "apr_9")
+        #expect(detail.id == "apr_9")
+
+        let timeline = try await h.client.fetchApprovalTimeline(endpoint: h.endpoint, approvalID: "apr_9")
+        #expect(timeline.first?.approvalID == "apr_9")
+        #expect(timeline.first?.actorName == "Alice")
+
+        let manifest = try await h.client.fetchUIManifest(endpoint: h.endpoint)
+        #expect(manifest.slots.first?.id == "slot_1")
+    }
+}
