@@ -690,6 +690,187 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         }
     }
 
+    /// Resolves and validates a canonical control-plane extension proxy route:
+    /// `/api/v1/ext/routes/<slug>/<subpath>`.
+    ///
+    /// Rejects non-canonical plugin slugs, path traversal (`..`, `%2e%2e`, `%252e%252e`),
+    /// backslashes, control characters, malformed percent-encoding, and inline query/fragment delimiters.
+    public static func resolveExtensionRouteSegments(
+        slug: String,
+        path: String
+    ) throws -> [String] {
+        let trimmedSlug = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidExtensionSlug(trimmedSlug) else {
+            throw FDBAppError.problem(
+                ProblemDetail(
+                    code: "validation_failed",
+                    status: 422,
+                    title: "Invalid extension slug",
+                    detail: "Extension slug must match ^[a-z][a-z0-9-]{0,63}$"
+                )
+            )
+        }
+
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedPath.contains("?") || trimmedPath.contains("#") {
+            throw FDBAppError.problem(
+                ProblemDetail(
+                    code: "validation_failed",
+                    status: 422,
+                    title: "Invalid extension route path",
+                    detail: "Extension route path must not contain query or fragment delimiters"
+                )
+            )
+        }
+
+        var variants: [String] = [trimmedPath]
+        var current = trimmedPath
+        for _ in 0..<3 {
+            guard let decoded = FDBDeepLinkParser.safePercentDecode(current) else {
+                throw FDBAppError.problem(
+                    ProblemDetail(
+                        code: "validation_failed",
+                        status: 422,
+                        title: "Invalid extension route path",
+                        detail: "Extension route path contains malformed percent-encoding or control characters"
+                    )
+                )
+            }
+            if decoded == current {
+                break
+            }
+            variants.append(decoded)
+            current = decoded
+        }
+        if let extra = FDBDeepLinkParser.safePercentDecode(current), extra != current {
+            throw FDBAppError.problem(
+                ProblemDetail(
+                    code: "validation_failed",
+                    status: 422,
+                    title: "Invalid extension route path",
+                    detail: "Extension route path contains excessive nested percent-encoding"
+                )
+            )
+        }
+
+        for candidate in variants {
+            if candidate.contains("\\") || candidate.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+                throw FDBAppError.problem(
+                    ProblemDetail(
+                        code: "validation_failed",
+                        status: 422,
+                        title: "Invalid extension route path",
+                        detail: "Extension route path contains illegal characters"
+                    )
+                )
+            }
+            for seg in candidate.split(separator: "/", omittingEmptySubsequences: false) {
+                if seg == "." || seg == ".." {
+                    throw FDBAppError.problem(
+                        ProblemDetail(
+                            code: "validation_failed",
+                            status: 422,
+                            title: "Invalid extension route path",
+                            detail: "Extension route path must not contain dot segments"
+                        )
+                    )
+                }
+            }
+        }
+
+        let subSegments = try trimmedPath
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map { rawSeg -> String in
+                guard let decoded = FDBDeepLinkParser.safePercentDecode(String(rawSeg)),
+                      !decoded.isEmpty,
+                      decoded != ".",
+                      decoded != "..",
+                      !decoded.contains("/"),
+                      !decoded.contains("\\") else {
+                    throw FDBAppError.problem(
+                        ProblemDetail(
+                            code: "validation_failed",
+                            status: 422,
+                            title: "Invalid extension route segment",
+                            detail: "Extension route contains an unsafe path segment"
+                        )
+                    )
+                }
+                return decoded
+            }
+
+        return ["api", "v1", "ext", "routes", trimmedSlug] + subSegments
+    }
+
+    /// Invokes a control-plane authenticated extension proxy route (`/api/v1/ext/routes/<slug>/*`),
+    /// forwarding hardware-stored Bearer or Session Cookie auth, `Origin`, `User-Agent`, and optional
+    /// `Idempotency-Key` headers while blocking caller spoofing of auth or `X-Fdbase-*` identity headers.
+    public func invokeExtensionRoute(
+        endpoint: ServerEndpoint,
+        slug: String,
+        path: String,
+        method: String = "GET",
+        queryItems: [URLQueryItem] = [],
+        bodyData: Data? = nil,
+        idempotencyKey: String? = nil,
+        extraHeaders: [String: String] = [:]
+    ) async throws -> Data {
+        let normalizedMethod = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let allowedMethods: Set<String> = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]
+        guard allowedMethods.contains(normalizedMethod) else {
+            throw FDBAppError.problem(
+                ProblemDetail(
+                    code: "validation_failed",
+                    status: 422,
+                    title: "Unsupported HTTP method",
+                    detail: "Unsupported extension route method"
+                )
+            )
+        }
+
+        let pathSegments = try Self.resolveExtensionRouteSegments(slug: slug, path: path)
+        var sanitizedHeaders: [String: String] = [:]
+        for (key, value) in extraHeaders {
+            let lower = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lower.isEmpty || lower == "authorization" || lower == "cookie" || lower.hasPrefix("x-fdbase-") {
+                continue
+            }
+            sanitizedHeaders[key] = value
+        }
+        if let trimmedKey = Self.nonBlank(idempotencyKey) {
+            sanitizedHeaders["Idempotency-Key"] = trimmedKey
+        }
+
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: pathSegments,
+            method: normalizedMethod,
+            queryItems: queryItems,
+            bodyData: bodyData,
+            extraHeaders: sanitizedHeaders
+        ) { data, _ in
+            data
+        }
+    }
+
+    private static func isValidExtensionSlug(_ slug: String) -> Bool {
+        guard !slug.isEmpty, slug.count <= 64 else { return false }
+        let scalars = Array(slug.unicodeScalars)
+        guard let first = scalars.first, first.value >= 0x61 && first.value <= 0x7A else {
+            return false
+        }
+        for scalar in scalars.dropFirst() {
+            let v = scalar.value
+            let isLower = v >= 0x61 && v <= 0x7A
+            let isDigit = v >= 0x30 && v <= 0x39
+            let isHyphen = v == 0x2D
+            if !isLower && !isDigit && !isHyphen {
+                return false
+            }
+        }
+        return true
+    }
+
     // MARK: - Shell Bootstrap Parallel Fallback
 
     private func fallbackShellBootstrap(endpoint: ServerEndpoint) async throws -> CachedResponse<ShellBootstrap> {

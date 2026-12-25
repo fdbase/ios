@@ -628,9 +628,12 @@ struct FDBCoreContractsTests {
 
         #expect(seenBlocks == Set(ToneIRBlockType.allCases))
         #expect(seenCharts == Set(ToneIRChartType.allCases))
-        #expect(fixture.uiManifestMobileDegradationCases.count == 3)
+        #expect(fixture.goldenDocuments.contains { $0.name == "pm.milestones.timeline" })
+        #expect(fixture.uiManifestMobileDegradationCases.count >= 4)
         #expect(fixture.uiManifestMobileDegradationCases[1].slotContribution.meta?.mobileFallback?.mode == .summaryCard)
         #expect(fixture.uiManifestMobileDegradationCases[2].slotContribution.meta?.mobileFallback?.mode == .hide)
+        let pmGanttCase = fixture.uiManifestMobileDegradationCases.first { $0.name == "l2_iframe_pm_gantt_degrades_to_summary_card" }
+        #expect(pmGanttCase?.slotContribution.meta?.mobileFallback?.mode == .summaryCard)
 
         // Verify XSS object key in negative fixture is preserved in unknownFields for validator rejection
         let xssKeyCase = fixture.negativeValidationCases.first { $0.name == "reject_xss_object_key" }

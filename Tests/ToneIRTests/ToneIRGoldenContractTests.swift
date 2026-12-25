@@ -123,11 +123,11 @@ struct ToneIRGoldenContractTests {
         }
     }
 
-    @Test("All 3 ui-manifest mobile degradation golden cases resolve accurately")
+    @Test("All ui-manifest mobile degradation golden cases resolve accurately")
     func resolvesAllUIManifestDegradationCases() throws {
         let root = try Self.loadGoldenJSON()
         let cases = try #require(root["ui_manifest_mobile_degradation_cases"]?.arrayValue)
-        #expect(cases.count == 3)
+        #expect(cases.count >= 4)
 
         for entry in cases {
             let obj = try #require(entry.objectValue)
@@ -156,7 +156,7 @@ struct ToneIRGoldenContractTests {
                     continue
                 }
                 #expect(fallback.mode == .summaryCard)
-                #expect(safeURL == "/api/v1/ext/plugin-wopi-office/ui/editor.html")
+                #expect(safeURL == slot.entryURL)
 
             case "hide_slot":
                 #expect(decision == .hideSlot, "Case '\(name)' expected .hideSlot, got \(decision)")
@@ -165,6 +165,120 @@ struct ToneIRGoldenContractTests {
                 Issue.record("Unexpected expectedMobileBehavior '\(expectedBehavior)'")
             }
         }
+    }
+
+    @Test("PM milestones timeline L1 Tone IR golden contract parses 100% natively with zero unknown blocks")
+    func validatesPMMilestonesTimelineGoldenContract() throws {
+        let root = try Self.loadGoldenJSON()
+        let docs = try #require(root["golden_documents"]?.arrayValue)
+        let pmEntry = try #require(
+            docs.first { $0.objectValue?["name"]?.stringValue == "pm.milestones.timeline" }?.objectValue
+        )
+        let docVal = try #require(pmEntry["doc"])
+        let docData = try JSONEncoder().encode(docVal)
+
+        let validator = DefaultToneIRValidator.shared
+        let parsed = validator.parseAndValidate(docData)
+        guard case let .valid(document, blockCount, maxDepth) = parsed else {
+            Issue.record("Expected pm.milestones.timeline to parse cleanly, got \(parsed)")
+            return
+        }
+        #expect(blockCount == 6)
+        #expect(maxDepth == 2)
+
+        var observedBlocks: Set<ToneIRBlockType> = []
+        var observedCharts: Set<ToneIRChartType> = []
+        var observedOntologyURIs: Set<String> = []
+        var observedActionURIs: Set<String> = []
+
+        func inspect(_ block: ToneIRBlock) {
+            #expect(block.blockType != nil, "Unexpected unknown Tone IR block type '\(block.type)'")
+            #expect(block.unknownFields.isEmpty, "Unexpected unknown fields in block '\(block.id ?? block.type)': \(block.unknownFields.keys)")
+            if let bt = block.blockType {
+                observedBlocks.insert(bt)
+            }
+            if let ct = block.chart?.resolvedChartType {
+                observedCharts.insert(ct)
+            }
+            if let uri = block.binding?.ontologyURI {
+                observedOntologyURIs.insert(uri)
+            }
+            if let uri = block.action?.actionURI {
+                observedActionURIs.insert(uri)
+            }
+            for child in block.children {
+                inspect(child)
+            }
+        }
+        for topBlock in document.topLevelBlocks {
+            inspect(topBlock)
+        }
+
+        let expectedBlocks: Set<ToneIRBlockType> = [
+            .appPage,
+            .metricStrip,
+            .chartBlock,
+            .dataGridBlock,
+            .diffReviewBlock,
+            .approvalActionCard,
+        ]
+        #expect(observedBlocks == expectedBlocks)
+        #expect(observedCharts == [.breakdownBar])
+        #expect(observedOntologyURIs == ["ontology://pm/pm_milestone"])
+        #expect(observedActionURIs == ["action://pm/reschedule_work_item_cycle"])
+
+        let nativeSlot = UIManifestSlot(
+            id: "pm.milestones.timeline",
+            slot: "view.route",
+            extensionID: "ext-pm",
+            title: "Project Milestones",
+            titleZh: "项目里程碑与排期风险",
+            renderTier: "l1_block",
+            meta: UIManifestSlotMeta(
+                platforms: ["web", "desktop", "mobile"],
+                toneIR: document
+            )
+        )
+        let decision = SlotDegrader.resolve(slot: nativeSlot)
+        guard case let .renderNativeL1(resolvedSlot, resolvedDoc) = decision else {
+            Issue.record("Expected pm.milestones.timeline slot to resolve as .renderNativeL1, got \(decision)")
+            return
+        }
+        #expect(resolvedSlot.id == "pm.milestones.timeline")
+        #expect(resolvedDoc == document)
+    }
+
+    @Test("ext-pm heavy Gantt L2 iframe slot degrades to native summary card for both shorthand and object fallback")
+    func degradesPMGanttL2IframeToNativeSummaryCard() throws {
+        let shorthandJSON = """
+        {
+          "id": "ext-pm-gantt-timeline",
+          "slot": "view.route",
+          "extension": "ext-pm",
+          "title": "Project Gantt Timeline",
+          "title_zh": "项目甘特时间线",
+          "path": "/ext/pm/timeline",
+          "order": 30,
+          "render_tier": "l2_iframe",
+          "entry_url": "/apps/ext-pm/index.html",
+          "meta": {
+            "platforms": ["web", "desktop"],
+            "mobile_fallback": "summary_card"
+          }
+        }
+        """
+        let slot = try JSONDecoder().decode(UIManifestSlot.self, from: Data(shorthandJSON.utf8))
+        let decision = SlotDegrader.resolve(slot: slot)
+        guard case let .renderSummaryCard(resolvedSlot, fallback, safeEntryURL) = decision else {
+            Issue.record("Expected ext-pm heavy Gantt L2 iframe to degrade to .renderSummaryCard, got \(decision)")
+            return
+        }
+        #expect(resolvedSlot.extensionID == "ext-pm")
+        #expect(fallback.mode == .summaryCard)
+        #expect(safeEntryURL == "/apps/ext-pm/index.html")
+
+        let proxyRouteCheck = SlotDegrader.validateUIEntryURL("/api/v1/ext/routes/ext-pm/boards/b-1/timeline")
+        #expect(proxyRouteCheck.isValid)
     }
 
     @Test("validateUIEntryURL blocks unsafe schemes, traversal, and disallowed origins")

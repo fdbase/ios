@@ -63,6 +63,17 @@ public struct MobileFallbackPolicy: Sendable, Codable, Equatable, Hashable {
     }
 
     public init(from decoder: any Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let shorthand = try? single.decode(String.self) {
+            mode = MobileFallbackMode.fromWire(shorthand)
+            titleZh = nil
+            titleEn = nil
+            hintZh = nil
+            hintEn = nil
+            actionLabelZh = nil
+            actionLabelEn = nil
+            return
+        }
         let container = try decoder.container(keyedBy: CodingKeys.self)
         mode = try container.decodeIfPresent(MobileFallbackMode.self, forKey: .mode) ?? .hide
         titleZh = try container.decodeIfPresent(String.self, forKey: .titleZh)

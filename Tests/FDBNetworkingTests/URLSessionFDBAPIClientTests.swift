@@ -586,4 +586,105 @@ struct URLSessionFDBAPIClientTests {
         let manifest = try await h.client.fetchUIManifest(endpoint: h.endpoint)
         #expect(manifest.slots.first?.id == "slot_1")
     }
+
+    @Test("Extension proxy routes /api/v1/ext/routes/<slug>/* resolve canonically, forward auth headers, and block traversal/spoofing")
+    func extensionProxyRouteResolutionAndAuthPassthrough() async throws {
+        // 1. Canonical route segment resolution
+        let segments = try URLSessionFDBAPIClient.resolveExtensionRouteSegments(
+            slug: "ext-pm",
+            path: "/boards/b-1/milestones/"
+        )
+        #expect(segments == ["api", "v1", "ext", "routes", "ext-pm", "boards", "b-1", "milestones"])
+
+        // Reject invalid slugs and traversal / malformed paths
+        let invalidCases: [(slug: String, path: String)] = [
+            ("", "/boards"),
+            ("EXT-PM", "/boards"),
+            ("../admin", "/boards"),
+            ("ext_pm", "/boards"),
+            ("ext-pm", "/../../admin/users"),
+            ("ext-pm", "/boards/%2e%2e/secret"),
+            ("ext-pm", "/boards/%252e%252e/secret"),
+            ("ext-pm", "/boards\\..\\secret"),
+            ("ext-pm", "/boards?injected=1"),
+            ("ext-pm", "/boards/%ZZbad"),
+        ]
+        for bad in invalidCases {
+            #expect(throws: FDBAppError.self) {
+                _ = try URLSessionFDBAPIClient.resolveExtensionRouteSegments(slug: bad.slug, path: bad.path)
+            }
+        }
+
+        // 2. End-to-end control-plane proxy invocation with Bearer auth & header-spoofing protection
+        let capturedRequests = OSAllocatedUnfairLock<[CapturedHTTPRequest]>(initialState: [])
+        let h = Self.makeHarness { req in
+            capturedRequests.withLock { $0.append(req) }
+            switch (req.method, req.url.path) {
+            case ("GET", "/api/v1/ext/routes/ext-pm/boards/b-1/milestones"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"items":[{"id":"ms-1","title":"M1 接口联调封板","status":"at_risk"}]}"#
+                )
+            case ("POST", "/api/v1/ext/routes/ext-pm/items/item-1/transition"):
+                return StubHTTPResponse(
+                    statusCode: 202,
+                    json: #"{"status":"pending_approval","approval_id":"apr_pm_1"}"#
+                )
+            default:
+                return StubHTTPResponse(statusCode: 404)
+            }
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        try await h.vault.saveBearerToken("fdb_pm_bearer_001", for: h.endpoint.serverID)
+        let getData = try await h.client.invokeExtensionRoute(
+            endpoint: h.endpoint,
+            slug: "ext-pm",
+            path: "/boards/b-1/milestones",
+            method: "GET",
+            queryItems: [URLQueryItem(name: "status", value: "at_risk")],
+            extraHeaders: [
+                "Authorization": "Bearer spoofed_token",
+                "Cookie": "fdbase_session=spoofed_cookie",
+                "X-Fdbase-User-Id": "spoofed-admin",
+                "If-Match": "\"etag-v1\"",
+            ]
+        )
+        #expect(String(data: getData, encoding: .utf8)?.contains("ms-1") == true)
+
+        // 3. Cookie-only fallback + Idempotency-Key forwarding on mutation
+        try await h.vault.saveCredentials(
+            ServerCredentials(bearerToken: nil, sessionCookie: "pm_cookie_sess_9"),
+            for: h.endpoint.serverID
+        )
+        let postData = try await h.client.invokeExtensionRoute(
+            endpoint: h.endpoint,
+            slug: "ext-pm",
+            path: "items/item-1/transition",
+            method: "POST",
+            bodyData: Data(#"{"target_status":"in_review"}"#.utf8),
+            idempotencyKey: "idem-pm-transition-01"
+        )
+        #expect(String(data: postData, encoding: .utf8)?.contains("apr_pm_1") == true)
+
+        let reqs = capturedRequests.withLock { $0 }
+        #expect(reqs.count == 2)
+
+        let getReq = reqs[0]
+        #expect(getReq.url.path == "/api/v1/ext/routes/ext-pm/boards/b-1/milestones")
+        #expect(getReq.url.query == "status=at_risk")
+        #expect(getReq.header("Authorization") == "Bearer fdb_pm_bearer_001")
+        #expect(getReq.header("Cookie") == nil)
+        #expect(getReq.header("X-Fdbase-User-Id") == nil)
+        #expect(getReq.header("If-Match") == "\"etag-v1\"")
+        #expect(getReq.header("Origin") == h.baseURL)
+        #expect(getReq.header("User-Agent") == URLSessionFDBAPIClient.defaultUserAgent)
+
+        let postReq = reqs[1]
+        #expect(postReq.url.path == "/api/v1/ext/routes/ext-pm/items/item-1/transition")
+        #expect(postReq.header("Cookie") == "fdbase_session=pm_cookie_sess_9")
+        #expect(postReq.header("Authorization") == nil)
+        #expect(postReq.header("Idempotency-Key") == "idem-pm-transition-01")
+        #expect(postReq.header("Origin") == h.baseURL)
+    }
 }
