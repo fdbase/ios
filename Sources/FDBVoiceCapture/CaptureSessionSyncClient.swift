@@ -10,11 +10,13 @@ public final class CaptureSessionSyncClient: CaptureSessionSyncClientProtocol, S
 
     private let session: URLSession
     private let credentialVault: (any CredentialVaultProtocol)?
+    private let urlSessionDelegateRef: (any URLSessionDelegate & Sendable)?
     private let userAgent: String
 
     public init(
         session: URLSession? = nil,
         credentialVault: (any CredentialVaultProtocol)? = nil,
+        urlSessionDelegate: (any URLSessionDelegate & Sendable)? = nil,
         userAgent: String = CaptureSessionSyncClient.defaultUserAgent
     ) {
         if let session {
@@ -25,10 +27,20 @@ public final class CaptureSessionSyncClient: CaptureSessionSyncClientProtocol, S
             config.httpCookieAcceptPolicy = .never
             config.timeoutIntervalForRequest = 30
             config.timeoutIntervalForResource = 60
-            self.session = URLSession(configuration: config)
+            self.session = URLSession(
+                configuration: config,
+                delegate: urlSessionDelegate,
+                delegateQueue: nil
+            )
         }
         self.credentialVault = credentialVault
+        self.urlSessionDelegateRef = urlSessionDelegate
         self.userAgent = userAgent
+    }
+
+    /// Exposes the configured `URLSessionDelegate` (e.g., `SPKIPinningDelegate`) for audit and testing.
+    public var pinnedURLSessionDelegate: (any URLSessionDelegate & Sendable)? {
+        urlSessionDelegateRef
     }
 
     // MARK: - CaptureSessionSyncClientProtocol

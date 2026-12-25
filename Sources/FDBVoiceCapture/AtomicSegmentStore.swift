@@ -22,6 +22,27 @@ public actor AtomicSegmentStore {
         return root.appendingPathComponent("FDBase/VoiceCaptureSegments", isDirectory: true)
     }
 
+    /// Returns a physically isolated per-server voice capture directory under `rootDirectory`.
+    public static func serverDirectory(
+        for serverID: String,
+        rootDirectory: URL = defaultBaseDirectory()
+    ) -> URL {
+        let trimmed = serverID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folder = trimmed.isEmpty ? "default" : sanitizeFilenameComponent(trimmed)
+        return rootDirectory.appendingPathComponent(folder, isDirectory: true)
+    }
+
+    /// Physically removes the entire per-server directory (WAV segments and queue manifests).
+    public static func purgeServerDirectory(
+        for serverID: String,
+        rootDirectory: URL = defaultBaseDirectory()
+    ) {
+        let dir = serverDirectory(for: serverID, rootDirectory: rootDirectory)
+        if FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
     /// Encodes mono float PCM samples into a canonical 16-bit PCM WAV file, writes it atomically
     /// with `completeUntilFirstUserAuthentication`, computes 64-hex SHA-256 over the exact persisted
     /// bytes, and attaches the `env32:v1` energy envelope fingerprint.
@@ -94,6 +115,13 @@ public actor AtomicSegmentStore {
     public func removeSegmentFile(for segment: PersistedAudioSegment) {
         let url = fileURL(for: segment)
         try? FileManager.default.removeItem(at: url)
+    }
+
+    /// Physically removes all persisted segment files under `baseDirectory`.
+    public func purgeAllFiles() {
+        if FileManager.default.fileExists(atPath: baseDirectory.path) {
+            try? FileManager.default.removeItem(at: baseDirectory)
+        }
     }
 
     /// Encodes mono `Float` samples into a standard 44-byte RIFF/WAVE PCM16 LE container.
@@ -386,6 +414,15 @@ public actor OfflineSegmentUploadQueue {
     public func clearAll() throws {
         manifest.items = []
         try saveManifest()
+    }
+
+    /// Clears all pending queue items in memory and removes the persisted queue manifest
+    /// without re-creating any file on disk (used during logout / session revocation purge).
+    public func purgeAllAndRemoveManifest() {
+        manifest.items = []
+        if FileManager.default.fileExists(atPath: manifestURL.path) {
+            try? FileManager.default.removeItem(at: manifestURL)
+        }
     }
 
     // MARK: - Private Atomic Persistence

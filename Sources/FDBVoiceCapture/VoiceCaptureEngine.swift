@@ -471,6 +471,47 @@ public actor VoiceCaptureEngine {
         try await syncClient.promoteMeeting(endpoint: endpoint, meetingID: meetingID, request: request)
     }
 
+    /// Returns the `serverID` currently associated with an active capture session, if any.
+    public func activeServerID() -> String? {
+        activeEndpoint?.serverID
+    }
+
+    /// Immediately aborts any active capture session, stops microphone input, deactivates the audio
+    /// session, discards buffered tail audio without sealing or writing to disk, and resets to `.idle`.
+    public func abortCapture(reason: String = "aborted") async {
+        _ = reason
+        await audioInput.stopCapture()
+        try? await sessionConfigurator.deactivate()
+
+        activeSamplesBuffer = []
+        activeSegmentStartMs = 0
+        activeSegmentSpeechFrames = 0
+        activeSegmentTotalFrames = 0
+        totalCapturedSamples = 0
+        nextSeqNo = 1
+        sealedSegments = []
+        sessionEnergyEnvelopeSamples = []
+        activeEndpoint = nil
+        activeSpaceID = nil
+        activeSpaceSlug = nil
+        activeTitle = nil
+        localSessionID = nil
+        remoteSessionID = nil
+        sessionStartedAtISO = nil
+        isVoiceDetected = false
+        lastError = nil
+        vad.reset()
+        stateMachine.reset()
+    }
+
+    /// Aborts any active capture first (stopping the microphone before touching disk so late PCM
+    /// frames cannot rewrite deleted files) and then physically wipes queued manifests and WAV files.
+    public func abortAndPurgeStorage(reason: String = "logout") async {
+        await abortCapture(reason: reason)
+        await uploadQueue.purgeAllAndRemoveManifest()
+        await segmentStore.purgeAllFiles()
+    }
+
     // MARK: - Observability & Snapshots
 
     public func snapshot() async -> VoiceCaptureSnapshot {

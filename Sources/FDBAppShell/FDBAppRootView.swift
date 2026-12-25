@@ -139,6 +139,9 @@ public final class FDBAppShellRouter {
     }
 
     public func handleServerSwitched(_ server: ServerProfile, using container: AppContainer) async {
+        if let previous = activeServer, previous.id != server.id {
+            await container.abortActiveVoiceCapture(for: previous.id, reason: "server_switched")
+        }
         await container.hydrateSPKIPins(for: server.id, baseURL: server.baseURL)
         brandConfig = try? await container.offlineCacheStore.readBrand(for: server.id)
         pendingApprovalsCount = 0
@@ -153,6 +156,8 @@ public final class FDBAppShellRouter {
     /// remaining valid server or falling back cleanly to Onboarding.
     public func handleSessionExpired(using container: AppContainer) async {
         guard let endedServer = activeServer else { return }
+
+        await container.abortAndPurgeVoiceCapture(for: endedServer.id, reason: "session_expired")
 
         if let existing = try? await container.credentialVault.readCredentials(for: endedServer.id),
            !existing.spkiPins.isEmpty {
@@ -178,6 +183,7 @@ public final class FDBAppShellRouter {
     /// transitions to any remaining authenticated workspace or Onboarding.
     public func handleLoggedOut(using container: AppContainer) async {
         guard let endedServer = activeServer else { return }
+        await container.abortAndPurgeVoiceCapture(for: endedServer.id, reason: "logout")
         await transitionAfterServerEnded(endedServer, clearInMemorySPKIPins: true, using: container)
     }
 
