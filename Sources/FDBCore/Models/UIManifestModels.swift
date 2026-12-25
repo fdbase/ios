@@ -1,5 +1,13 @@
 import Foundation
 
+/// Canonical slugs and capability identifiers for optional FDBase Workspace Suite plugins
+/// discovered via `GET /api/v1/extensions/ui-manifest`.
+public enum FDBExtensionSlugs {
+    public static let workspaceHubChat = "workspace-hub-chat"
+    public static let workspaceHubChatExtensionID = "fdbase.workspace-hub-chat"
+    public static let workspaceHubChatCapability = "cap.workspace.hub-chat/v1"
+}
+
 public enum MobileFallbackMode: String, Sendable, Codable, Equatable, Hashable {
     case hide
     case summaryCard = "summary_card"
@@ -188,26 +196,165 @@ public struct UIManifestSlot: Sendable, Codable, Equatable, Hashable, Identifiab
     }
 }
 
+/// Activation state and advertised capabilities of an extension in `GET /api/v1/extensions/ui-manifest`.
+public struct UIManifestExtension: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public var id: String { slug }
+    public let slug: String
+    public let enabled: Bool
+    public let status: String?
+    public let capabilities: [String]
+
+    public init(
+        slug: String,
+        enabled: Bool = true,
+        status: String? = "ready",
+        capabilities: [String] = []
+    ) {
+        self.slug = slug
+        self.enabled = enabled
+        self.status = status
+        self.capabilities = capabilities
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case slug
+        case enabled
+        case status
+        case capabilities
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        slug = try container.decodeIfPresent(String.self, forKey: .slug) ?? ""
+        enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        status = try container.decodeIfPresent(String.self, forKey: .status)
+        capabilities = try container.decodeIfPresent([String].self, forKey: .capabilities) ?? []
+    }
+
+    public var isActive: Bool {
+        guard enabled else { return false }
+        let normalizedStatus = status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if ["disabled", "stopped", "uninstalled", "offline"].contains(normalizedStatus) {
+            return false
+        }
+        return true
+    }
+}
+
 public struct UIManifest: Sendable, Codable, Equatable, Hashable {
+    public let version: UInt64?
+    public let profile: String?
+    public let etag: String?
+    public let capabilities: [String: Bool]
+    public let extensions: [UIManifestExtension]
     public let slots: [UIManifestSlot]
     public let allowedEntryOrigins: [String]
 
     public init(
+        version: UInt64? = nil,
+        profile: String? = nil,
+        etag: String? = nil,
+        capabilities: [String: Bool] = [:],
+        extensions: [UIManifestExtension] = [],
         slots: [UIManifestSlot] = [],
         allowedEntryOrigins: [String] = []
     ) {
+        self.version = version
+        self.profile = profile
+        self.etag = etag
+        self.capabilities = capabilities
+        self.extensions = extensions
         self.slots = slots
         self.allowedEntryOrigins = allowedEntryOrigins
     }
 
     enum CodingKeys: String, CodingKey {
+        case version
+        case profile
+        case etag
+        case capabilities
+        case extensions
         case slots
         case allowedEntryOrigins = "allowed_entry_origins"
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decodeIfPresent(UInt64.self, forKey: .version)
+        profile = try container.decodeIfPresent(String.self, forKey: .profile)
+        etag = try container.decodeIfPresent(String.self, forKey: .etag)
+        capabilities = try container.decodeIfPresent([String: Bool].self, forKey: .capabilities) ?? [:]
+        extensions = try container.decodeIfPresent([UIManifestExtension].self, forKey: .extensions) ?? []
         slots = try container.decodeIfPresent([UIManifestSlot].self, forKey: .slots) ?? []
         allowedEntryOrigins = try container.decodeIfPresent([String].self, forKey: .allowedEntryOrigins) ?? []
+    }
+
+    /// Discovers whether a given external plugin (e.g. `workspace-hub-chat`) is installed and active
+    /// on the connected FDBase server based on `ui-manifest` (`extensions`, `capabilities`, `slots`)
+    /// and optional top-level `ShellBootstrap.capabilities`.
+    public func hasExtension(
+        slug: String,
+        extensionID: String? = nil,
+        capability: String? = nil,
+        additionalCapabilities: [String: Bool] = [:]
+    ) -> Bool {
+        let targetSlug = slug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !targetSlug.isEmpty else { return false }
+        let targetExtID = extensionID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let targetCap = capability?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        // 1. Authoritative extension list check (explicit disabled/stopped wins over stale flags)
+        let matchingExtensions = extensions.filter { ext in
+            let extSlug = ext.slug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if extSlug == targetSlug || (targetExtID != nil && extSlug == targetExtID) {
+                return true
+            }
+            if let targetCap {
+                return ext.capabilities.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == targetCap }
+            }
+            return false
+        }
+        if !matchingExtensions.isEmpty {
+            return matchingExtensions.contains(where: \.isActive)
+        }
+
+        // 2. Capability flag maps (ui-manifest.capabilities & shell/bootstrap.capabilities)
+        for capMap in [capabilities, additionalCapabilities] {
+            for (rawKey, enabled) in capMap where enabled {
+                let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if key == targetSlug
+                    || (targetExtID != nil && key == targetExtID)
+                    || (targetCap != nil && key == targetCap) {
+                    return true
+                }
+            }
+        }
+
+        // 3. UI slot contribution fallback (e.g. nav.workspace / view.route registered by the plugin)
+        let appsPrefix = "/apps/\(targetSlug)/"
+        let routesPrefix = "/api/v1/ext/routes/\(targetSlug)"
+        for slot in slots {
+            let slotExt = slot.extensionID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if slotExt == targetSlug || (targetExtID != nil && slotExt == targetExtID) {
+                return true
+            }
+            if let entry = slot.entryURL?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                if entry.hasPrefix(appsPrefix) || entry == routesPrefix || entry.hasPrefix(routesPrefix + "/") {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    /// Returns `true` when the optional `workspace-hub-chat` plugin is installed and active.
+    public func isWorkspaceHubChatAvailable(additionalCapabilities: [String: Bool] = [:]) -> Bool {
+        hasExtension(
+            slug: FDBExtensionSlugs.workspaceHubChat,
+            extensionID: FDBExtensionSlugs.workspaceHubChatExtensionID,
+            capability: FDBExtensionSlugs.workspaceHubChatCapability,
+            additionalCapabilities: additionalCapabilities
+        )
     }
 }

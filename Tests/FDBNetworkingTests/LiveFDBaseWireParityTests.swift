@@ -157,87 +157,109 @@ struct LiveFDBaseWireParityTests {
 
         _ = try await apiClient.search(endpoint: endpoint, query: "README", spaceSlug: nil, limit: 10)
 
-        // 5. Conversations: list, create, sendMessage, live URLSession.bytes SSE, listMessages, /read, /stop
-        let createdConv = try await apiClient.createConversation(
+        // 5. Host Headless Agent Run API (/api/v1/agent/runs) + optional workspace-hub-chat plugin proxy
+        _ = try await apiClient.listAgentRuns(
             endpoint: endpoint,
-            request: CreateConversationRequest(
-                title: "Live Wire Parity Check",
-                spaceSlug: primarySpace.slug
+            spaceID: nil,
+            spaceSlug: primarySpace.slug,
+            conversationID: nil,
+            status: nil,
+            limit: 10,
+            offset: 0
+        )
+
+        if manifest.isWorkspaceHubChatAvailable(additionalCapabilities: bootstrap.capabilities) {
+            let createdConv = try await apiClient.createConversation(
+                endpoint: endpoint,
+                request: CreateConversationRequest(
+                    title: "Live Wire Parity Check",
+                    spaceSlug: primarySpace.slug
+                )
             )
-        )
-        #expect(!createdConv.id.isEmpty)
+            #expect(!createdConv.id.isEmpty)
 
-        let conversations = try await apiClient.listConversations(endpoint: endpoint, spaceSlug: nil, limit: 20, offset: nil)
-        #expect(conversations.contains(where: { $0.id == createdConv.id }))
-        try await cacheStore.cacheConversations(conversations, for: serverID)
+            let conversations = try await apiClient.listConversations(endpoint: endpoint, spaceSlug: nil, limit: 20, offset: nil)
+            #expect(conversations.contains(where: { $0.id == createdConv.id }))
+            try await cacheStore.cacheConversations(conversations, for: serverID)
 
-        // Open SSE stream BEFORE sending message so live zero-key local events are captured
-        let sseStream = sseClient.streamConversationEvents(
-            endpoint: endpoint,
-            conversationID: createdConv.id,
-            afterSeq: 0,
-            runID: nil
-        )
-        let sseCollector = Task<[SSEFrame], Error> {
-            var collected: [SSEFrame] = []
-            for try await frame in sseStream {
-                collected.append(frame)
-                let ev = frame.event.lowercased()
-                if ev == "run.completed" || ev == "run_completed" || ev == "done" || ev == "run.failed" {
-                    break
+            // Open SSE stream BEFORE sending message so live events are captured
+            let sseStream = sseClient.streamConversationEvents(
+                endpoint: endpoint,
+                conversationID: createdConv.id,
+                afterSeq: 0,
+                runID: nil
+            )
+            let sseCollector = Task<[SSEFrame], Error> {
+                var collected: [SSEFrame] = []
+                for try await frame in sseStream {
+                    collected.append(frame)
+                    let ev = frame.event.lowercased()
+                    if ev == "run.completed" || ev == "run_completed" || ev == "agent.run.completed" || ev == "done" || ev == "run.failed" || ev == "agent.run.failed" {
+                        break
+                    }
                 }
+                return collected
             }
-            return collected
-        }
 
-        // Brief yield so URLSession.bytes establishes connection before POST /messages
-        try await Task.sleep(nanoseconds: 250_000_000)
+            // Brief yield so URLSession.bytes establishes connection before POST /messages
+            try await Task.sleep(nanoseconds: 250_000_000)
 
-        let sendResult = try await apiClient.sendMessage(
-            endpoint: endpoint,
-            conversationID: createdConv.id,
-            request: SendMessageRequest(content: "请检查当前空间概览", message: "请检查当前空间概览")
-        )
-        #expect(sendResult.conversation?.id == createdConv.id || sendResult.userMessage != nil)
-
-        // Wait up to 8 seconds for SSE frames (zero-key local runner finishes in <500ms)
-        let frames: [SSEFrame] = try await withThrowingTaskGroup(of: [SSEFrame].self) { group in
-            group.addTask {
-                try await sseCollector.value
+            let sendResult = try await apiClient.sendMessage(
+                endpoint: endpoint,
+                conversationID: createdConv.id,
+                request: SendMessageRequest(content: "请检查当前空间概览", message: "请检查当前空间概览")
+            )
+            #expect(sendResult.conversation?.id == createdConv.id || sendResult.userMessage != nil)
+            if sendResult.run == nil {
+                _ = try await apiClient.triggerConversationAgentRun(
+                    endpoint: endpoint,
+                    conversationID: createdConv.id,
+                    request: TriggerAgentRunRequest(prompt: "请检查当前空间概览")
+                )
             }
-            group.addTask {
-                try await Task.sleep(nanoseconds: 8_000_000_000)
-                sseCollector.cancel()
-                return []
+
+            // Wait up to 8 seconds for SSE frames
+            let frames: [SSEFrame] = try await withThrowingTaskGroup(of: [SSEFrame].self) { group in
+                group.addTask {
+                    try await sseCollector.value
+                }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: 8_000_000_000)
+                    sseCollector.cancel()
+                    return []
+                }
+                let first = try await group.next() ?? []
+                group.cancelAll()
+                return first
             }
-            let first = try await group.next() ?? []
-            group.cancelAll()
-            return first
+            #expect(!frames.isEmpty)
+            let hasExpectedEvent = frames.contains { frame in
+                frame.event == "message.created"
+                    || frame.event == "text_delta"
+                    || frame.event == "run.completed"
+                    || frame.event == "agent.run.completed"
+            }
+            #expect(hasExpectedEvent)
+
+            let messages = try await apiClient.listMessages(
+                endpoint: endpoint,
+                conversationID: createdConv.id,
+                afterSeq: nil,
+                limit: 50
+            )
+            #expect(!messages.isEmpty)
+            try await cacheStore.cacheMessages(messages, conversationID: createdConv.id, for: serverID)
+
+            let maxMsgSeq = messages.compactMap(\.seq).max() ?? 1
+            let readOK = try await apiClient.markConversationRead(
+                endpoint: endpoint,
+                conversationID: createdConv.id,
+                lastReadSeq: maxMsgSeq
+            )
+            #expect(readOK == true)
+
+            _ = try await apiClient.stopConversation(endpoint: endpoint, conversationID: createdConv.id)
         }
-        #expect(!frames.isEmpty)
-        let hasExpectedEvent = frames.contains { frame in
-            frame.event == "message.created" || frame.event == "text_delta" || frame.event == "run.completed"
-        }
-        #expect(hasExpectedEvent)
-
-        let messages = try await apiClient.listMessages(
-            endpoint: endpoint,
-            conversationID: createdConv.id,
-            afterSeq: nil,
-            limit: 50
-        )
-        #expect(!messages.isEmpty)
-        try await cacheStore.cacheMessages(messages, conversationID: createdConv.id, for: serverID)
-
-        let maxMsgSeq = messages.compactMap(\.seq).max() ?? 1
-        let readOK = try await apiClient.markConversationRead(
-            endpoint: endpoint,
-            conversationID: createdConv.id,
-            lastReadSeq: maxMsgSeq
-        )
-        #expect(readOK == true)
-
-        _ = try await apiClient.stopConversation(endpoint: endpoint, conversationID: createdConv.id)
 
         // 6. Approvals: create an ephemeral approval, list, fetch detail, fetch timeline, decide with header-only Idempotency-Key
         let createdApprovalID = try await Self.createEphemeralApproval(

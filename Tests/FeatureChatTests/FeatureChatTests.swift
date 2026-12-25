@@ -6,8 +6,16 @@ import Testing
 private actor MockChatAPIClient: FDBAPIClientProtocol {
     var messagesResult: Result<[ChatMessage], any Error> = .success([])
     var sendResult: Result<SendMessageResult, any Error> = .success(SendMessageResult())
+    var triggerRunResult: Result<TriggerAgentRunResult, any Error> = .failure(
+        FDBAppError.pluginUnavailable(slug: FDBExtensionSlugs.workspaceHubChat)
+    )
+    var manifestResult: UIManifest = UIManifest(
+        extensions: [UIManifestExtension(slug: FDBExtensionSlugs.workspaceHubChat, enabled: true, status: "ready")]
+    )
     var markedReadSeqs: [Int64] = []
     var stopCallCount = 0
+    var triggerRunPrompts: [String] = []
+    var canceledRunIDs: [String] = []
 
     func setMessagesResult(_ result: Result<[ChatMessage], any Error>) {
         messagesResult = result
@@ -15,6 +23,14 @@ private actor MockChatAPIClient: FDBAPIClientProtocol {
 
     func setSendResult(_ result: Result<SendMessageResult, any Error>) {
         sendResult = result
+    }
+
+    func setTriggerRunResult(_ result: Result<TriggerAgentRunResult, any Error>) {
+        triggerRunResult = result
+    }
+
+    func setManifestResult(_ manifest: UIManifest) {
+        manifestResult = manifest
     }
 
     func fetchHealth(baseURL: String) async throws -> ServerHealthResponse { ServerHealthResponse() }
@@ -58,6 +74,24 @@ private actor MockChatAPIClient: FDBAPIClientProtocol {
         try sendResult.get()
     }
 
+    func triggerConversationAgentRun(
+        endpoint: ServerEndpoint,
+        conversationID: String,
+        request: TriggerAgentRunRequest
+    ) async throws -> TriggerAgentRunResult {
+        triggerRunPrompts.append(request.prompt)
+        return try triggerRunResult.get()
+    }
+
+    func cancelAgentRun(
+        endpoint: ServerEndpoint,
+        runID: String,
+        reason: String?
+    ) async throws -> CancelAgentRunResult {
+        canceledRunIDs.append(runID)
+        return CancelAgentRunResult(run: HeadlessAgentRun(id: runID, status: "aborted"), canceled: true)
+    }
+
     func stopConversation(endpoint: ServerEndpoint, conversationID: String) async throws -> Bool {
         stopCallCount += 1
         return true
@@ -74,7 +108,7 @@ private actor MockChatAPIClient: FDBAPIClientProtocol {
     func fetchApprovalTimeline(endpoint: ServerEndpoint, approvalID: String) async throws -> [ApprovalTimelineEntry] { [] }
     func decideApproval(endpoint: ServerEndpoint, approvalID: String, decision: ApprovalDecision, idempotencyKey: String) async throws -> DecideApprovalResponse { DecideApprovalResponse() }
     func fetchDashboardOverview(endpoint: ServerEndpoint, days: Int?, spaceSlug: String?) async throws -> DashboardOverview { DashboardOverview() }
-    func fetchUIManifest(endpoint: ServerEndpoint) async throws -> UIManifest { UIManifest() }
+    func fetchUIManifest(endpoint: ServerEndpoint) async throws -> UIManifest { manifestResult }
 }
 
 private actor MockChatOfflineCache: OfflineCacheStoreProtocol {
@@ -341,5 +375,111 @@ struct FeatureChatTests {
         // Must send message seq (2), NOT inflated SSE event cursor (10)
         #expect(await api.markedReadSeqs.last == 2)
         #expect(vm.lastMarkedReadSeq == 2)
+    }
+
+    @MainActor
+    @Test("workspace-hub-chat two-step sendMessage + triggerConversationAgentRun streams agent.run.completed and cancels active headless run on stop")
+    func hubChatTwoStepTriggerRunAndCancel() async throws {
+        let api = MockChatAPIClient()
+        let cache = MockChatOfflineCache()
+
+        // Step 1: POST /messages returns flat user Message with run == nil
+        await api.setSendResult(
+            .success(
+                SendMessageResult(
+                    conversation: nil,
+                    run: nil,
+                    userMessage: ChatMessage(id: "301", conversationID: "conv_hc", role: .user, content: "汇总里程碑", seq: 1),
+                    lastSeq: 1
+                )
+            )
+        )
+        // Step 2: POST /trigger-run returns 202 with headless run_id
+        await api.setTriggerRunResult(
+            .success(
+                TriggerAgentRunResult(
+                    run: AgentRunSummary(id: "run_headless_88", status: "queued"),
+                    visibilityScope: ConversationVisibilityScope(
+                        conversationVisibility: "space",
+                        guardPolicy: "dec20_public_channel_intersection",
+                        effectivePrincipals: ["space:sp-1"],
+                        strippedPrivateACL: true
+                    ),
+                    message: ChatMessage(id: "302", conversationID: "conv_hc", role: .assistant, content: "", runID: "run_headless_88", isStreaming: true, seq: 2)
+                )
+            )
+        )
+
+        let sseFrames: [SSEFrame] = [
+            SSEFrame(
+                id: "11",
+                event: "agent.run.started",
+                data: #"{"run_id":"run_headless_88","status":"running"}"#,
+                seq: 11
+            ),
+            SSEFrame(
+                id: "12",
+                event: "agent.run.completed",
+                data: #"{"id":302,"seq":2,"sender_type":"agent","run_id":"run_headless_88","content_md":"全部里程碑已完成验收。","status":"complete"}"#,
+                seq: 12
+            ),
+        ]
+
+        let vm = ChatViewModel(
+            endpoint: endpoint,
+            conversationID: "conv_hc",
+            apiClient: api,
+            sseClient: MockChatSSEClient(frames: sseFrames),
+            offlineCacheStore: cache,
+            readReceiptDebounceNanoseconds: 0
+        )
+
+        vm.composerInput = "汇总里程碑"
+        await vm.sendMessage()
+        await vm.waitForStreamCompletion()
+        await vm.flushPendingReadReceipt()
+
+        #expect(await api.triggerRunPrompts == ["汇总里程碑"])
+        #expect(vm.isStreaming == false)
+        let assistant = try #require(vm.messages.last?.message)
+        #expect(assistant.role == .assistant)
+        #expect(assistant.content == "全部里程碑已完成验收。")
+        #expect(assistant.id == "302")
+        #expect(await api.markedReadSeqs.last == 2)
+
+        // Verify stopRun cancels active headless run via /api/v1/agent/runs/{run_id}/cancel
+        vm.isStreaming = true
+        vm.activeRunID = "run_headless_99"
+        await vm.stopRun()
+        #expect(await api.canceledRunIDs == ["run_headless_99"])
+        #expect(await api.stopCallCount == 1)
+    }
+
+    @MainActor
+    @Test("Degrades gracefully to unavailable state when workspace-hub-chat plugin is not installed")
+    func degradesGracefullyWhenChatPluginUnavailable() async {
+        let api = MockChatAPIClient()
+        let cache = MockChatOfflineCache()
+        await api.setManifestResult(UIManifest(profile: "fde", extensions: []))
+        await api.setMessagesResult(.failure(FDBAppError.pluginUnavailable(slug: FDBExtensionSlugs.workspaceHubChat)))
+
+        let vm = ChatViewModel(
+            endpoint: endpoint,
+            conversationID: "conv_missing",
+            apiClient: api,
+            sseClient: MockChatSSEClient(),
+            offlineCacheStore: cache
+        )
+
+        await vm.loadMessages()
+        #expect(vm.isChatPluginUnavailable == true)
+        #expect(vm.isOffline == false)
+        #expect(vm.error == nil)
+
+        // Sending while unavailable is safely ignored
+        vm.composerInput = "不会被发送"
+        await vm.sendMessage()
+        #expect(vm.messages.isEmpty)
+        #expect(vm.composerInput == "不会被发送")
     }
 }

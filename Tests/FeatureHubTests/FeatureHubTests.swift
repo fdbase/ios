@@ -6,6 +6,8 @@ import Testing
 private actor MockHubAPIClient: FDBAPIClientProtocol {
     var bootstrapResult: Result<CachedResponse<ShellBootstrap>, any Error> = .failure(FDBAppError.networkUnavailable())
     var conversationsResult: Result<[ConversationSummary], any Error> = .success([])
+    var listConversationsCallCount = 0
+    var createConversationCallCount = 0
     var createConversationResult: Result<ConversationSummary, any Error> = .success(
         ConversationSummary(id: "conv_new", title: "新对话")
     )
@@ -50,10 +52,12 @@ private actor MockHubAPIClient: FDBAPIClientProtocol {
     func fetchSpaceFile(endpoint: ServerEndpoint, spaceSlug: String, path: String) async throws -> FileContent { FileContent() }
     func search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?) async throws -> [SearchHit] { [] }
     func listConversations(endpoint: ServerEndpoint, spaceSlug: String?, limit: Int?, offset: Int?) async throws -> [ConversationSummary] {
-        try conversationsResult.get()
+        listConversationsCallCount += 1
+        return try conversationsResult.get()
     }
     func createConversation(endpoint: ServerEndpoint, request: CreateConversationRequest) async throws -> ConversationSummary {
-        try createConversationResult.get()
+        createConversationCallCount += 1
+        return try createConversationResult.get()
     }
     func fetchUnreadSummary(endpoint: ServerEndpoint, spaceSlug: String?) async throws -> ConversationUnreadSummary { ConversationUnreadSummary() }
     func listMessages(endpoint: ServerEndpoint, conversationID: String, afterSeq: Int64?, limit: Int?) async throws -> [ChatMessage] { [] }
@@ -132,6 +136,14 @@ struct FeatureHubTests {
             ]
         )
         let manifest = UIManifest(
+            extensions: [
+                UIManifestExtension(
+                    slug: FDBExtensionSlugs.workspaceHubChat,
+                    enabled: true,
+                    status: "ready",
+                    capabilities: [FDBExtensionSlugs.workspaceHubChatCapability]
+                ),
+            ],
             slots: [
                 UIManifestSlot(
                     id: "hub_widget",
@@ -167,6 +179,7 @@ struct FeatureHubTests {
         #expect(vm.workspaceName == "星核工作区")
         #expect(vm.userDisplayName == "林晓")
         #expect(vm.pendingApprovalsCount == 3)
+        #expect(vm.isChatAvailable == true)
         #expect(vm.conversations.count == 1)
         #expect(vm.nativeWidgets.count == 1)
         #expect(vm.isOffline == false)
@@ -220,11 +233,84 @@ struct FeatureHubTests {
             offlineCacheStore: cache,
             onOpenConversation: { navigatedID = $0 }
         )
+        vm.isChatAvailable = true
 
         await vm.createNewConversation(title: "项目规划")
 
         #expect(navigatedID == "conv_42")
         #expect(vm.conversations.first?.id == "conv_42")
         #expect(vm.isCreatingConversation == false)
+    }
+
+    @MainActor
+    @Test("Gracefully hides chat and skips conversation API calls when workspace-hub-chat is not installed on fde server")
+    func degradesChatGracefullyWhenHubChatNotInstalled() async {
+        let api = MockHubAPIClient()
+        let cache = MockHubOfflineCache()
+
+        let fdeManifest = UIManifest(
+            profile: "fde",
+            capabilities: ["fts": true, "native_tools": true],
+            extensions: [
+                UIManifestExtension(slug: "ext-vfs", enabled: true, status: "active"),
+                UIManifestExtension(slug: "ext-tables", enabled: true, status: "active"),
+            ],
+            slots: []
+        )
+        let bootstrap = ShellBootstrap(
+            brand: BrandConfig(brandName: "FDE Core", brandNameZh: "星核核心"),
+            me: ShellAuthMe(user: UserProfile(id: "u1", username: "alice", displayName: "林晓")),
+            spaces: [SpaceSummary(id: "s1", slug: "ops", name: "运营空间")],
+            pendingApprovalsCount: 2,
+            capabilities: ["fts": true],
+            profile: "fde",
+            uiManifest: fdeManifest
+        )
+        await api.setBootstrapResult(.success(CachedResponse(value: bootstrap, etag: "\"v2\"", notModified: false)))
+
+        let vm = HubViewModel(
+            endpoint: endpoint,
+            apiClient: api,
+            offlineCacheStore: cache
+        )
+
+        await vm.load()
+
+        #expect(vm.isChatAvailable == false)
+        #expect(vm.conversations.isEmpty)
+        #expect(vm.pendingApprovalsCount == 2)
+        #expect(vm.spaces.count == 1)
+        #expect(vm.error == nil)
+        #expect(await api.listConversationsCallCount == 0)
+
+        // Attempting to create a conversation degrades cleanly without hitting network
+        await vm.createNewConversation(title: "尝试新建")
+        #expect(await api.createConversationCallCount == 0)
+        #expect(vm.error?.recoveryAction == .contactAdmin)
+    }
+
+    @MainActor
+    @Test("Gracefully degrades chat if workspace-hub-chat becomes unavailable at runtime")
+    func degradesChatOnRuntimePluginUnavailable() async {
+        let api = MockHubAPIClient()
+        let cache = MockHubOfflineCache()
+
+        let manifest = UIManifest(
+            extensions: [UIManifestExtension(slug: FDBExtensionSlugs.workspaceHubChat, enabled: true, status: "ready")]
+        )
+        let bootstrap = ShellBootstrap(
+            brand: BrandConfig(brandName: "Workspace"),
+            me: ShellAuthMe(user: UserProfile(id: "u1", username: "alice")),
+            uiManifest: manifest
+        )
+        await api.setBootstrapResult(.success(CachedResponse(value: bootstrap, etag: nil, notModified: false)))
+        await api.setConversationsResult(.failure(FDBAppError.pluginUnavailable(slug: FDBExtensionSlugs.workspaceHubChat)))
+
+        let vm = HubViewModel(endpoint: endpoint, apiClient: api, offlineCacheStore: cache)
+        await vm.load()
+
+        #expect(vm.isChatAvailable == false)
+        #expect(vm.conversations.isEmpty)
+        #expect(vm.error == nil)
     }
 }

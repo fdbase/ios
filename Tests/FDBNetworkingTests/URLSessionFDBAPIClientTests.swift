@@ -418,28 +418,35 @@ struct URLSessionFDBAPIClientTests {
                     statusCode: 200,
                     json: #"{"items":[{"id":"h1","space_slug":"eng","title":"README","meta":{"rel_path":"docs/README.md"}}]}"#
                 )
-            case ("GET", "/api/v1/conversations"):
+            case ("GET", "/api/v1/ext/routes/workspace-hub-chat/conversations"):
                 return StubHTTPResponse(
                     statusCode: 200,
-                    json: #"{"items":[{"id":"c1","title":"Ops Chat","unread_count":2,"pinned":true}]}"#
+                    json: #"{"conversations":[{"id":"c1","title":"Ops Chat","unread_count":2,"pinned":true}]}"#
                 )
-            case ("GET", "/api/v1/conversations/unread-summary"):
-                return StubHTTPResponse(statusCode: 200, json: #"{"total_unread":2,"total_unread_mentions":1,"items":[]}"#)
-            case ("GET", "/api/v1/conversations/c1/messages"):
+            case ("GET", "/api/v1/ext/routes/workspace-hub-chat/conversations/unread-summary"):
                 return StubHTTPResponse(
                     statusCode: 200,
-                    json: #"{"items":[{"id":"m1","sender_type":"agent","content_md":"Hi there","seq":5}]}"#
+                    json: #"{"total_unread":2,"conversations":[{"conversation_id":"c1","space_slug":"eng","title":"Ops Chat","last_seq":6,"last_read_seq":4,"unread_count":2}]}"#
                 )
-            case ("POST", "/api/v1/conversations/c1/messages"):
+            case ("GET", "/api/v1/ext/routes/workspace-hub-chat/conversations/c1/messages"):
                 return StubHTTPResponse(
-                    statusCode: 202,
-                    json: #"{"run":{"id":"run_1","status":"running"},"user_message":{"id":"m2","role":"user","content":"Ping","seq":6}}"#
+                    statusCode: 200,
+                    json: #"{"messages":[{"id":101,"conversation_id":"c1","sender_type":"agent","content_md":"Hi there","status":"complete","seq":5,"sent_at":"2026-12-25T10:00:00Z"}]}"#
                 )
-            case ("POST", "/api/v1/conversations/c1/stop"):
-                return StubHTTPResponse(statusCode: 200, json: #"{"aborted":true}"#)
-            case ("POST", "/api/v1/conversations/c1/read"):
+            case ("POST", "/api/v1/ext/routes/workspace-hub-chat/conversations/c1/messages"):
+                #expect(req.bodyString.contains("\"content_md\":\"Ping\""))
+                return StubHTTPResponse(
+                    statusCode: 201,
+                    json: #"{"id":102,"conversation_id":"c1","sender_type":"user","content_md":"Ping","status":"complete","seq":6,"sent_at":"2026-12-25T10:01:00Z"}"#
+                )
+            case ("POST", "/api/v1/ext/routes/workspace-hub-chat/conversations/c1/stop"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"conversation_id":"c1","cancelled_count":1,"runs_cancelled":1,"elapsed_ms":8,"all_stopped":true}"#
+                )
+            case ("POST", "/api/v1/ext/routes/workspace-hub-chat/conversations/c1/read"):
                 #expect(req.bodyString.contains("\"last_read_seq\":6"))
-                return StubHTTPResponse(statusCode: 200, json: #"{"ok":true}"#)
+                return StubHTTPResponse(statusCode: 200, json: #"{"unread_count":0}"#)
             case ("GET", "/api/v1/dashboard/overview"):
                 return StubHTTPResponse(statusCode: 200, json: #"{"pending_approvals_count":4,"active_spaces_count":2}"#)
             default:
@@ -466,18 +473,23 @@ struct URLSessionFDBAPIClientTests {
 
         let unread = try await h.client.fetchUnreadSummary(endpoint: h.endpoint, spaceSlug: nil)
         #expect(unread.totalUnread == 2)
+        #expect(unread.items.first?.conversationID == "c1")
+        #expect(unread.items.first?.unreadCount == 2)
 
         let msgs = try await h.client.listMessages(endpoint: h.endpoint, conversationID: "c1", afterSeq: nil, limit: 50)
+        #expect(msgs.first?.id == "101")
         #expect(msgs.first?.conversationID == "c1")
         #expect(msgs.first?.role == .assistant)
         #expect(msgs.first?.content == "Hi there")
+        #expect(msgs.first?.createdAt == "2026-12-25T10:00:00Z")
 
         let sendRes = try await h.client.sendMessage(
             endpoint: h.endpoint,
             conversationID: "c1",
             request: SendMessageRequest(content: "Ping")
         )
-        #expect(sendRes.run?.id == "run_1")
+        #expect(sendRes.userMessage?.id == "102")
+        #expect(sendRes.userMessage?.content == "Ping")
         #expect(sendRes.lastSeq == 6)
 
         #expect(try await h.client.stopConversation(endpoint: h.endpoint, conversationID: "c1") == true)
@@ -686,5 +698,278 @@ struct URLSessionFDBAPIClientTests {
         #expect(postReq.header("Authorization") == nil)
         #expect(postReq.header("Idempotency-Key") == "idem-pm-transition-01")
         #expect(postReq.header("Origin") == h.baseURL)
+    }
+
+    @Test("workspace-hub-chat trigger-run and Host Headless Agent Run API (/api/v1/agent/runs) wire parity")
+    func hubChatTriggerRunAndHeadlessAgentRunsWireParity() async throws {
+        let captured = OSAllocatedUnfairLock<[CapturedHTTPRequest]>(initialState: [])
+        let h = Self.makeHarness { req in
+            captured.withLock { $0.append(req) }
+            switch (req.method, req.url.path) {
+            case ("POST", "/api/v1/ext/routes/workspace-hub-chat/conversations/conv-9/trigger-run"):
+                #expect(req.bodyString.contains("\"agent_slug\":\"architect\""))
+                #expect(req.bodyString.contains("\"prompt\":\"Summarize Q4\""))
+                return StubHTTPResponse(
+                    statusCode: 202,
+                    json: """
+                    {
+                      "run": {"run_id": "run-hc-1", "status": "queued", "summary": "Thinking..."},
+                      "visibility_scope": {
+                        "conversation_visibility": "space",
+                        "guard_policy": "dec20_public_channel_intersection",
+                        "effective_principals": ["space:sp-eng"],
+                        "stripped_private_acl": true
+                      },
+                      "message": {
+                        "id": 201,
+                        "conversation_id": "conv-9",
+                        "seq": 7,
+                        "sender_type": "agent",
+                        "content_md": "Thinking...",
+                        "run_id": "run-hc-1",
+                        "status": "streaming"
+                      }
+                    }
+                    """
+                )
+            case ("POST", "/api/v1/agent/runs"):
+                #expect(req.bodyString.contains("\"space_slug\":\"eng\""))
+                #expect(req.bodyString.contains("\"prompt\":\"Audit build\""))
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: """
+                    {
+                      "run": {
+                        "id": "run-host-1",
+                        "org_id": "org-1",
+                        "space_id": "sp-eng",
+                        "conversation_id": "conv-9",
+                        "owner_node": "node-1",
+                        "engine": "pi",
+                        "model_alias": "balanced",
+                        "mode": "execute",
+                        "status": "completed",
+                        "execution_locality": "server_process",
+                        "billing_mode": "byok_api",
+                        "started_at": "2026-12-25T10:00:00Z"
+                      },
+                      "output": "Build green",
+                      "timed_out": false
+                    }
+                    """
+                )
+            case ("GET", "/api/v1/agent/runs"):
+                #expect(req.url.query?.contains("space_slug=eng") == true)
+                #expect(req.url.query?.contains("conversation_id=conv-9") == true)
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: """
+                    {
+                      "items": [
+                        {
+                          "id": "run-host-1",
+                          "org_id": "org-1",
+                          "space_id": "sp-eng",
+                          "conversation_id": "conv-9",
+                          "engine": "pi",
+                          "model_alias": "balanced",
+                          "mode": "execute",
+                          "status": "completed"
+                        }
+                      ]
+                    }
+                    """
+                )
+            case ("GET", "/api/v1/agent/runs/run-host-1"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: """
+                    {
+                      "run": {
+                        "id": "run-host-1",
+                        "org_id": "org-1",
+                        "space_id": "sp-eng",
+                        "engine": "pi",
+                        "model_alias": "balanced",
+                        "mode": "execute",
+                        "status": "completed"
+                      },
+                      "output": "Build green"
+                    }
+                    """
+                )
+            case ("POST", "/api/v1/agent/runs/run-host-1/cancel"):
+                #expect(req.bodyString.contains("\"reason\":\"user_canceled\""))
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: """
+                    {
+                      "run": {
+                        "id": "run-host-1",
+                        "org_id": "org-1",
+                        "space_id": "sp-eng",
+                        "engine": "pi",
+                        "model_alias": "balanced",
+                        "mode": "execute",
+                        "status": "aborted"
+                      },
+                      "canceled": true
+                    }
+                    """
+                )
+            default:
+                return StubHTTPResponse(statusCode: 404)
+            }
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        try await h.vault.saveBearerToken("fdb_agent_tok", for: h.endpoint.serverID)
+
+        let triggered = try await h.client.triggerConversationAgentRun(
+            endpoint: h.endpoint,
+            conversationID: "conv-9",
+            request: TriggerAgentRunRequest(agentSlug: "architect", prompt: "Summarize Q4")
+        )
+        #expect(triggered.run.id == "run-hc-1")
+        #expect(triggered.visibilityScope?.guardPolicy == "dec20_public_channel_intersection")
+        #expect(triggered.visibilityScope?.strippedPrivateACL == true)
+        #expect(triggered.message?.isStreaming == true)
+        #expect(triggered.message?.seq == 7)
+
+        let started = try await h.client.createAgentRun(
+            endpoint: h.endpoint,
+            request: CreateAgentRunRequest(spaceSlug: "eng", conversationID: "conv-9", prompt: "Audit build", wait: true)
+        )
+        #expect(started.run.id == "run-host-1")
+        #expect(started.output == "Build green")
+
+        let runs = try await h.client.listAgentRuns(
+            endpoint: h.endpoint,
+            spaceID: nil,
+            spaceSlug: "eng",
+            conversationID: "conv-9",
+            status: nil,
+            limit: 10,
+            offset: 0
+        )
+        #expect(runs.count == 1)
+        #expect(runs[0].id == "run-host-1")
+
+        let detail = try await h.client.getAgentRun(endpoint: h.endpoint, runID: "run-host-1")
+        #expect(detail.output == "Build green")
+
+        let canceled = try await h.client.cancelAgentRun(
+            endpoint: h.endpoint,
+            runID: "run-host-1",
+            reason: "user_canceled"
+        )
+        #expect(canceled.canceled == true)
+        #expect(canceled.run.status == "aborted")
+
+        // Ensure ZERO legacy /api/v1/conversations* requests were ever sent
+        let allPaths = captured.withLock { $0.map(\.url.path) }
+        #expect(allPaths.allSatisfy { !$0.hasPrefix("/api/v1/conversations") })
+    }
+
+    @Test("Chat & Headless Agent Run path segments reject traversal/injection with 0 network requests, and unmounted plugin maps to pluginUnavailable")
+    func pathSanitizationAndPluginUnavailableMapping() async throws {
+        let networkHits = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let h = Self.makeHarness { req in
+            networkHits.withLock { $0 += 1 }
+            if req.url.path.hasPrefix("/api/v1/ext/routes/workspace-hub-chat") {
+                return StubHTTPResponse(
+                    statusCode: 404,
+                    headers: ["Content-Type": "text/plain; charset=utf-8"],
+                    body: Data("404 page not found\n".utf8)
+                )
+            }
+            return StubHTTPResponse(statusCode: 404)
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        let badIDs = ["", " ", "c1/../../admin", "..", "%2e%2e", "%252e%252e", "c1\\x", "c1?foo=bar", "c1#frag", "c1\n"]
+        for bad in badIDs {
+            await #expect(throws: FDBAppError.self) {
+                _ = try await h.client.listMessages(endpoint: h.endpoint, conversationID: bad, afterSeq: nil, limit: nil)
+            }
+            await #expect(throws: FDBAppError.self) {
+                _ = try await h.client.getAgentRun(endpoint: h.endpoint, runID: bad)
+            }
+            await #expect(throws: FDBAppError.self) {
+                _ = try await h.client.cancelAgentRun(endpoint: h.endpoint, runID: bad, reason: nil)
+            }
+        }
+        #expect(networkHits.withLock { $0 } == 0)
+
+        // Unmounted workspace-hub-chat plugin 404 maps cleanly to FDBAppError.pluginUnavailable
+        do {
+            _ = try await h.client.listConversations(endpoint: h.endpoint, spaceSlug: nil, limit: nil, offset: nil)
+            Issue.record("Expected pluginUnavailable")
+        } catch let error as FDBAppError {
+            if case let .pluginUnavailable(slug, _) = error {
+                #expect(slug == FDBExtensionSlugs.workspaceHubChat)
+                let human = HumanErrorPresenter.present(error, locale: .zh)
+                #expect(human.recoveryAction == .contactAdmin)
+                #expect(!human.title.contains("404"))
+            } else {
+                Issue.record("Expected .pluginUnavailable, got \(error)")
+            }
+        }
+    }
+
+    @Test("UIManifest discovers workspace-hub-chat via extensions, capabilities, and slots, and honors explicit disabled status")
+    func uiManifestWorkspaceHubChatDiscovery() async throws {
+        // 1. Active workspace-hub-chat extension
+        let activeJSON = """
+        {
+          "version": 4,
+          "profile": "workspace",
+          "etag": "\\"m-v4\\"",
+          "capabilities": {"fts": true, "wire_v2": true},
+          "extensions": [
+            {"slug": "workspace-hub-chat", "enabled": true, "status": "ready", "capabilities": ["cap.workspace.hub-chat/v1"]}
+          ],
+          "slots": []
+        }
+        """
+        let activeManifest = try JSONDecoder().decode(UIManifest.self, from: Data(activeJSON.utf8))
+        #expect(activeManifest.profile == "workspace")
+        #expect(activeManifest.isWorkspaceHubChatAvailable() == true)
+
+        // 2. Slim fde server without workspace-hub-chat
+        let fdeJSON = """
+        {
+          "version": 2,
+          "profile": "fde",
+          "capabilities": {"fts": true, "native_tools": true, "wire_v2": true},
+          "extensions": [
+            {"slug": "ext-vfs", "enabled": true, "status": "active"},
+            {"slug": "ext-tables", "enabled": true, "status": "active"}
+          ],
+          "slots": []
+        }
+        """
+        let fdeManifest = try JSONDecoder().decode(UIManifest.self, from: Data(fdeJSON.utf8))
+        #expect(fdeManifest.isWorkspaceHubChatAvailable() == false)
+
+        // 3. Explicitly disabled extension overrides stale capability/slot flags
+        let disabledManifest = UIManifest(
+            capabilities: ["workspace-hub-chat": true],
+            extensions: [UIManifestExtension(slug: "workspace-hub-chat", enabled: false, status: "stopped")],
+            slots: [
+                UIManifestSlot(
+                    id: "workspace-hub-chat-nav",
+                    slot: "nav.workspace",
+                    extensionID: "workspace-hub-chat",
+                    title: "Hub Chat",
+                    entryURL: "/apps/workspace-hub-chat/index.html"
+                ),
+            ]
+        )
+        #expect(disabledManifest.isWorkspaceHubChatAvailable() == false)
+
+        // 4. Capability-only discovery via cap.workspace.hub-chat/v1
+        let capOnlyManifest = UIManifest(capabilities: [FDBExtensionSlugs.workspaceHubChatCapability: true])
+        #expect(capOnlyManifest.isWorkspaceHubChatAvailable() == true)
     }
 }

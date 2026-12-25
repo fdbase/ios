@@ -357,7 +357,14 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         }
     }
 
-    // MARK: - Conversations
+    // MARK: - Conversations (workspace-hub-chat Plugin Proxy)
+
+    /// Discovers whether the optional `workspace-hub-chat` plugin is installed and active
+    /// on the connected FDBase server via `GET /api/v1/extensions/ui-manifest`.
+    public func discoverWorkspaceHubChatAvailable(endpoint: ServerEndpoint) async throws -> Bool {
+        let manifest = try await fetchUIManifest(endpoint: endpoint)
+        return manifest.isWorkspaceHubChatAvailable()
+    }
 
     public func listConversations(
         endpoint: ServerEndpoint,
@@ -375,13 +382,21 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         if let offset {
             items.append(URLQueryItem(name: "offset", value: String(offset)))
         }
-        return try await executeAuthenticated(
+        let pathSegments = try Self.resolveExtensionRouteSegments(
+            slug: FDBExtensionSlugs.workspaceHubChat,
+            path: "conversations"
+        )
+        return try await executeHubChatCollection(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "conversations"],
+            pathSegments: pathSegments,
             method: "GET",
             queryItems: items
         ) { data, _ in
-            try Self.decodeListEnvelope(ConversationSummary.self, from: data, envelopeKeys: ["items", "entries"])
+            try Self.decodeListEnvelope(
+                ConversationSummary.self,
+                from: data,
+                envelopeKeys: ["conversations", "items", "entries"]
+            )
         }
     }
 
@@ -390,9 +405,13 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         request: CreateConversationRequest
     ) async throws -> ConversationSummary {
         let bodyData = try Self.makeEncoder().encode(request)
-        return try await executeAuthenticated(
+        let pathSegments = try Self.resolveExtensionRouteSegments(
+            slug: FDBExtensionSlugs.workspaceHubChat,
+            path: "conversations"
+        )
+        return try await executeHubChatCollection(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "conversations"],
+            pathSegments: pathSegments,
             method: "POST",
             bodyData: bodyData
         ) { data, _ in
@@ -408,9 +427,13 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         if let spaceSlug, !spaceSlug.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             items.append(URLQueryItem(name: "space_slug", value: spaceSlug))
         }
-        return try await executeAuthenticated(
+        let pathSegments = try Self.resolveExtensionRouteSegments(
+            slug: FDBExtensionSlugs.workspaceHubChat,
+            path: "conversations/unread-summary"
+        )
+        return try await executeHubChatCollection(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "conversations", "unread-summary"],
+            pathSegments: pathSegments,
             method: "GET",
             queryItems: items
         ) { data, _ in
@@ -424,6 +447,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         afterSeq: Int64?,
         limit: Int?
     ) async throws -> [ChatMessage] {
+        let safeID = try Self.validateSinglePathSegment(conversationID, fieldName: "conversation_id")
         var items: [URLQueryItem] = []
         if let afterSeq {
             items.append(URLQueryItem(name: "after_seq", value: String(afterSeq)))
@@ -431,18 +455,26 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         if let limit {
             items.append(URLQueryItem(name: "limit", value: String(limit)))
         }
-        return try await executeAuthenticated(
+        let pathSegments = try Self.resolveExtensionRouteSegments(
+            slug: FDBExtensionSlugs.workspaceHubChat,
+            path: "conversations/\(safeID)/messages"
+        )
+        return try await executeHubChatItem(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "conversations", conversationID, "messages"],
+            pathSegments: pathSegments,
             method: "GET",
             queryItems: items
         ) { data, _ in
-            let decoded = try Self.decodeListEnvelope(ChatMessage.self, from: data, envelopeKeys: ["items", "messages"])
+            let decoded = try Self.decodeListEnvelope(
+                ChatMessage.self,
+                from: data,
+                envelopeKeys: ["messages", "items"]
+            )
             return decoded.map { msg in
                 guard msg.conversationID.isEmpty else { return msg }
                 return ChatMessage(
                     id: msg.id,
-                    conversationID: conversationID,
+                    conversationID: safeID,
                     role: msg.role,
                     content: msg.content,
                     thinking: msg.thinking,
@@ -461,10 +493,15 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         conversationID: String,
         request: SendMessageRequest
     ) async throws -> SendMessageResult {
+        let safeID = try Self.validateSinglePathSegment(conversationID, fieldName: "conversation_id")
         let bodyData = try Self.makeEncoder().encode(request)
-        return try await executeAuthenticated(
+        let pathSegments = try Self.resolveExtensionRouteSegments(
+            slug: FDBExtensionSlugs.workspaceHubChat,
+            path: "conversations/\(safeID)/messages"
+        )
+        return try await executeHubChatItem(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "conversations", conversationID, "messages"],
+            pathSegments: pathSegments,
             method: "POST",
             bodyData: bodyData
         ) { data, _ in
@@ -475,7 +512,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             if let userMsg = decoded.userMessage, userMsg.conversationID.isEmpty {
                 let patched = ChatMessage(
                     id: userMsg.id,
-                    conversationID: conversationID,
+                    conversationID: safeID,
                     role: userMsg.role,
                     content: userMsg.content,
                     thinking: userMsg.thinking,
@@ -496,14 +533,61 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         }
     }
 
-    public func stopConversation(endpoint: ServerEndpoint, conversationID: String) async throws -> Bool {
-        try await executeAuthenticated(
+    public func triggerConversationAgentRun(
+        endpoint: ServerEndpoint,
+        conversationID: String,
+        request: TriggerAgentRunRequest
+    ) async throws -> TriggerAgentRunResult {
+        let safeID = try Self.validateSinglePathSegment(conversationID, fieldName: "conversation_id")
+        let bodyData = try Self.makeEncoder().encode(request)
+        let pathSegments = try Self.resolveExtensionRouteSegments(
+            slug: FDBExtensionSlugs.workspaceHubChat,
+            path: "conversations/\(safeID)/trigger-run"
+        )
+        return try await executeHubChatItem(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "conversations", conversationID, "stop"],
+            pathSegments: pathSegments,
             method: "POST",
-            bodyData: Data("{}".utf8)
+            bodyData: bodyData
         ) { data, _ in
-            Self.parseBooleanFlag(from: data, key: "aborted", defaultValue: true)
+            let decoded = try Self.makeDecoder().decode(TriggerAgentRunResult.self, from: data)
+            if let msg = decoded.message, msg.conversationID.isEmpty {
+                let patched = ChatMessage(
+                    id: msg.id,
+                    conversationID: safeID,
+                    role: msg.role,
+                    content: msg.content,
+                    thinking: msg.thinking,
+                    toolCalls: msg.toolCalls,
+                    createdAt: msg.createdAt,
+                    runID: msg.runID ?? decoded.run.id,
+                    isStreaming: msg.isStreaming,
+                    seq: msg.seq
+                )
+                return TriggerAgentRunResult(
+                    run: decoded.run,
+                    visibilityScope: decoded.visibilityScope,
+                    message: patched
+                )
+            }
+            return decoded
+        }
+    }
+
+    public func stopConversation(endpoint: ServerEndpoint, conversationID: String) async throws -> Bool {
+        let safeID = try Self.validateSinglePathSegment(conversationID, fieldName: "conversation_id")
+        let bodyData = try Self.makeEncoder().encode(StopConversationBody(reason: "user_canceled"))
+        let pathSegments = try Self.resolveExtensionRouteSegments(
+            slug: FDBExtensionSlugs.workspaceHubChat,
+            path: "conversations/\(safeID)/stop"
+        )
+        return try await executeHubChatItem(
+            endpoint: endpoint,
+            pathSegments: pathSegments,
+            method: "POST",
+            bodyData: bodyData
+        ) { data, _ in
+            Self.parseAnyBooleanFlag(from: data, keys: ["all_stopped", "aborted", "canceled"], defaultValue: true)
         }
     }
 
@@ -512,15 +596,104 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         conversationID: String,
         lastReadSeq: Int64
     ) async throws -> Bool {
-        let payload = MarkReadBody(lastReadSeq: lastReadSeq, seq: lastReadSeq)
+        let safeID = try Self.validateSinglePathSegment(conversationID, fieldName: "conversation_id")
+        let payload = MarkReadBody(lastReadSeq: lastReadSeq)
         let bodyData = try Self.makeEncoder().encode(payload)
-        return try await executeAuthenticated(
+        let pathSegments = try Self.resolveExtensionRouteSegments(
+            slug: FDBExtensionSlugs.workspaceHubChat,
+            path: "conversations/\(safeID)/read"
+        )
+        return try await executeHubChatItem(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "conversations", conversationID, "read"],
+            pathSegments: pathSegments,
             method: "POST",
             bodyData: bodyData
         ) { _, _ in
             true
+        }
+    }
+
+    // MARK: - Host Layer 1/2 Headless Agent Run API (/api/v1/agent/runs)
+
+    public func createAgentRun(
+        endpoint: ServerEndpoint,
+        request: CreateAgentRunRequest
+    ) async throws -> StartAgentRunResult {
+        let bodyData = try Self.makeEncoder().encode(request)
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: ["api", "v1", "agent", "runs"],
+            method: "POST",
+            bodyData: bodyData
+        ) { data, _ in
+            try Self.makeDecoder().decode(StartAgentRunResult.self, from: data)
+        }
+    }
+
+    public func listAgentRuns(
+        endpoint: ServerEndpoint,
+        spaceID: String?,
+        spaceSlug: String?,
+        conversationID: String?,
+        status: String?,
+        limit: Int?,
+        offset: Int?
+    ) async throws -> [HeadlessAgentRun] {
+        var items: [URLQueryItem] = []
+        if let spaceID = Self.nonBlank(spaceID) {
+            items.append(URLQueryItem(name: "space_id", value: spaceID))
+        }
+        if let spaceSlug = Self.nonBlank(spaceSlug) {
+            items.append(URLQueryItem(name: "space_slug", value: spaceSlug))
+        }
+        if let conversationID = Self.nonBlank(conversationID) {
+            items.append(URLQueryItem(name: "conversation_id", value: conversationID))
+        }
+        if let status = Self.nonBlank(status) {
+            items.append(URLQueryItem(name: "status", value: status))
+        }
+        if let limit {
+            items.append(URLQueryItem(name: "limit", value: String(limit)))
+        }
+        if let offset {
+            items.append(URLQueryItem(name: "offset", value: String(offset)))
+        }
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: ["api", "v1", "agent", "runs"],
+            method: "GET",
+            queryItems: items
+        ) { data, _ in
+            try Self.decodeListEnvelope(HeadlessAgentRun.self, from: data, envelopeKeys: ["items", "runs"])
+        }
+    }
+
+    public func getAgentRun(endpoint: ServerEndpoint, runID: String) async throws -> AgentRunDetail {
+        let safeRunID = try Self.validateSinglePathSegment(runID, fieldName: "run_id")
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: ["api", "v1", "agent", "runs", safeRunID],
+            method: "GET"
+        ) { data, _ in
+            try Self.makeDecoder().decode(AgentRunDetail.self, from: data)
+        }
+    }
+
+    public func cancelAgentRun(
+        endpoint: ServerEndpoint,
+        runID: String,
+        reason: String?
+    ) async throws -> CancelAgentRunResult {
+        let safeRunID = try Self.validateSinglePathSegment(runID, fieldName: "run_id")
+        let body = CancelAgentRunBody(reason: Self.nonBlank(reason))
+        let bodyData = try Self.makeEncoder().encode(body)
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: ["api", "v1", "agent", "runs", safeRunID, "cancel"],
+            method: "POST",
+            bodyData: bodyData
+        ) { data, _ in
+            try Self.makeDecoder().decode(CancelAgentRunResult.self, from: data)
         }
     }
 
@@ -688,6 +861,75 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         ) { data, _ in
             try Self.makeDecoder().decode(UIManifest.self, from: data)
         }
+    }
+
+    /// Strictly validates a single dynamic URL path segment (such as `conversation_id` or `run_id`),
+    /// blocking empty values, path separators, dot-segments (`..`), query/fragment delimiters,
+    /// control characters, and raw or multi-encoded traversal payloads.
+    public static func validateSinglePathSegment(
+        _ raw: String,
+        fieldName: String
+    ) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed == raw else {
+            throw FDBAppError.problem(
+                ProblemDetail(
+                    code: "validation_failed",
+                    status: 422,
+                    title: "Invalid path segment",
+                    detail: "\(fieldName) must be a non-empty path segment without leading/trailing whitespace"
+                )
+            )
+        }
+        var variants: [String] = [trimmed]
+        var current = trimmed
+        for _ in 0..<3 {
+            guard let decoded = FDBDeepLinkParser.safePercentDecode(current) else {
+                throw FDBAppError.problem(
+                    ProblemDetail(
+                        code: "validation_failed",
+                        status: 422,
+                        title: "Invalid path segment",
+                        detail: "\(fieldName) contains malformed percent-encoding or control characters"
+                    )
+                )
+            }
+            if decoded == current {
+                break
+            }
+            variants.append(decoded)
+            current = decoded
+        }
+        if let extra = FDBDeepLinkParser.safePercentDecode(current), extra != current {
+            throw FDBAppError.problem(
+                ProblemDetail(
+                    code: "validation_failed",
+                    status: 422,
+                    title: "Invalid path segment",
+                    detail: "\(fieldName) contains excessive nested percent-encoding"
+                )
+            )
+        }
+        for candidate in variants {
+            if candidate.isEmpty
+                || candidate == "."
+                || candidate == ".."
+                || candidate.contains("/")
+                || candidate.contains("\\")
+                || candidate.contains("?")
+                || candidate.contains("#")
+                || candidate.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+                throw FDBAppError.problem(
+                    ProblemDetail(
+                        code: "validation_failed",
+                        status: 422,
+                        title: "Invalid path segment",
+                        detail: "\(fieldName) contains forbidden path traversal or delimiter characters"
+                    )
+                )
+            }
+        }
+        return trimmed
     }
 
     /// Resolves and validates a canonical control-plane extension proxy route:
@@ -1242,13 +1484,106 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         return []
     }
 
+    private func executeHubChatCollection<T: Sendable>(
+        endpoint: ServerEndpoint,
+        pathSegments: [String],
+        method: String,
+        queryItems: [URLQueryItem] = [],
+        bodyData: Data? = nil,
+        parser: (Data, HTTPURLResponse) throws -> T
+    ) async throws -> T {
+        do {
+            return try await executeAuthenticated(
+                endpoint: endpoint,
+                pathSegments: pathSegments,
+                method: method,
+                queryItems: queryItems,
+                bodyData: bodyData,
+                parser: parser
+            )
+        } catch let appError as FDBAppError {
+            if Self.isCollectionPluginUnavailable(appError) {
+                throw FDBAppError.pluginUnavailable(
+                    slug: FDBExtensionSlugs.workspaceHubChat,
+                    detail: "route_unavailable"
+                )
+            }
+            throw appError
+        }
+    }
+
+    private func executeHubChatItem<T: Sendable>(
+        endpoint: ServerEndpoint,
+        pathSegments: [String],
+        method: String,
+        queryItems: [URLQueryItem] = [],
+        bodyData: Data? = nil,
+        parser: (Data, HTTPURLResponse) throws -> T
+    ) async throws -> T {
+        do {
+            return try await executeAuthenticated(
+                endpoint: endpoint,
+                pathSegments: pathSegments,
+                method: method,
+                queryItems: queryItems,
+                bodyData: bodyData,
+                parser: parser
+            )
+        } catch let appError as FDBAppError {
+            if Self.isUnmountedExtensionRoute(appError) {
+                throw FDBAppError.pluginUnavailable(
+                    slug: FDBExtensionSlugs.workspaceHubChat,
+                    detail: "route_unavailable"
+                )
+            }
+            throw appError
+        }
+    }
+
+    private static func isCollectionPluginUnavailable(_ error: FDBAppError) -> Bool {
+        switch error {
+        case let .httpStatus(status, _):
+            return status == 404 || status == 501
+        case let .problem(problem):
+            return problem.status == 404 || problem.status == 501
+        default:
+            return false
+        }
+    }
+
+    private static func isUnmountedExtensionRoute(_ error: FDBAppError) -> Bool {
+        switch error {
+        case let .httpStatus(status, rawBody):
+            if status == 501 {
+                return true
+            }
+            if status == 404 {
+                let trimmed = rawBody?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return !trimmed.hasPrefix("{")
+            }
+            return false
+        case let .problem(problem):
+            return problem.status == 501
+        default:
+            return false
+        }
+    }
+
     private static func parseBooleanFlag(from data: Data, key: String, defaultValue: Bool) -> Bool {
+        parseAnyBooleanFlag(from: data, keys: [key], defaultValue: defaultValue)
+    }
+
+    private static func parseAnyBooleanFlag(from data: Data, keys: [String], defaultValue: Bool) -> Bool {
         guard !data.isEmpty,
-              let json = try? makeDecoder().decode([String: AnyJSONValue].self, from: data),
-              let flag = json[key]?.boolValue else {
+              let json = try? makeDecoder().decode([String: AnyJSONValue].self, from: data) else {
             return defaultValue
         }
-        return flag
+        for key in keys {
+            if let flag = json[key]?.boolValue {
+                return flag
+            }
+        }
+        return defaultValue
     }
 
     private static func makeDecoder() -> JSONDecoder {
@@ -1264,12 +1599,18 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
 
 private struct MarkReadBody: Encodable {
     let lastReadSeq: Int64
-    let seq: Int64
 
     enum CodingKeys: String, CodingKey {
         case lastReadSeq = "last_read_seq"
-        case seq
     }
+}
+
+private struct StopConversationBody: Encodable {
+    let reason: String
+}
+
+private struct CancelAgentRunBody: Encodable {
+    let reason: String?
 }
 
 private struct DynamicListEnvelope<T: Decodable>: Decodable {

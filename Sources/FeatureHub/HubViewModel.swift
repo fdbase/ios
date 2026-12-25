@@ -45,6 +45,7 @@ public final class HubViewModel {
 
     public var isLoading: Bool = false
     public var isCreatingConversation: Bool = false
+    public var isChatAvailable: Bool = false
     public var isOffline: Bool = false
     public var error: HumanError?
 
@@ -102,34 +103,19 @@ public final class HubViewModel {
         let currentEndpoint = endpoint
         let client = apiClient
 
-        async let bootstrapFetch: Result<CachedResponse<ShellBootstrap>, any Error> = {
-            do {
-                return .success(try await client.fetchShellBootstrap(endpoint: currentEndpoint, ifNoneMatch: currentETag))
-            } catch {
-                return .failure(error)
-            }
-        }()
-
-        async let conversationsFetch: [ConversationSummary]? = {
-            try? await client.listConversations(endpoint: currentEndpoint, spaceSlug: nil, limit: 30, offset: nil)
-        }()
-
-        let bootstrapResult = await bootstrapFetch
-        let liveConversations = await conversationsFetch
+        let bootstrapResult: Result<CachedResponse<ShellBootstrap>, any Error>
+        do {
+            bootstrapResult = .success(
+                try await client.fetchShellBootstrap(endpoint: currentEndpoint, ifNoneMatch: currentETag)
+            )
+        } catch {
+            bootstrapResult = .failure(error)
+        }
 
         switch bootstrapResult {
         case let .success(cached):
             if let etag = cached.etag {
                 lastBootstrapETag = etag
-            }
-            if let liveConversations {
-                try? await offlineCacheStore.cacheConversations(liveConversations, for: endpoint.serverID)
-            }
-            let resolvedConversations: [ConversationSummary]
-            if let liveConversations {
-                resolvedConversations = liveConversations
-            } else {
-                resolvedConversations = (try? await offlineCacheStore.readConversations(for: endpoint.serverID)) ?? []
             }
 
             if let bootstrap = cached.value {
@@ -143,9 +129,17 @@ public final class HubViewModel {
                     fallbackWorkspaceName,
                 ]) ?? "工作区"
 
+                let chatSupported = bootstrap.uiManifest.isWorkspaceHubChatAvailable(
+                    additionalCapabilities: bootstrap.capabilities
+                )
+                let (resolvedChatAvailable, resolvedConversations) = await loadConversationsIfAvailable(
+                    chatSupported: chatSupported
+                )
+
                 workspaceName = resolvedName
                 userDisplayName = bootstrap.me?.user.displayName ?? ""
                 pendingApprovalsCount = bootstrap.pendingApprovalsCount
+                isChatAvailable = resolvedChatAvailable
                 conversations = resolvedConversations
                 spaces = bootstrap.spaces
                 nativeWidgets = widgets
@@ -157,7 +151,11 @@ public final class HubViewModel {
                 onBrandUpdated?(bootstrap.brand)
                 onPendingApprovalsCountChanged?(bootstrap.pendingApprovalsCount)
             } else {
-                // 304 Not Modified: keep current workspace data and refresh conversations.
+                // 304 Not Modified: keep current workspace data and refresh conversations only if chat plugin is active.
+                let (resolvedChatAvailable, resolvedConversations) = await loadConversationsIfAvailable(
+                    chatSupported: isChatAvailable
+                )
+                isChatAvailable = resolvedChatAvailable
                 conversations = resolvedConversations
                 isLoading = false
                 isOffline = false
@@ -178,6 +176,10 @@ public final class HubViewModel {
 
     public func createNewConversation(title: String? = nil) async {
         guard !isCreatingConversation else { return }
+        guard isChatAvailable else {
+            error = HumanError.present(.pluginUnavailable(slug: FDBExtensionSlugs.workspaceHubChat))
+            return
+        }
         isCreatingConversation = true
         error = nil
 
@@ -197,6 +199,10 @@ public final class HubViewModel {
             onOpenConversation?(created.id)
         } catch {
             isCreatingConversation = false
+            if case .pluginUnavailable = error as? FDBAppError {
+                isChatAvailable = false
+                conversations = []
+            }
             let presented = HumanError.present(anyError: error)
             self.error = presented
             if presented.recoveryAction == .signInAgain {
@@ -232,6 +238,33 @@ public final class HubViewModel {
 
     // MARK: - Private Helpers
 
+    private func loadConversationsIfAvailable(
+        chatSupported: Bool
+    ) async -> (Bool, [ConversationSummary]) {
+        guard chatSupported else {
+            return (false, [])
+        }
+        do {
+            let live = try await apiClient.listConversations(
+                endpoint: endpoint,
+                spaceSlug: nil,
+                limit: 30,
+                offset: nil
+            )
+            try? await offlineCacheStore.cacheConversations(live, for: endpoint.serverID)
+            return (true, live)
+        } catch let appError as FDBAppError {
+            if case .pluginUnavailable = appError {
+                return (false, [])
+            }
+            let cached = (try? await offlineCacheStore.readConversations(for: endpoint.serverID)) ?? []
+            return (true, cached)
+        } catch {
+            let cached = (try? await offlineCacheStore.readConversations(for: endpoint.serverID)) ?? []
+            return (true, cached)
+        }
+    }
+
     private func loadOfflineFallback(networkError: HumanError) async {
         let cachedConversations = (try? await offlineCacheStore.readConversations(for: endpoint.serverID)) ?? []
         let cachedSpaces = (try? await offlineCacheStore.readSpaces(for: endpoint.serverID)) ?? []
@@ -250,6 +283,7 @@ public final class HubViewModel {
 
         workspaceName = resolvedName
         pendingApprovalsCount = pendingCount
+        isChatAvailable = isChatAvailable || !cachedConversations.isEmpty
         conversations = cachedConversations
         spaces = cachedSpaces
         isLoading = false

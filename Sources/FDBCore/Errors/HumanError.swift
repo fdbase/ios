@@ -82,6 +82,7 @@ public enum FDBAppError: Error, Sendable, Equatable, Hashable {
     case spkiPinMismatch(expected: String?, actual: String?)
     case versionHardBlocked(clientVersion: String, requiredVersion: String)
     case unauthorized(detail: String? = nil)
+    case pluginUnavailable(slug: String, detail: String? = nil)
     case decodingFailed(detail: String? = nil)
     case cancelled
     case unexpected(typeName: String, detail: String? = nil)
@@ -249,6 +250,22 @@ public enum HumanErrorPresenter: Sendable {
                 ),
                 recoveryAction: .signInAgain,
                 diagnostic: buildDiagnostic(tag: "unauthorized", raw: detail),
+                isRetryable: false
+            )
+
+        case let .pluginUnavailable(slug, detail):
+            return HumanError(
+                title: pick(locale, zh: "该功能模块未启用", en: "Module not enabled"),
+                message: pick(
+                    locale,
+                    zh: "当前工作区尚未安装此扩展插件，请联系管理员启用。",
+                    en: "This workspace plugin is not installed on the server. Contact your administrator to enable it."
+                ),
+                recoveryAction: .contactAdmin,
+                diagnostic: buildDiagnostic(
+                    tag: "plugin_unavailable",
+                    raw: "slug=\(slug)" + (detail.map { " | \($0)" } ?? "")
+                ),
                 isRetryable: false
             )
 

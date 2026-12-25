@@ -112,12 +112,14 @@ struct URLSessionSSEClientTests {
 
         let captured = requests.withLock { $0 }
         #expect(captured.count == 2)
+        #expect(captured[0].url.path == "/api/v1/ext/routes/workspace-hub-chat/conversations/conv_1/events")
         #expect(captured[0].header("Authorization") == "Bearer fdb_sse_tok")
         #expect(captured[0].header("Last-Event-ID") == "5")
         #expect(captured[0].url.query?.contains("after_seq=5") == true)
         #expect(captured[0].url.query?.contains("run_id=run_9") == true)
 
-        // Second attempt must resume from id=10 / after_seq=10
+        // Second attempt must resume from id=10 / after_seq=10 on the plugin proxy path
+        #expect(captured[1].url.path == "/api/v1/ext/routes/workspace-hub-chat/conversations/conv_1/events")
         #expect(captured[1].header("Last-Event-ID") == "10")
         #expect(captured[1].url.query?.contains("after_seq=10") == true)
     }
@@ -291,5 +293,63 @@ struct URLSessionSSEClientTests {
             }
         }
         #expect(attemptsTOFU.withLock { $0 } == 1)
+    }
+
+    @Test("Conversation SSE rejects path traversal with 0 network hits and fails immediately with pluginUnavailable on HTTP 404/501")
+    func sseRejectsTraversalAndFailsClosedWhenHubChatAbsent() async throws {
+        let host = "sse404-\(UUID().uuidString.lowercased()).fdbase.test"
+        let endpoint = ServerEndpoint(serverID: "srv-\(host)", baseURL: "https://\(host)")
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        StubURLProtocol.register(host: host) { _ in
+            attempts.withLock { $0 += 1 }
+            return StubHTTPResponse(statusCode: 404, body: Data("404 page not found\n".utf8))
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let vault = KeychainStore(backend: InMemoryKeychainBackend())
+        let sseClient = URLSessionSSEClient(
+            session: StubURLProtocol.makeSession(),
+            credentialVault: vault,
+            sleep: { _ in }
+        )
+
+        // 1. Path traversal / injection conversationID MUST fail closed with 0 network calls
+        for badID in ["../admin", "%2e%2e", "c1/events", "c1?x=1", ""] {
+            do {
+                for try await _ in sseClient.streamConversationEvents(
+                    endpoint: endpoint,
+                    conversationID: badID,
+                    afterSeq: nil,
+                    runID: nil
+                ) {}
+                Issue.record("Expected validation error for conversationID=\(badID)")
+            } catch let error as FDBAppError {
+                if case let .problem(problem) = error {
+                    #expect(problem.status == 422)
+                } else {
+                    Issue.record("Expected 422 validation problem, got \(error)")
+                }
+            }
+        }
+        #expect(attempts.withLock { $0 } == 0)
+
+        // 2. HTTP 404 on /api/v1/ext/routes/workspace-hub-chat/... MUST terminate immediately with 0 retries
+        do {
+            for try await _ in sseClient.streamConversationEvents(
+                endpoint: endpoint,
+                conversationID: "conv_missing",
+                afterSeq: nil,
+                runID: nil
+            ) {}
+            Issue.record("Expected pluginUnavailable error on 404")
+        } catch let error as FDBAppError {
+            if case let .pluginUnavailable(slug, _) = error {
+                #expect(slug == FDBExtensionSlugs.workspaceHubChat)
+            } else {
+                Issue.record("Expected pluginUnavailable, got \(error)")
+            }
+        }
+        #expect(attempts.withLock { $0 } == 1)
     }
 }

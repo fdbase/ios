@@ -35,6 +35,7 @@ public final class ChatViewModel {
     public var isSending: Bool = false
     public var isStreaming: Bool = false
     public var isOffline: Bool = false
+    public var isChatPluginUnavailable: Bool = false
     public var sessionRevoked: Bool = false
     public var activeRunID: String?
     public var error: HumanError?
@@ -87,6 +88,7 @@ public final class ChatViewModel {
         }
 
         isLoading = true
+        isChatPluginUnavailable = false
         error = nil
 
         do {
@@ -105,8 +107,16 @@ public final class ChatViewModel {
             }
             isLoading = false
             isOffline = false
+            isChatPluginUnavailable = false
             error = nil
         } catch {
+            if await isHubChatPluginAbsent(for: error) {
+                isLoading = false
+                isOffline = false
+                isChatPluginUnavailable = true
+                self.error = nil
+                return
+            }
             let presented = HumanError.present(anyError: error)
             if presented.recoveryAction == .signInAgain {
                 isLoading = false
@@ -125,7 +135,7 @@ public final class ChatViewModel {
 
     public func sendMessage() async {
         let trimmed = composerInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isSending, !sessionRevoked else { return }
+        guard !trimmed.isEmpty, !isSending, !sessionRevoked, !isChatPluginUnavailable else { return }
 
         let optimisticID = "local_user_\(UUID().uuidString)"
         let optimistic = ChatMessage(
@@ -158,11 +168,79 @@ public final class ChatViewModel {
             if let responseSeq = result.lastSeq ?? result.userMessage?.seq {
                 updateLastSeq(responseSeq)
             }
-            isSending = false
-            isStreaming = true
-            activeRunID = result.run?.id
-            startSSEStream(runID: result.run?.id)
+
+            if let existingRun = result.run {
+                isSending = false
+                isStreaming = true
+                activeRunID = existingRun.id
+                startSSEStream(runID: existingRun.id)
+                return
+            }
+
+            // workspace-hub-chat POST /conversations/{id}/messages appends the user message only;
+            // trigger headless AI inference via POST /conversations/{id}/trigger-run.
+            do {
+                let triggerResult = try await apiClient.triggerConversationAgentRun(
+                    endpoint: endpoint,
+                    conversationID: conversationID,
+                    request: TriggerAgentRunRequest(prompt: trimmed)
+                )
+                let runStatus = triggerResult.run.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let triggeredRunID = triggerResult.run.id.isEmpty ? nil : triggerResult.run.id
+                if let replyMsg = triggerResult.message,
+                   let replySeq = replyMsg.seq {
+                    updateLastSeq(replySeq)
+                    updateLastMessageSeq(replySeq)
+                }
+
+                if (runStatus == "completed" || runStatus == "complete"),
+                   let replyMsg = triggerResult.message,
+                   !replyMsg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    isSending = false
+                    isStreaming = false
+                    activeRunID = nil
+                    messages.append(ChatMessageUIItem(message: replyMsg))
+                    try? await offlineCacheStore.cacheMessages(
+                        messages.map(\.message),
+                        conversationID: conversationID,
+                        for: endpoint.serverID
+                    )
+                    if let readSeq = replyMsg.seq ?? lastMessageSeq {
+                        scheduleMarkConversationRead(lastReadSeq: readSeq)
+                    }
+                    return
+                }
+
+                isSending = false
+                isStreaming = true
+                activeRunID = triggeredRunID
+                startSSEStream(runID: triggeredRunID)
+            } catch let appError as FDBAppError {
+                isSending = false
+                if case .pluginUnavailable = appError {
+                    isStreaming = false
+                    activeRunID = nil
+                    return
+                }
+                let presented = HumanError.present(appError)
+                if presented.recoveryAction == .signInAgain {
+                    sessionRevoked = true
+                    self.error = presented
+                    onSessionRevoked?()
+                } else {
+                    self.error = presented
+                }
+            }
         } catch {
+            if await isHubChatPluginAbsent(for: error) {
+                isSending = false
+                isStreaming = false
+                composerInput = trimmed
+                messages.removeAll { $0.message.id == optimisticID }
+                isChatPluginUnavailable = true
+                self.error = nil
+                return
+            }
             let presented = HumanError.present(anyError: error)
             if presented.recoveryAction == .signInAgain {
                 isSending = false
@@ -204,8 +282,13 @@ public final class ChatViewModel {
             } catch is CancellationError {
                 // Normal cancellation on stop or navigation away
             } catch {
-                let presented = HumanError.present(anyError: error)
                 self.finalizeStreamingAssistantMessage()
+                if case .pluginUnavailable = error as? FDBAppError {
+                    self.isChatPluginUnavailable = true
+                    self.error = nil
+                    return
+                }
+                let presented = HumanError.present(anyError: error)
                 if presented.recoveryAction == .signInAgain {
                     self.sessionRevoked = true
                     self.error = presented
@@ -227,9 +310,17 @@ public final class ChatViewModel {
 
     public func stopRun() async {
         let wasStreaming = isStreaming
+        let runToCancel = activeRunID
         sseTask?.cancel()
         sseTask = nil
         if wasStreaming {
+            if let runToCancel, !runToCancel.isEmpty {
+                _ = try? await apiClient.cancelAgentRun(
+                    endpoint: endpoint,
+                    runID: runToCancel,
+                    reason: "user_canceled"
+                )
+            }
             _ = try? await apiClient.stopConversation(endpoint: endpoint, conversationID: conversationID)
         }
         finalizeStreamingAssistantMessage()
@@ -496,9 +587,39 @@ public final class ChatViewModel {
                 ChatMessageUIItem(message: item.message, inlineToneIR: doc)
             }
 
-        case "done", "run_completed", "run.completed", "message_end", "completed":
+        case "agent.run.started", "run.started":
+            let startedRunID = frameRunID ?? activeRunID
+            if let startedRunID {
+                activeRunID = startedRunID
+            }
+            updateOrCreateStreamingAssistant(runID: startedRunID) { $0 }
+
+        case "done", "run_completed", "run.completed", "agent.run.completed", "room.turn.completed", "message_end", "completed":
             let completedMsgSeq = Self.extractInt64(dataObj, keys: ["seq"])
                 ?? Self.extractInt64(nestedPayload, keys: ["seq"])
+            let completedMsgID = Self.extractIdentifier(dataObj, keys: ["id"])
+            let completedContent = Self.extractString(dataObj, keys: ["content_md", "content", "output"])
+                ?? Self.extractString(nestedPayload, keys: ["content_md", "content", "output"])
+            if let completedContent {
+                updateOrCreateStreamingAssistant(runID: frameRunID) { item in
+                    let trimmedExisting = item.message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return ChatMessageUIItem(
+                        message: ChatMessage(
+                            id: completedMsgID ?? item.message.id,
+                            conversationID: item.message.conversationID,
+                            role: .assistant,
+                            content: trimmedExisting.isEmpty ? completedContent : item.message.content,
+                            thinking: item.message.thinking,
+                            toolCalls: item.message.toolCalls,
+                            createdAt: item.message.createdAt,
+                            runID: item.message.runID,
+                            isStreaming: true,
+                            seq: completedMsgSeq ?? item.message.seq
+                        ),
+                        inlineToneIR: item.inlineToneIR
+                    )
+                }
+            }
             if let completedMsgSeq {
                 updateLastMessageSeq(completedMsgSeq)
             }
@@ -517,7 +638,12 @@ public final class ChatViewModel {
                 scheduleMarkConversationRead(lastReadSeq: readSeq)
             }
 
-        case "error", "run_failed", "run.failed", "run.aborted":
+        case "room.stopped":
+            finalizeStreamingAssistantMessage()
+            sseTask?.cancel()
+            sseTask = nil
+
+        case "error", "run_failed", "run.failed", "run.aborted", "agent.run.failed":
             finalizeStreamingAssistantMessage()
             sseTask?.cancel()
             sseTask = nil
@@ -547,6 +673,26 @@ public final class ChatViewModel {
     }
 
     // MARK: - Private Helpers
+
+    private func isHubChatPluginAbsent(for error: any Error) async -> Bool {
+        guard let appError = error as? FDBAppError else { return false }
+        switch appError {
+        case .pluginUnavailable:
+            return true
+        case let .httpStatus(status, _) where status == 404 || status == 501:
+            if let manifest = try? await apiClient.fetchUIManifest(endpoint: endpoint) {
+                return !manifest.isWorkspaceHubChatAvailable()
+            }
+            return status == 501
+        case let .problem(problem) where problem.status == 404 || problem.status == 501:
+            if let manifest = try? await apiClient.fetchUIManifest(endpoint: endpoint) {
+                return !manifest.isWorkspaceHubChatAvailable()
+            }
+            return problem.status == 501
+        default:
+            return false
+        }
+    }
 
     private func updateLastSeq(_ seq: Int64) {
         if let existing = lastSeq {
