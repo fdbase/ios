@@ -285,16 +285,54 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
         afterSeq: Int64?,
         runID: String?
     ) -> AsyncThrowingStream<SSEFrame, any Error> {
+        let safeID: String
+        do {
+            safeID = try URLSessionFDBAPIClient.validateSinglePathSegment(conversationID, fieldName: "conversation_id")
+        } catch {
+            return AsyncThrowingStream { continuation in
+                continuation.finish(throwing: error)
+            }
+        }
         var extraQuery: [URLQueryItem] = []
         if let runID, !runID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             extraQuery.append(URLQueryItem(name: "run_id", value: runID))
         }
-        return stream(
+        return streamExtensionEvents(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "conversations", conversationID, "events"],
+            slug: FDBExtensionSlugs.workspaceHubChat,
+            path: "conversations/\(safeID)/events",
             initialLastEventID: afterSeq.map(String.init),
             initialAfterSeq: afterSeq,
             extraQueryItems: extraQuery
+        )
+    }
+
+    /// Streams SSE frames from a control-plane authenticated extension proxy route
+    /// (`/api/v1/ext/routes/<slug>/<path>`), failing closed on invalid slugs/paths or
+    /// HTTP 404/501 when the extension plugin is not installed.
+    public func streamExtensionEvents(
+        endpoint: ServerEndpoint,
+        slug: String,
+        path: String,
+        initialLastEventID: String? = nil,
+        initialAfterSeq: Int64? = nil,
+        extraQueryItems: [URLQueryItem] = []
+    ) -> AsyncThrowingStream<SSEFrame, any Error> {
+        let pathSegments: [String]
+        do {
+            pathSegments = try URLSessionFDBAPIClient.resolveExtensionRouteSegments(slug: slug, path: path)
+        } catch {
+            return AsyncThrowingStream { continuation in
+                continuation.finish(throwing: error)
+            }
+        }
+        return stream(
+            endpoint: endpoint,
+            pathSegments: pathSegments,
+            initialLastEventID: initialLastEventID,
+            initialAfterSeq: initialAfterSeq,
+            extraQueryItems: extraQueryItems,
+            extensionSlug: slug.trimmingCharacters(in: .whitespacesAndNewlines)
         )
     }
 
@@ -307,7 +345,8 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
             pathSegments: ["api", "v1", "auth", "events"],
             initialLastEventID: lastEventID,
             initialAfterSeq: lastEventID.flatMap(Int64.init),
-            extraQueryItems: []
+            extraQueryItems: [],
+            extensionSlug: nil
         )
     }
 
@@ -316,7 +355,8 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
         pathSegments: [String],
         initialLastEventID: String? = nil,
         initialAfterSeq: Int64? = nil,
-        extraQueryItems: [URLQueryItem] = []
+        extraQueryItems: [URLQueryItem] = [],
+        extensionSlug: String? = nil
     ) -> AsyncThrowingStream<SSEFrame, any Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -326,6 +366,7 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
                     initialLastEventID: initialLastEventID,
                     initialAfterSeq: initialAfterSeq,
                     extraQueryItems: extraQueryItems,
+                    extensionSlug: extensionSlug,
                     continuation: continuation
                 )
             }
@@ -340,6 +381,7 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
     private enum AttemptOutcome {
         case terminalEvent
         case authTerminated(Int)
+        case pluginUnavailable(String, Int)
         case tlsFailure(FDBAppError)
         case backgroundSuspended(lastEventID: String?, lastSeq: Int64?)
         case disconnected(lastEventID: String?, lastSeq: Int64?, serverRetryMs: Int64?, receivedFrame: Bool)
@@ -351,6 +393,7 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
         initialLastEventID: String?,
         initialAfterSeq: Int64?,
         extraQueryItems: [URLQueryItem],
+        extensionSlug: String?,
         continuation: AsyncThrowingStream<SSEFrame, any Error>.Continuation
     ) async {
         var lastEventID = initialLastEventID
@@ -370,6 +413,7 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
                 extraQueryItems: extraQueryItems,
                 lastEventID: lastEventID,
                 lastSeq: lastSeq,
+                extensionSlug: extensionSlug,
                 continuation: continuation
             )
 
@@ -392,6 +436,12 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
                     )
                 )
                 continuation.finish()
+                return
+
+            case let .pluginUnavailable(slug, status):
+                continuation.finish(
+                    throwing: FDBAppError.pluginUnavailable(slug: slug, detail: "HTTP \(status)")
+                )
                 return
 
             case let .tlsFailure(appError):
@@ -437,6 +487,7 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
         extraQueryItems: [URLQueryItem],
         lastEventID: String?,
         lastSeq: Int64?,
+        extensionSlug: String?,
         continuation: AsyncThrowingStream<SSEFrame, any Error>.Continuation
     ) async -> AttemptOutcome {
         let streamTask = Task<AttemptOutcome, Never> {
@@ -446,6 +497,7 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
                 extraQueryItems: extraQueryItems,
                 lastEventID: lastEventID,
                 lastSeq: lastSeq,
+                extensionSlug: extensionSlug,
                 continuation: continuation
             )
         }
@@ -483,6 +535,7 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
         extraQueryItems: [URLQueryItem],
         lastEventID: String?,
         lastSeq: Int64?,
+        extensionSlug: String?,
         continuation: AsyncThrowingStream<SSEFrame, any Error>.Continuation
     ) async -> AttemptOutcome {
         var currentID = lastEventID
@@ -509,6 +562,9 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
             let status = httpResponse.statusCode
             if status == 401 || status == 403 {
                 return .authTerminated(status)
+            }
+            if let extensionSlug, status == 404 || status == 501 {
+                return .pluginUnavailable(extensionSlug, status)
             }
             guard (200...299).contains(status) else {
                 return .disconnected(lastEventID: currentID, lastSeq: currentSeq, serverRetryMs: nil, receivedFrame: false)

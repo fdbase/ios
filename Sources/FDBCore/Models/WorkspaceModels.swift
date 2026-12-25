@@ -355,17 +355,23 @@ public struct CreateConversationRequest: Sendable, Codable, Equatable, Hashable 
     public let spaceSlug: String?
     public let kind: String?
     public let mode: String?
+    public let visibility: String?
+    public let topic: String?
 
     public init(
         title: String? = nil,
         spaceSlug: String? = nil,
         kind: String? = nil,
-        mode: String? = nil
+        mode: String? = nil,
+        visibility: String? = nil,
+        topic: String? = nil
     ) {
         self.title = title
         self.spaceSlug = spaceSlug
         self.kind = kind
         self.mode = mode
+        self.visibility = visibility
+        self.topic = topic
     }
 
     enum CodingKeys: String, CodingKey {
@@ -373,6 +379,8 @@ public struct CreateConversationRequest: Sendable, Codable, Equatable, Hashable 
         case spaceSlug = "space_slug"
         case kind
         case mode
+        case visibility
+        case topic
     }
 }
 
@@ -424,43 +432,95 @@ public struct ConversationUnreadSummary: Sendable, Codable, Equatable, Hashable 
         case totalUnread = "total_unread"
         case totalUnreadMentions = "total_unread_mentions"
         case items
+        case conversations
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         totalUnread = try container.decodeIfPresent(Int.self, forKey: .totalUnread) ?? 0
         totalUnreadMentions = try container.decodeIfPresent(Int.self, forKey: .totalUnreadMentions) ?? 0
-        items = try container.decodeIfPresent([ConversationUnreadItem].self, forKey: .items) ?? []
+        if let convItems = try container.decodeIfPresent([ConversationUnreadItem].self, forKey: .conversations) {
+            items = convItems
+        } else {
+            items = try container.decodeIfPresent([ConversationUnreadItem].self, forKey: .items) ?? []
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(totalUnread, forKey: .totalUnread)
+        try container.encode(totalUnreadMentions, forKey: .totalUnreadMentions)
+        try container.encode(items, forKey: .items)
     }
 }
 
+/// Request payload for `POST /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/messages`.
+/// Always encodes `content_md` to satisfy the `workspace-hub-chat` strict anti-impersonation DTO.
 public struct SendMessageRequest: Sendable, Codable, Equatable, Hashable {
     public let content: String
     public let message: String?
     public let mentions: [String]
     public let modelAlias: String?
     public let mode: String?
+    public let parentMessageID: Int64?
+    public let broadcastToChannel: Bool?
+    public let messageKind: String?
 
     public init(
         content: String,
         message: String? = nil,
         mentions: [String] = [],
         modelAlias: String? = nil,
-        mode: String? = nil
+        mode: String? = nil,
+        parentMessageID: Int64? = nil,
+        broadcastToChannel: Bool? = nil,
+        messageKind: String? = nil
     ) {
         self.content = content
         self.message = message
         self.mentions = mentions
         self.modelAlias = modelAlias
         self.mode = mode
+        self.parentMessageID = parentMessageID
+        self.broadcastToChannel = broadcastToChannel
+        self.messageKind = messageKind
     }
 
     enum CodingKeys: String, CodingKey {
+        case contentMd = "content_md"
         case content
         case message
         case mentions
         case modelAlias = "model_alias"
         case mode
+        case parentMessageID = "parent_message_id"
+        case broadcastToChannel = "broadcast_to_channel"
+        case messageKind = "message_kind"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let resolvedContent = try container.decodeIfPresent(String.self, forKey: .contentMd)
+            ?? container.decodeIfPresent(String.self, forKey: .content)
+            ?? container.decodeIfPresent(String.self, forKey: .message)
+            ?? ""
+        content = resolvedContent
+        message = try container.decodeIfPresent(String.self, forKey: .message)
+        mentions = try container.decodeIfPresent([String].self, forKey: .mentions) ?? []
+        modelAlias = try container.decodeIfPresent(String.self, forKey: .modelAlias)
+        mode = try container.decodeIfPresent(String.self, forKey: .mode)
+        parentMessageID = try container.decodeIfPresent(Int64.self, forKey: .parentMessageID)
+        broadcastToChannel = try container.decodeIfPresent(Bool.self, forKey: .broadcastToChannel)
+        messageKind = try container.decodeIfPresent(String.self, forKey: .messageKind)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(content, forKey: .contentMd)
+        try container.encode(mentions, forKey: .mentions)
+        try container.encodeIfPresent(messageKind, forKey: .messageKind)
+        try container.encodeIfPresent(parentMessageID, forKey: .parentMessageID)
+        try container.encodeIfPresent(broadcastToChannel, forKey: .broadcastToChannel)
     }
 }
 
@@ -468,24 +528,56 @@ public struct AgentRunSummary: Sendable, Codable, Equatable, Hashable, Identifia
     public let id: String
     public let status: String
     public let startedAt: String?
+    public let summary: String?
+    public let output: String?
+    public let error: String?
 
-    public init(id: String, status: String = "running", startedAt: String? = nil) {
+    public init(
+        id: String,
+        status: String = "running",
+        startedAt: String? = nil,
+        summary: String? = nil,
+        output: String? = nil,
+        error: String? = nil
+    ) {
         self.id = id
         self.status = status
         self.startedAt = startedAt
+        self.summary = summary
+        self.output = output
+        self.error = error
     }
 
     enum CodingKeys: String, CodingKey {
         case id
+        case runID = "run_id"
         case status
         case startedAt = "started_at"
+        case summary
+        case output
+        case error
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = ResilientDecode.stringOrInt(from: container, forKey: .id) ?? ""
+        id = ResilientDecode.nonBlank(ResilientDecode.stringOrInt(from: container, forKey: .id))
+            ?? ResilientDecode.nonBlank(ResilientDecode.stringOrInt(from: container, forKey: .runID))
+            ?? ""
         status = try container.decodeIfPresent(String.self, forKey: .status) ?? "running"
         startedAt = try container.decodeIfPresent(String.self, forKey: .startedAt)
+        summary = try container.decodeIfPresent(String.self, forKey: .summary)
+        output = try container.decodeIfPresent(String.self, forKey: .output)
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(status, forKey: .status)
+        try container.encodeIfPresent(startedAt, forKey: .startedAt)
+        try container.encodeIfPresent(summary, forKey: .summary)
+        try container.encodeIfPresent(output, forKey: .output)
+        try container.encodeIfPresent(error, forKey: .error)
     }
 }
 
@@ -516,12 +608,326 @@ public struct SendMessageResult: Sendable, Codable, Equatable, Hashable {
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        conversation = try container.decodeIfPresent(ConversationSummary.self, forKey: .conversation)
-        run = try container.decodeIfPresent(AgentRunSummary.self, forKey: .run)
-        userMessage = try container.decodeIfPresent(ChatMessage.self, forKey: .userMessage)
-        lastSeq = try container.decodeIfPresent(Int64.self, forKey: .lastSeq)
-            ?? userMessage?.seq
-            ?? conversation?.lastSeq
+        let decodedConv = try container.decodeIfPresent(ConversationSummary.self, forKey: .conversation)
+        let decodedRun = try container.decodeIfPresent(AgentRunSummary.self, forKey: .run)
+        var decodedUserMsg = try container.decodeIfPresent(ChatMessage.self, forKey: .userMessage)
+        let decodedLastSeq = try container.decodeIfPresent(Int64.self, forKey: .lastSeq)
+
+        // workspace-hub-chat POST /conversations/{id}/messages returns a flat Message object directly.
+        if decodedConv == nil, decodedRun == nil, decodedUserMsg == nil,
+           let flatMessage = try? ChatMessage(from: decoder),
+           !flatMessage.id.isEmpty || !flatMessage.content.isEmpty || flatMessage.seq != nil {
+            decodedUserMsg = flatMessage
+        }
+
+        conversation = decodedConv
+        run = decodedRun
+        userMessage = decodedUserMsg
+        lastSeq = decodedLastSeq
+            ?? decodedUserMsg?.seq
+            ?? decodedConv?.lastSeq
+    }
+}
+
+/// Request body for `POST /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/trigger-run`.
+public struct TriggerAgentRunRequest: Sendable, Codable, Equatable, Hashable {
+    public let agentSlug: String?
+    public let prompt: String
+
+    public init(agentSlug: String? = nil, prompt: String) {
+        self.agentSlug = agentSlug
+        self.prompt = prompt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case agentSlug = "agent_slug"
+        case prompt
+    }
+}
+
+/// DECISIONS #20 visibility guard snapshot returned by `workspace-hub-chat`.
+public struct ConversationVisibilityScope: Sendable, Codable, Equatable, Hashable {
+    public let conversationVisibility: String
+    public let guardPolicy: String
+    public let effectivePrincipals: [String]
+    public let strippedPrivateACL: Bool
+
+    public init(
+        conversationVisibility: String = "private",
+        guardPolicy: String = "",
+        effectivePrincipals: [String] = [],
+        strippedPrivateACL: Bool = false
+    ) {
+        self.conversationVisibility = conversationVisibility
+        self.guardPolicy = guardPolicy
+        self.effectivePrincipals = effectivePrincipals
+        self.strippedPrivateACL = strippedPrivateACL
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case conversationVisibility = "conversation_visibility"
+        case guardPolicy = "guard_policy"
+        case effectivePrincipals = "effective_principals"
+        case strippedPrivateACL = "stripped_private_acl"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        conversationVisibility = try container.decodeIfPresent(String.self, forKey: .conversationVisibility) ?? "private"
+        guardPolicy = try container.decodeIfPresent(String.self, forKey: .guardPolicy) ?? ""
+        effectivePrincipals = try container.decodeIfPresent([String].self, forKey: .effectivePrincipals) ?? []
+        strippedPrivateACL = try container.decodeIfPresent(Bool.self, forKey: .strippedPrivateACL) ?? false
+    }
+}
+
+/// Response from `POST /api/v1/ext/routes/workspace-hub-chat/conversations/{id}/trigger-run` (`202 Accepted`).
+public struct TriggerAgentRunResult: Sendable, Codable, Equatable, Hashable {
+    public let run: AgentRunSummary
+    public let visibilityScope: ConversationVisibilityScope?
+    public let message: ChatMessage?
+
+    public init(
+        run: AgentRunSummary,
+        visibilityScope: ConversationVisibilityScope? = nil,
+        message: ChatMessage? = nil
+    ) {
+        self.run = run
+        self.visibilityScope = visibilityScope
+        self.message = message
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case run
+        case visibilityScope = "visibility_scope"
+        case message
+    }
+}
+
+/// Request payload for Layer 1/2 Headless Agent Run API (`POST /api/v1/agent/runs`).
+public struct CreateAgentRunRequest: Sendable, Codable, Equatable, Hashable {
+    public let spaceID: String?
+    public let spaceSlug: String?
+    public let conversationID: String?
+    public let prompt: String
+    public let engine: String?
+    public let modelAlias: String?
+    public let mode: String?
+    public let executionLocality: String?
+    public let billingMode: String?
+    public let computeNodeID: String?
+    public let computeNodeSlug: String?
+    public let agentProfileID: String?
+    public let approvalMode: String?
+    public let locale: String?
+    public let wait: Bool?
+    public let timeoutSeconds: Int?
+
+    public init(
+        spaceID: String? = nil,
+        spaceSlug: String? = nil,
+        conversationID: String? = nil,
+        prompt: String,
+        engine: String? = nil,
+        modelAlias: String? = nil,
+        mode: String? = nil,
+        executionLocality: String? = nil,
+        billingMode: String? = nil,
+        computeNodeID: String? = nil,
+        computeNodeSlug: String? = nil,
+        agentProfileID: String? = nil,
+        approvalMode: String? = nil,
+        locale: String? = nil,
+        wait: Bool? = nil,
+        timeoutSeconds: Int? = nil
+    ) {
+        self.spaceID = spaceID
+        self.spaceSlug = spaceSlug
+        self.conversationID = conversationID
+        self.prompt = prompt
+        self.engine = engine
+        self.modelAlias = modelAlias
+        self.mode = mode
+        self.executionLocality = executionLocality
+        self.billingMode = billingMode
+        self.computeNodeID = computeNodeID
+        self.computeNodeSlug = computeNodeSlug
+        self.agentProfileID = agentProfileID
+        self.approvalMode = approvalMode
+        self.locale = locale
+        self.wait = wait
+        self.timeoutSeconds = timeoutSeconds
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case spaceID = "space_id"
+        case spaceSlug = "space_slug"
+        case conversationID = "conversation_id"
+        case prompt
+        case engine
+        case modelAlias = "model_alias"
+        case mode
+        case executionLocality = "execution_locality"
+        case billingMode = "billing_mode"
+        case computeNodeID = "compute_node_id"
+        case computeNodeSlug = "compute_node_slug"
+        case agentProfileID = "agent_profile_id"
+        case approvalMode = "approval_mode"
+        case locale
+        case wait
+        case timeoutSeconds = "timeout_seconds"
+    }
+}
+
+/// Core `AgentRun` model matching `fdbase/fdbase` `GET|POST /api/v1/agent/runs` OpenAPI 3.1 schema.
+public struct HeadlessAgentRun: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let orgID: String
+    public let spaceID: String
+    public let conversationID: String?
+    public let ownerNode: String?
+    public let engine: String
+    public let modelAlias: String
+    public let mode: String
+    public let status: String
+    public let executionLocality: String?
+    public let billingMode: String?
+    public let error: String?
+    public let startedAt: String?
+    public let finishedAt: String?
+    public let triggeredByUserID: String?
+
+    public init(
+        id: String,
+        orgID: String = "",
+        spaceID: String = "",
+        conversationID: String? = nil,
+        ownerNode: String? = nil,
+        engine: String = "",
+        modelAlias: String = "",
+        mode: String = "execute",
+        status: String = "running",
+        executionLocality: String? = nil,
+        billingMode: String? = nil,
+        error: String? = nil,
+        startedAt: String? = nil,
+        finishedAt: String? = nil,
+        triggeredByUserID: String? = nil
+    ) {
+        self.id = id
+        self.orgID = orgID
+        self.spaceID = spaceID
+        self.conversationID = conversationID
+        self.ownerNode = ownerNode
+        self.engine = engine
+        self.modelAlias = modelAlias
+        self.mode = mode
+        self.status = status
+        self.executionLocality = executionLocality
+        self.billingMode = billingMode
+        self.error = error
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.triggeredByUserID = triggeredByUserID
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case orgID = "org_id"
+        case spaceID = "space_id"
+        case conversationID = "conversation_id"
+        case ownerNode = "owner_node"
+        case engine
+        case modelAlias = "model_alias"
+        case mode
+        case status
+        case executionLocality = "execution_locality"
+        case billingMode = "billing_mode"
+        case error
+        case startedAt = "started_at"
+        case finishedAt = "finished_at"
+        case triggeredByUserID = "triggered_by_user_id"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = ResilientDecode.stringOrInt(from: container, forKey: .id) ?? ""
+        orgID = try container.decodeIfPresent(String.self, forKey: .orgID) ?? ""
+        spaceID = try container.decodeIfPresent(String.self, forKey: .spaceID) ?? ""
+        conversationID = ResilientDecode.nonBlank(try container.decodeIfPresent(String.self, forKey: .conversationID))
+        ownerNode = try container.decodeIfPresent(String.self, forKey: .ownerNode)
+        engine = try container.decodeIfPresent(String.self, forKey: .engine) ?? ""
+        modelAlias = try container.decodeIfPresent(String.self, forKey: .modelAlias) ?? ""
+        mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? "execute"
+        status = try container.decodeIfPresent(String.self, forKey: .status) ?? "running"
+        executionLocality = try container.decodeIfPresent(String.self, forKey: .executionLocality)
+        billingMode = try container.decodeIfPresent(String.self, forKey: .billingMode)
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+        startedAt = try container.decodeIfPresent(String.self, forKey: .startedAt)
+        finishedAt = try container.decodeIfPresent(String.self, forKey: .finishedAt)
+        triggeredByUserID = try container.decodeIfPresent(String.self, forKey: .triggeredByUserID)
+    }
+}
+
+/// Response from `POST /api/v1/agent/runs` (`StartRunResult`).
+public struct StartAgentRunResult: Sendable, Codable, Equatable, Hashable {
+    public let run: HeadlessAgentRun
+    public let output: String?
+    public let timedOut: Bool
+    public let leaseEpoch: Int64?
+
+    public init(
+        run: HeadlessAgentRun,
+        output: String? = nil,
+        timedOut: Bool = false,
+        leaseEpoch: Int64? = nil
+    ) {
+        self.run = run
+        self.output = output
+        self.timedOut = timedOut
+        self.leaseEpoch = leaseEpoch
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case run
+        case output
+        case timedOut = "timed_out"
+        case leaseEpoch = "lease_epoch"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        run = try container.decode(HeadlessAgentRun.self, forKey: .run)
+        output = try container.decodeIfPresent(String.self, forKey: .output)
+        timedOut = try container.decodeIfPresent(Bool.self, forKey: .timedOut) ?? false
+        leaseEpoch = try container.decodeIfPresent(Int64.self, forKey: .leaseEpoch)
+    }
+}
+
+/// Response from `GET /api/v1/agent/runs/{run_id}` (`GetAgentRunOutputBody`).
+public struct AgentRunDetail: Sendable, Codable, Equatable, Hashable {
+    public let run: HeadlessAgentRun
+    public let output: String?
+
+    public init(run: HeadlessAgentRun, output: String? = nil) {
+        self.run = run
+        self.output = output
+    }
+}
+
+/// Response from `POST /api/v1/agent/runs/{run_id}/cancel` (`CancelAgentRunOutputBody`).
+public struct CancelAgentRunResult: Sendable, Codable, Equatable, Hashable {
+    public let run: HeadlessAgentRun
+    public let canceled: Bool
+
+    public init(run: HeadlessAgentRun, canceled: Bool = true) {
+        self.run = run
+        self.canceled = canceled
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        run = try container.decode(HeadlessAgentRun.self, forKey: .run)
+        canceled = try container.decodeIfPresent(Bool.self, forKey: .canceled) ?? true
     }
 }
 
@@ -677,8 +1083,10 @@ public struct ChatMessage: Sendable, Codable, Equatable, Hashable, Identifiable 
         case toolSteps = "tool_steps"
         case toolMeta = "tool_meta"
         case createdAt = "created_at"
+        case sentAt = "sent_at"
         case runID = "run_id"
         case isStreaming = "is_streaming"
+        case status
         case seq
     }
 
@@ -711,9 +1119,16 @@ public struct ChatMessage: Sendable, Codable, Equatable, Hashable, Identifiable 
         } else {
             toolCalls = []
         }
-        createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
+        createdAt = try ResilientDecode.firstNonBlank(from: container, keys: [.createdAt, .sentAt])
         runID = try container.decodeIfPresent(String.self, forKey: .runID)
-        isStreaming = try container.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false
+        if let explicitStreaming = try container.decodeIfPresent(Bool.self, forKey: .isStreaming) {
+            isStreaming = explicitStreaming
+        } else {
+            let status = (try container.decodeIfPresent(String.self, forKey: .status))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            isStreaming = status == "streaming"
+        }
         seq = try container.decodeIfPresent(Int64.self, forKey: .seq)
     }
 

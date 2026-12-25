@@ -85,14 +85,33 @@ public protocol FDBAPIClientProtocol: Sendable {
     func fetchSpaceFile(endpoint: ServerEndpoint, spaceSlug: String, path: String) async throws -> FileContent
     func search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?) async throws -> [SearchHit]
 
-    // Conversations
+    // Conversations (proxied via /api/v1/ext/routes/workspace-hub-chat/*)
     func listConversations(endpoint: ServerEndpoint, spaceSlug: String?, limit: Int?, offset: Int?) async throws -> [ConversationSummary]
     func createConversation(endpoint: ServerEndpoint, request: CreateConversationRequest) async throws -> ConversationSummary
     func fetchUnreadSummary(endpoint: ServerEndpoint, spaceSlug: String?) async throws -> ConversationUnreadSummary
     func listMessages(endpoint: ServerEndpoint, conversationID: String, afterSeq: Int64?, limit: Int?) async throws -> [ChatMessage]
     func sendMessage(endpoint: ServerEndpoint, conversationID: String, request: SendMessageRequest) async throws -> SendMessageResult
+    func triggerConversationAgentRun(
+        endpoint: ServerEndpoint,
+        conversationID: String,
+        request: TriggerAgentRunRequest
+    ) async throws -> TriggerAgentRunResult
     func stopConversation(endpoint: ServerEndpoint, conversationID: String) async throws -> Bool
     func markConversationRead(endpoint: ServerEndpoint, conversationID: String, lastReadSeq: Int64) async throws -> Bool
+
+    // Host Layer 1/2 Headless Agent Run API (/api/v1/agent/runs)
+    func createAgentRun(endpoint: ServerEndpoint, request: CreateAgentRunRequest) async throws -> StartAgentRunResult
+    func listAgentRuns(
+        endpoint: ServerEndpoint,
+        spaceID: String?,
+        spaceSlug: String?,
+        conversationID: String?,
+        status: String?,
+        limit: Int?,
+        offset: Int?
+    ) async throws -> [HeadlessAgentRun]
+    func getAgentRun(endpoint: ServerEndpoint, runID: String) async throws -> AgentRunDetail
+    func cancelAgentRun(endpoint: ServerEndpoint, runID: String, reason: String?) async throws -> CancelAgentRunResult
 
     // HITL Approvals
     func listApprovals(endpoint: ServerEndpoint, status: String?, spaceSlug: String?, limit: Int?, offset: Int?) async throws -> [ApprovalItem]
@@ -109,6 +128,47 @@ public protocol FDBAPIClientProtocol: Sendable {
     // Dashboard & Extensions
     func fetchDashboardOverview(endpoint: ServerEndpoint, days: Int?, spaceSlug: String?) async throws -> DashboardOverview
     func fetchUIManifest(endpoint: ServerEndpoint) async throws -> UIManifest
+}
+
+public extension FDBAPIClientProtocol {
+    func triggerConversationAgentRun(
+        endpoint: ServerEndpoint,
+        conversationID: String,
+        request: TriggerAgentRunRequest
+    ) async throws -> TriggerAgentRunResult {
+        throw FDBAppError.pluginUnavailable(slug: FDBExtensionSlugs.workspaceHubChat)
+    }
+
+    func createAgentRun(
+        endpoint: ServerEndpoint,
+        request: CreateAgentRunRequest
+    ) async throws -> StartAgentRunResult {
+        throw FDBAppError.unexpected(typeName: "UnimplementedAgentRunAPI", detail: "createAgentRun")
+    }
+
+    func listAgentRuns(
+        endpoint: ServerEndpoint,
+        spaceID: String?,
+        spaceSlug: String?,
+        conversationID: String?,
+        status: String?,
+        limit: Int?,
+        offset: Int?
+    ) async throws -> [HeadlessAgentRun] {
+        []
+    }
+
+    func getAgentRun(endpoint: ServerEndpoint, runID: String) async throws -> AgentRunDetail {
+        throw FDBAppError.unexpected(typeName: "UnimplementedAgentRunAPI", detail: "getAgentRun")
+    }
+
+    func cancelAgentRun(
+        endpoint: ServerEndpoint,
+        runID: String,
+        reason: String?
+    ) async throws -> CancelAgentRunResult {
+        CancelAgentRunResult(run: HeadlessAgentRun(id: runID, status: "canceled"), canceled: true)
+    }
 }
 
 /// Native `URLSession.bytes` SSE streaming client contract (`FDBNetworking`).

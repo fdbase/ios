@@ -93,7 +93,13 @@ private struct ChatContentView: View {
                             }
                         }
 
-                        if viewModel.isLoading && viewModel.messages.isEmpty {
+                        if viewModel.isChatPluginUnavailable {
+                            ToneEmptyState(
+                                systemImage: "bubble.left.and.bubble.right",
+                                title: "协作频道暂未启用",
+                                message: "当前工作区尚未安装协作频道插件，请使用审批、空间与工作区视图，或联系管理员启用。"
+                            )
+                        } else if viewModel.isLoading && viewModel.messages.isEmpty {
                             HStack(spacing: ToneTokens.Spacing.space2) {
                                 ToneSpinner(size: ToneTokens.TouchTargets.iconMd)
                                 Text("正在加载对话记录…")
@@ -133,7 +139,9 @@ private struct ChatContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.colors.bg.color(for: colorScheme))
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            composerBar
+            if !viewModel.isChatPluginUnavailable {
+                composerBar
+            }
         }
         .task {
             if viewModel.messages.isEmpty && !viewModel.isLoading {

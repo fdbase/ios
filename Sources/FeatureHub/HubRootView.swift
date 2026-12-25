@@ -76,22 +76,26 @@ private struct HubContentView: View {
                         }
                     }
 
-                    // Single Primary CTA in viewport (P0-05)
-                    ToneButton(
-                        "新建对话",
-                        systemImage: "square.and.pencil",
-                        variant: .primary,
-                        isLoading: viewModel.isCreatingConversation,
-                        isDisabled: viewModel.isOffline,
-                        fullWidth: true,
-                        accessibilityIdentifier: "hub_new_chat_btn"
-                    ) {
-                        Task { await viewModel.createNewConversation() }
+                    if viewModel.isChatAvailable {
+                        // Single Primary CTA in viewport (P0-05)
+                        ToneButton(
+                            "新建对话",
+                            systemImage: "square.and.pencil",
+                            variant: .primary,
+                            isLoading: viewModel.isCreatingConversation,
+                            isDisabled: viewModel.isOffline,
+                            fullWidth: true,
+                            accessibilityIdentifier: "hub_new_chat_btn"
+                        ) {
+                            Task { await viewModel.createNewConversation() }
+                        }
                     }
 
                     pendingApprovalsCard
 
-                    recentConversationsSection
+                    if viewModel.isChatAvailable {
+                        recentConversationsSection
+                    }
 
                     if !viewModel.nativeWidgets.isEmpty || !viewModel.fallbackCards.isEmpty {
                         workspaceSlotsSection
