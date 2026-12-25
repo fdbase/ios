@@ -1,0 +1,456 @@
+import FDBCore
+import Foundation
+import Testing
+import ToneIR
+
+private actor MockToneIRAPIClient: FDBAPIClientProtocol {
+    var toneIRResponses: [String: Result<Data, any Error>] = [:]
+    var requestedToneIRPaths: [String] = []
+
+    var ontologyResponse: Result<OntologyActionExecuteResponse, any Error> = .success(
+        OntologyActionExecuteResponse(executionID: "exec_1", status: "succeeded")
+    )
+    var ontologyCalls: [(spaceSlug: String, namespace: String, actionType: String, request: OntologyActionExecuteRequest)] = []
+
+    var extensionRouteResponse: Result<Data, any Error> = .success(Data(#"{"status":"ok"}"#.utf8))
+    var extensionRouteCalls: [(slug: String, path: String, method: String, body: Data?, idempotencyKey: String?)] = []
+
+    var decidedApprovals: [(approvalID: String, decision: ApprovalDecision)] = []
+
+    func setToneIRResponse(_ result: Result<Data, any Error>, for path: String) {
+        toneIRResponses[path] = result
+    }
+
+    func setOntologyResponse(_ result: Result<OntologyActionExecuteResponse, any Error>) {
+        ontologyResponse = result
+    }
+
+    func setExtensionRouteResponse(_ result: Result<Data, any Error>) {
+        extensionRouteResponse = result
+    }
+
+    func fetchHealth(baseURL: String) async throws -> ServerHealthResponse { ServerHealthResponse() }
+    func fetchCapabilities(baseURL: String, ifNoneMatch: String?) async throws -> CachedResponse<ServerCapabilities> {
+        CachedResponse(value: ServerCapabilities(), etag: nil, notModified: false)
+    }
+    func fetchShellBootstrap(endpoint: ServerEndpoint, ifNoneMatch: String?) async throws -> CachedResponse<ShellBootstrap> {
+        CachedResponse(value: ShellBootstrap(), etag: nil, notModified: false)
+    }
+    func fetchBrand(endpoint: ServerEndpoint) async throws -> BrandConfig { BrandConfig() }
+    func login(endpoint: ServerEndpoint, request: LoginRequest) async throws -> LoginResponse { LoginResponse() }
+    func fetchAuthMe(endpoint: ServerEndpoint) async throws -> ShellAuthMe {
+        ShellAuthMe(user: UserProfile(id: "u1", username: "alice"))
+    }
+    func listAuthSessions(endpoint: ServerEndpoint) async throws -> [SessionInfo] { [] }
+    func revokeAuthSession(endpoint: ServerEndpoint, sessionID: String) async throws -> Bool { true }
+    func logout(endpoint: ServerEndpoint) async throws -> Bool { true }
+    func previewPairCode(baseURL: String, code: String) async throws -> PairCodePreview {
+        PairCodePreview(orgName: "", origin: baseURL, username: "", displayName: "", expiresAt: "")
+    }
+    func redeemPairCode(baseURL: String, request: PairCodeRedeemRequest) async throws -> PairCodeRedeemResponse {
+        PairCodeRedeemResponse(result: PairCodeRedeemResult(desktopToken: "", user: UserProfile(id: "u1", username: "alice")))
+    }
+    func listOIDCProviders(baseURL: String) async throws -> [OIDCProvider] { [] }
+    func exchangeDesktopOIDCCode(baseURL: String, request: DesktopExchangeRequest) async throws -> LoginResponse { LoginResponse() }
+    func listSpaces(endpoint: ServerEndpoint) async throws -> [SpaceSummary] { [] }
+    func fetchSpaceTree(endpoint: ServerEndpoint, spaceSlug: String, path: String?) async throws -> [FileTreeNode] { [] }
+    func fetchSpaceFile(endpoint: ServerEndpoint, spaceSlug: String, path: String) async throws -> FileContent { FileContent() }
+    func search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?) async throws -> [SearchHit] { [] }
+    func listConversations(endpoint: ServerEndpoint, spaceSlug: String?, limit: Int?, offset: Int?) async throws -> [ConversationSummary] { [] }
+    func createConversation(endpoint: ServerEndpoint, request: CreateConversationRequest) async throws -> ConversationSummary {
+        ConversationSummary(id: "c1", title: "新对话")
+    }
+    func fetchUnreadSummary(endpoint: ServerEndpoint, spaceSlug: String?) async throws -> ConversationUnreadSummary { ConversationUnreadSummary() }
+    func listMessages(endpoint: ServerEndpoint, conversationID: String, afterSeq: Int64?, limit: Int?) async throws -> [ChatMessage] { [] }
+    func sendMessage(endpoint: ServerEndpoint, conversationID: String, request: SendMessageRequest) async throws -> SendMessageResult { SendMessageResult() }
+    func stopConversation(endpoint: ServerEndpoint, conversationID: String) async throws -> Bool { true }
+    func markConversationRead(endpoint: ServerEndpoint, conversationID: String, lastReadSeq: Int64) async throws -> Bool { true }
+    func listApprovals(endpoint: ServerEndpoint, status: String?, spaceSlug: String?, limit: Int?, offset: Int?) async throws -> [ApprovalItem] { [] }
+    func fetchApprovalCount(endpoint: ServerEndpoint, status: String?, spaceSlug: String?) async throws -> ApprovalCountSummary { ApprovalCountSummary() }
+    func fetchApproval(endpoint: ServerEndpoint, approvalID: String) async throws -> ApprovalItem { ApprovalItem(id: approvalID, title: "审批") }
+    func fetchApprovalTimeline(endpoint: ServerEndpoint, approvalID: String) async throws -> [ApprovalTimelineEntry] { [] }
+    func decideApproval(
+        endpoint: ServerEndpoint,
+        approvalID: String,
+        decision: ApprovalDecision,
+        idempotencyKey: String
+    ) async throws -> DecideApprovalResponse {
+        decidedApprovals.append((approvalID, decision))
+        return DecideApprovalResponse(id: approvalID, status: decision.decision == .approve ? .approved : .rejected)
+    }
+    func fetchDashboardOverview(endpoint: ServerEndpoint, days: Int?, spaceSlug: String?) async throws -> DashboardOverview { DashboardOverview() }
+    func fetchUIManifest(endpoint: ServerEndpoint) async throws -> UIManifest { UIManifest() }
+
+    func fetchToneIRDocument(
+        endpoint: ServerEndpoint,
+        toneIREndpointPath: String,
+        expectedExtensionID: String?
+    ) async throws -> Data {
+        requestedToneIRPaths.append(toneIREndpointPath)
+        if let result = toneIRResponses[toneIREndpointPath] {
+            return try result.get()
+        }
+        throw FDBAppError.httpStatus(404, rawBody: "not found")
+    }
+
+    func executeOntologyAction(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        actionType: String,
+        request: OntologyActionExecuteRequest
+    ) async throws -> OntologyActionExecuteResponse {
+        ontologyCalls.append((spaceSlug, namespace, actionType, request))
+        return try ontologyResponse.get()
+    }
+
+    func invokeExtensionRoute(
+        endpoint: ServerEndpoint,
+        slug: String,
+        path: String,
+        method: String,
+        queryItems: [URLQueryItem],
+        bodyData: Data?,
+        idempotencyKey: String?,
+        extraHeaders: [String: String]
+    ) async throws -> Data {
+        extensionRouteCalls.append((slug, path, method, bodyData, idempotencyKey))
+        return try extensionRouteResponse.get()
+    }
+}
+
+@Suite("Dynamic Plugins, SlotDegrader render_mode & Real ToneIRCallbacks")
+struct DynamicPluginsAndActionsTests {
+    private let endpoint = ServerEndpoint(serverID: "srv_dyn", baseURL: "https://workspace.example.com")
+
+    @Test("SlotDegrader infers l2_iframe and preserves safeEntryURL when render_tier is missing but render_mode is iframe")
+    func infersL2IframeFromRenderModeAndPreservesSafeEntryURL() throws {
+        let json = """
+        {
+          "id": "pm-resource-drawer",
+          "slot": "resource.drawer",
+          "extension": "ext-pm",
+          "title": "Project Drawer",
+          "title_zh": "项目抽屉",
+          "entry": "/apps/ext-pm/drawer.html",
+          "props": {
+            "render_mode": "iframe",
+            "platforms": ["web", "desktop"],
+            "mobile_fallback": "summary_card"
+          }
+        }
+        """
+        let slot = try JSONDecoder().decode(UIManifestSlot.self, from: Data(json.utf8))
+        #expect(slot.renderTier == "l2_iframe")
+        #expect(slot.effectiveRenderMode == "iframe")
+        #expect(slot.effectiveEntryURL == "/apps/ext-pm/drawer.html")
+
+        let decision = SlotDegrader.resolve(slot: slot)
+        guard case let .renderSummaryCard(resolvedSlot, fallback, safeEntryURL) = decision else {
+            Issue.record("Expected .renderSummaryCard with preserved entryURL, got \(decision)")
+            return
+        }
+        #expect(resolvedSlot.id == "pm-resource-drawer")
+        #expect(fallback.mode == .summaryCard)
+        #expect(safeEntryURL == "/apps/ext-pm/drawer.html")
+    }
+
+    @Test("SlotDegrader resolves dynamic tone_ir_endpoint for both l1_block and l2_iframe summary_card slots")
+    func resolvesDynamicToneIREndpointSlots() throws {
+        // 1. l1_block without embedded meta.tone_ir, using tone_ir_endpoint (ext-pm milestones)
+        let l1DynamicJSON = """
+        {
+          "id": "pm.milestones.timeline",
+          "slot": "view.route",
+          "extension": "ext-pm",
+          "title": "Project Milestones",
+          "title_zh": "项目里程碑",
+          "render_tier": "l1_block",
+          "meta": {
+            "platforms": ["web", "desktop", "mobile"],
+            "tone_ir_endpoint": "/api/v1/ext/routes/ext-pm/mobile/milestones"
+          }
+        }
+        """
+        let l1Slot = try JSONDecoder().decode(UIManifestSlot.self, from: Data(l1DynamicJSON.utf8))
+        let l1Decision = SlotDegrader.resolve(slot: l1Slot)
+        guard case let .renderDynamicToneIR(resolvedL1, l1Path, _, _) = l1Decision else {
+            Issue.record("Expected l1_block with tone_ir_endpoint to resolve to .renderDynamicToneIR, got \(l1Decision)")
+            return
+        }
+        #expect(resolvedL1.id == "pm.milestones.timeline")
+        #expect(l1Path == "/api/v1/ext/routes/ext-pm/mobile/milestones")
+
+        // 2. l2_iframe (render_mode == "iframe", render_tier omitted) + summary_card + tone_ir_endpoint
+        let l2DynamicJSON = """
+        {
+          "id": "workspace-calendar-nav",
+          "slot": "nav.workspace",
+          "extension": "workspace-calendar",
+          "title": "Calendar",
+          "title_zh": "日程",
+          "entry_url": "/apps/workspace-calendar/index.html",
+          "meta": {
+            "render_mode": "iframe",
+            "platforms": ["web", "desktop"],
+            "mobile_fallback": "summary_card",
+            "tone_ir_endpoint": "/api/v1/ext/routes/workspace-calendar/mobile/summary"
+          }
+        }
+        """
+        let l2Slot = try JSONDecoder().decode(UIManifestSlot.self, from: Data(l2DynamicJSON.utf8))
+        #expect(l2Slot.renderTier == "l2_iframe")
+        let l2Decision = SlotDegrader.resolve(slot: l2Slot)
+        guard case let .renderDynamicToneIR(resolvedL2, l2Path, fallback, safeEntryURL) = l2Decision else {
+            Issue.record("Expected l2_iframe + summary_card + tone_ir_endpoint to resolve to .renderDynamicToneIR, got \(l2Decision)")
+            return
+        }
+        #expect(resolvedL2.extensionID == "workspace-calendar")
+        #expect(l2Path == "/api/v1/ext/routes/workspace-calendar/mobile/summary")
+        #expect(fallback?.mode == .summaryCard)
+        #expect(safeEntryURL == "/apps/workspace-calendar/index.html")
+    }
+
+    @Test("validateToneIREndpoint and SlotDegrader fail-closed reject absolute URLs, //, traversal, control chars, and cross-plugin routes")
+    func enforcesToneIREndpointSecurityBoundaries() {
+        // Valid same-plugin paths
+        let valid1 = SlotDegrader.validateToneIREndpoint(
+            "/api/v1/ext/routes/workspace-calendar/mobile/summary",
+            expectedExtensionID: "workspace-calendar"
+        )
+        #expect(valid1.isValid)
+        #expect(valid1.validated?.slug == "workspace-calendar")
+        #expect(valid1.validated?.subpath == "mobile/summary")
+
+        // Valid fdbase.-prefixed extensionID normalization
+        let valid2 = SlotDegrader.validateToneIREndpoint(
+            "/api/v1/ext/routes/workspace-hub-chat/mobile/summary?limit=10",
+            expectedExtensionID: "fdbase.workspace-hub-chat"
+        )
+        #expect(valid2.isValid)
+        #expect(valid2.validated?.queryParams.first == ExtensionRouteQueryParam(name: "limit", value: "10"))
+
+        // Malicious or non-compliant paths MUST fail
+        let invalidCases: [(path: String, expectedExt: String)] = [
+            ("", "ext-pm"),
+            ("https://evil.example/api/v1/ext/routes/ext-pm/mobile/summary", "ext-pm"),
+            ("http://127.0.0.1:8080/api/v1/ext/routes/ext-pm/mobile/summary", "ext-pm"),
+            ("javascript:alert(1)", "ext-pm"),
+            ("//evil.example/api/v1/ext/routes/ext-pm/mobile/summary", "ext-pm"),
+            ("/api/v1/ext/routes/ext-pm/../other/summary", "ext-pm"),
+            ("/api/v1/ext/routes/ext-pm/%2e%2e/other/summary", "ext-pm"),
+            ("/api/v1/ext/routes/ext-pm/%252e%252e/other/summary", "ext-pm"),
+            ("/api/v1/ext/routes/ext-pm/mobile\\summary", "ext-pm"),
+            ("/api/v1/ext/routes/ext-pm/mobile%5csummary", "ext-pm"),
+            ("/api/v1/ext/routes/ext-pm/mobile/summary%0d%0aX-Injected:1", "ext-pm"),
+            ("/api/v1/ext/routes/ext-pm/mobile/summary#frag", "ext-pm"),
+            ("/api/v1/ext/routes/ext-pm", "ext-pm"),
+            ("/api/v1/auth/me", "ext-pm"),
+            ("/apps/ext-pm/index.html", "ext-pm"),
+            // Cross-plugin impersonation MUST be blocked
+            ("/api/v1/ext/routes/workspace-projects/mobile/summary", "workspace-calendar"),
+            ("/api/v1/ext/routes/ext-pm/mobile/summary", ""),
+        ]
+
+        for testCase in invalidCases {
+            let res = SlotDegrader.validateToneIREndpoint(
+                testCase.path,
+                expectedExtensionID: testCase.expectedExt
+            )
+            #expect(!res.isValid, "Expected tone_ir_endpoint '\(testCase.path)' for '\(testCase.expectedExt)' to be rejected")
+
+            let slot = UIManifestSlot(
+                id: "bad-slot",
+                slot: "nav.workspace",
+                extensionID: testCase.expectedExt,
+                title: "Bad",
+                renderTier: "l2_iframe",
+                entryURL: "/apps/ext-pm/index.html",
+                meta: UIManifestSlotMeta(
+                    platforms: ["web"],
+                    mobileFallback: MobileFallbackPolicy(mode: .summaryCard),
+                    toneIREndpoint: testCase.path
+                )
+            )
+            if !testCase.path.isEmpty {
+                let decision = SlotDegrader.resolve(slot: slot)
+                if case .rejected = decision {
+                    // Expected
+                } else {
+                    Issue.record("Expected SlotDegrader.resolve to reject '\(testCase.path)', got \(decision)")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    @Test("DynamicToneIRSlotController fetches live tone.blocks/v1, validates security, degrades on network failure, and recovers on retry")
+    func dynamicSlotFetchValidateDegradeAndRetry() async throws {
+        let api = MockToneIRAPIClient()
+        let path = "/api/v1/ext/routes/workspace-calendar/mobile/summary"
+        let slot = UIManifestSlot(
+            id: "workspace-calendar-nav",
+            slot: "nav.workspace",
+            extensionID: "workspace-calendar",
+            title: "Calendar",
+            titleZh: "日程",
+            renderTier: "l2_iframe",
+            entryURL: "/apps/workspace-calendar/index.html",
+            meta: UIManifestSlotMeta(
+                platforms: ["web", "desktop"],
+                mobileFallback: MobileFallbackPolicy(mode: .summaryCard, hintZh: "离线时展示日程摘要"),
+                toneIREndpoint: path
+            )
+        )
+
+        let controller = DynamicToneIRSlotController(
+            slot: slot,
+            endpointPath: path,
+            endpoint: endpoint,
+            apiClient: api
+        )
+
+        // 1. Offline/network error degrades gracefully to summary state with calm HumanError
+        await api.setToneIRResponse(.failure(FDBAppError.networkUnavailable(detail: "offline")), for: path)
+        await controller.load()
+        guard case let .degraded(offlineErr) = controller.state else {
+            Issue.record("Expected .degraded on network failure, got \(controller.state)")
+            return
+        }
+        #expect(offlineErr.isRetryable == true)
+        #expect(!offlineErr.title.isEmpty)
+
+        // 2. Malicious XSS Tone IR response is blocked by DefaultToneIRValidator and stays degraded
+        let xssJSON = """
+        {
+          "schema_version": "tone.blocks/v1",
+          "blocks": [
+            { "id": "b1", "type": "MetricStrip", "title": "<script>alert(1)</script>" }
+          ]
+        }
+        """
+        await api.setToneIRResponse(.success(Data(xssJSON.utf8)), for: path)
+        await controller.load()
+        if case .degraded = controller.state {
+            // Expected fail-closed rejection
+        } else {
+            Issue.record("Expected XSS Tone IR payload to be rejected into .degraded, got \(controller.state)")
+        }
+
+        // 3. Retry after recovery loads and renders validated native tone.blocks/v1 document
+        let validJSON = """
+        {
+          "schema_version": "tone.blocks/v1",
+          "title": "今日日程",
+          "blocks": [
+            {
+              "id": "cal_metrics",
+              "type": "MetricStrip",
+              "items": [
+                { "label": "今日会议", "value": "3 场" },
+                { "label": "待确认", "value": "1 项" }
+              ]
+            }
+          ]
+        }
+        """
+        await api.setToneIRResponse(.success(Data(validJSON.utf8)), for: path)
+        await controller.load()
+        guard case let .loaded(document, isRefreshing) = controller.state else {
+            Issue.record("Expected .loaded after retry, got \(controller.state)")
+            return
+        }
+        #expect(isRefreshing == false)
+        #expect(document.title == "今日日程")
+        #expect(document.blocks.count == 1)
+        #expect(document.blocks.first?.blockType == .metricStrip)
+    }
+
+    @MainActor
+    @Test("ToneIRActionDispatcher and ToneIRActionSession execute real Ontology action://, controlled plugin routes, HITL approvals, and forms")
+    func executesRealToneIRCallbacks() async {
+        let api = MockToneIRAPIClient()
+        let session = ToneIRActionSession(endpoint: endpoint, apiClient: api)
+        var createdApprovalID: String?
+
+        // 1. action:// hitting HITL approval gate
+        await api.setOntologyResponse(
+            .success(
+                OntologyActionExecuteResponse(
+                    executionID: "exec_hitl",
+                    actionURI: "action://pm/reschedule_work_item_cycle",
+                    namespace: "pm",
+                    actionType: "reschedule_work_item_cycle",
+                    status: "pending_approval",
+                    requiresApproval: true,
+                    approvalID: "apv_hitl_77"
+                )
+            )
+        )
+        let hitlOutcome = await session.runAction(
+            actionURI: "action://pm/reschedule_work_item_cycle",
+            params: ["cycle_id": "sprint-12"],
+            defaultSpaceSlug: "engineering",
+            onPendingApprovalCreated: { createdApprovalID = $0 }
+        )
+        if case let .pendingApproval(approvalID, message) = hitlOutcome {
+            #expect(approvalID == "apv_hitl_77")
+            #expect(message.contains("审批"))
+        } else {
+            Issue.record("Expected .pendingApproval outcome, got \(String(describing: hitlOutcome))")
+        }
+        #expect(createdApprovalID == "apv_hitl_77")
+        let ontologyCalls = await api.ontologyCalls
+        #expect(ontologyCalls.count == 1)
+        #expect(ontologyCalls[0].spaceSlug == "engineering")
+        #expect(ontologyCalls[0].namespace == "pm")
+        #expect(ontologyCalls[0].actionType == "reschedule_work_item_cycle")
+        #expect(ontologyCalls[0].request.parameters["cycle_id"] == .string("sprint-12"))
+
+        // 2. Controlled relative extension route /api/v1/ext/routes/<slug>/...
+        await api.setExtensionRouteResponse(.success(Data(#"{"status":"ok","message":"已同步最新项目状态"}"#.utf8)))
+        let routeOutcome = await session.submitForm(
+            blockID: "form_sync",
+            actionURI: "/api/v1/ext/routes/ext-pm/mobile/sync",
+            values: ["fld_project": "apollo"],
+            expectedExtensionID: "ext-pm"
+        )
+        #expect(routeOutcome == .succeeded(message: "已同步最新项目状态"))
+        let routeCalls = await api.extensionRouteCalls
+        #expect(routeCalls.count == 1)
+        #expect(routeCalls[0].slug == "ext-pm")
+        #expect(routeCalls[0].path == "mobile/sync")
+        #expect(routeCalls[0].method == "POST")
+        #expect(routeCalls[0].idempotencyKey != nil)
+
+        // 3. Cross-plugin action route MUST be blocked without issuing HTTP call
+        let crossPluginOutcome = await session.runAction(
+            actionURI: "/api/v1/ext/routes/other-plugin/mobile/steal",
+            expectedExtensionID: "ext-pm"
+        )
+        if case .failed = crossPluginOutcome {
+            // Expected
+        } else {
+            Issue.record("Expected cross-plugin action route to fail, got \(String(describing: crossPluginOutcome))")
+        }
+        #expect(await api.extensionRouteCalls.count == 1)
+
+        // 4. Direct ApprovalActionCard decision without custom URI invokes decideApproval
+        let approveOutcome = await session.decideApproval(
+            blockID: "apv_direct_9",
+            actionURI: nil,
+            approved: true,
+            note: "确认无误"
+        )
+        if case .succeeded = approveOutcome {
+            // Expected
+        } else {
+            Issue.record("Expected direct approval decision to succeed, got \(String(describing: approveOutcome))")
+        }
+        let approvals = await api.decidedApprovals
+        #expect(approvals.count == 1)
+        #expect(approvals[0].approvalID == "apv_direct_9")
+        #expect(approvals[0].decision.decision == .approve)
+        #expect(approvals[0].decision.note == "确认无误")
+    }
+}

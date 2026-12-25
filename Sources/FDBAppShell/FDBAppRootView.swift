@@ -52,10 +52,45 @@ public final class FDBAppShellRouter {
     public var deepLinkedSpaceSlug: String?
     public var brandConfig: BrandConfig?
     public var themeMode: ThemeMode = .system
+    public var orgMode: String?
     public var pendingApprovalsCount: Int = 0
     public var pendingCrashReport: PendingCrashReport?
     public var isSendingCrashReport: Bool = false
     public var crashRecoveryError: HumanError?
+
+    public var isPersonalMode: Bool {
+        orgMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "opc"
+    }
+
+    /// Suppresses the Approvals tab in personal (`opc`) mode when there are zero pending
+    /// approvals; automatically surfaces it as soon as pending approvals arrive or the
+    /// organization upgrades to enterprise mode.
+    public var shouldShowApprovalsTab: Bool {
+        !(isPersonalMode && pendingApprovalsCount <= 0)
+    }
+
+    public var visibleTabs: [FDBMainTab] {
+        FDBMainTab.allCases.filter { tab in
+            if tab == .approvals {
+                return shouldShowApprovalsTab
+            }
+            return true
+        }
+    }
+
+    public func updateOrgMode(_ mode: String?) {
+        orgMode = mode
+        if !shouldShowApprovalsTab && selectedTab == .approvals {
+            selectedTab = .hub
+        }
+    }
+
+    public func updatePendingApprovalsCount(_ count: Int) {
+        pendingApprovalsCount = max(0, count)
+        if !shouldShowApprovalsTab && selectedTab == .approvals {
+            selectedTab = .hub
+        }
+    }
 
     public init(activeDeepLink: FDBDeepLink? = nil) {
         self.activeDeepLink = activeDeepLink
@@ -130,6 +165,7 @@ public final class FDBAppShellRouter {
     public func handleAuthenticated(_ profile: ServerProfile) {
         activeServer = profile
         brandConfig = nil
+        orgMode = nil
         pendingApprovalsCount = 0
         isAddingServer = false
         activeChatConversationID = nil
@@ -144,6 +180,7 @@ public final class FDBAppShellRouter {
         }
         await container.hydrateSPKIPins(for: server.id, baseURL: server.baseURL)
         brandConfig = try? await container.offlineCacheStore.readBrand(for: server.id)
+        orgMode = nil
         pendingApprovalsCount = 0
         activeChatConversationID = nil
         deepLinkedApprovalID = nil
@@ -344,6 +381,7 @@ public final class FDBAppShellRouter {
             activeServer = nil
         }
 
+        orgMode = nil
         pendingApprovalsCount = 0
         isAddingServer = false
         activeChatConversationID = nil
@@ -543,9 +581,12 @@ private struct AuthenticatedShellView: View {
                     router.brandConfig = brand
                 },
                 onPendingApprovalsCountChanged: { count in
-                    router.pendingApprovalsCount = count
+                    router.updatePendingApprovalsCount(count)
                 },
-                onSessionExpired: sessionExpiredHandler
+                onSessionExpired: sessionExpiredHandler,
+                onOrgModeChanged: { mode in
+                    router.updateOrgMode(mode)
+                }
             )
         )
 
@@ -556,7 +597,7 @@ private struct AuthenticatedShellView: View {
                 offlineCacheStore: container.offlineCacheStore,
                 biometricAuth: container.biometricAuth,
                 onPendingCountChanged: { count in
-                    router.pendingApprovalsCount = count
+                    router.updatePendingApprovalsCount(count)
                 },
                 onSessionExpired: sessionExpiredHandler
             )
@@ -568,7 +609,8 @@ private struct AuthenticatedShellView: View {
                 apiClient: container.apiClient,
                 offlineCacheStore: container.offlineCacheStore,
                 onOpenExternalURL: onOpenExternalCandidate,
-                onSessionExpired: sessionExpiredHandler
+                onSessionExpired: sessionExpiredHandler,
+                onOpenDeepLink: onOpenDeepLinkURI
             )
         )
 
@@ -657,7 +699,7 @@ private struct AuthenticatedShellView: View {
     }
 
     private var tabItems: [ToneTabItem] {
-        FDBMainTab.allCases.map { tab in
+        router.visibleTabs.map { tab in
             ToneTabItem(
                 id: tab.rawValue,
                 title: tab.title,

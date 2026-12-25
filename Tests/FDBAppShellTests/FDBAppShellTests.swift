@@ -166,4 +166,40 @@ struct FDBAppShellTests {
                 == "https://workspace.example.com/api/v1/ext/office/editor"
         )
     }
+
+    @MainActor
+    @Test("Personal mode (org.mode == opc) hides approvals tab when pendingApprovals == 0 and surfaces automatically when approvals arrive or upgraded to enterprise")
+    func personalModeApprovalsTabVisibility() {
+        let router = FDBAppShellRouter()
+
+        // Default / enterprise mode shows all 4 tabs
+        #expect(router.shouldShowApprovalsTab == true)
+        #expect(router.visibleTabs == [.hub, .approvals, .spaces, .settings])
+
+        // Switching to opc with 0 pending approvals hides approvals tab and falls back from .approvals to .hub
+        router.selectedTab = .approvals
+        router.updateOrgMode("opc")
+        router.updatePendingApprovalsCount(0)
+        #expect(router.isPersonalMode == true)
+        #expect(router.shouldShowApprovalsTab == false)
+        #expect(router.visibleTabs == [.hub, .spaces, .settings])
+        #expect(router.selectedTab == .hub)
+
+        // Pending approvals > 0 in opc mode automatically reveals approvals tab
+        router.updatePendingApprovalsCount(1)
+        #expect(router.shouldShowApprovalsTab == true)
+        #expect(router.visibleTabs == [.hub, .approvals, .spaces, .settings])
+
+        // Clearing approvals back to 0 in opc mode hides approvals tab again
+        router.selectedTab = .approvals
+        router.updatePendingApprovalsCount(0)
+        #expect(router.shouldShowApprovalsTab == false)
+        #expect(router.selectedTab == .hub)
+
+        // Upgrading to enterprise keeps approvals tab visible even at 0 pending
+        router.updateOrgMode("enterprise")
+        #expect(router.isPersonalMode == false)
+        #expect(router.shouldShowApprovalsTab == true)
+        #expect(router.visibleTabs == [.hub, .approvals, .spaces, .settings])
+    }
 }

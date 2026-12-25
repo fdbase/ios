@@ -9,6 +9,37 @@ public enum SpacesPane: String, Sendable, Equatable, Hashable {
     case search
 }
 
+public struct SpaceNativeWidgetItem: Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { slot.id }
+    public let slot: UIManifestSlot
+    public let document: ToneIRDocument
+
+    public init(slot: UIManifestSlot, document: ToneIRDocument) {
+        self.slot = slot
+        self.document = document
+    }
+}
+
+public struct SpaceDynamicSlotItem: Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { slot.id }
+    public let slot: UIManifestSlot
+    public let endpointPath: String
+    public let fallback: MobileFallbackPolicy
+    public let safeEntryURL: String?
+
+    public init(
+        slot: UIManifestSlot,
+        endpointPath: String,
+        fallback: MobileFallbackPolicy = MobileFallbackPolicy(mode: .summaryCard),
+        safeEntryURL: String? = nil
+    ) {
+        self.slot = slot
+        self.endpointPath = endpointPath
+        self.fallback = fallback
+        self.safeEntryURL = safeEntryURL
+    }
+}
+
 public struct SpaceFallbackCardItem: Sendable, Equatable, Hashable, Identifiable {
     public var id: String { slot.id }
     public let slot: UIManifestSlot
@@ -41,6 +72,8 @@ public final class SpacesViewModel {
     public var previewFile: FileContent?
     public var searchQuery: String = ""
     public var searchHits: [SearchHit] = []
+    public var nativeWidgets: [SpaceNativeWidgetItem] = []
+    public var dynamicSlots: [SpaceDynamicSlotItem] = []
     public var fallbackCards: [SpaceFallbackCardItem] = []
 
     public var isLoading: Bool = false
@@ -48,24 +81,34 @@ public final class SpacesViewModel {
     public var isOffline: Bool = false
     public var error: HumanError?
 
+    public let toneIRActionSession: ToneIRActionSession
+
     private let endpoint: ServerEndpoint
     private let apiClient: any FDBAPIClientProtocol
     private let offlineCacheStore: any OfflineCacheStoreProtocol
     private let onOpenExternalURL: (@MainActor (String) -> Void)?
+    private let onOpenDeepLink: (@MainActor (String) -> Void)?
     private let onSessionExpired: (@MainActor () -> Void)?
+    private var dynamicControllers: [String: DynamicToneIRSlotController] = [:]
 
     public init(
         endpoint: ServerEndpoint,
         apiClient: any FDBAPIClientProtocol,
         offlineCacheStore: any OfflineCacheStoreProtocol,
         onOpenExternalURL: (@MainActor (String) -> Void)? = nil,
-        onSessionExpired: (@MainActor () -> Void)? = nil
+        onSessionExpired: (@MainActor () -> Void)? = nil,
+        onOpenDeepLink: (@MainActor (String) -> Void)? = nil
     ) {
         self.endpoint = endpoint
         self.apiClient = apiClient
         self.offlineCacheStore = offlineCacheStore
         self.onOpenExternalURL = onOpenExternalURL
         self.onSessionExpired = onSessionExpired
+        self.onOpenDeepLink = onOpenDeepLink
+        self.toneIRActionSession = ToneIRActionSession(
+            endpoint: endpoint,
+            apiClient: apiClient
+        )
     }
 
     public func loadSpaces() async {
@@ -94,7 +137,19 @@ public final class SpacesViewModel {
         case let .success(fetchedSpaces):
             try? await offlineCacheStore.cacheSpaces(fetchedSpaces, for: endpoint.serverID)
             spaces = fetchedSpaces
-            fallbackCards = manifest.map(Self.resolveSpaceFallbacks) ?? []
+            if let manifest {
+                let resolved = Self.resolveSpaceSlots(manifest)
+                nativeWidgets = resolved.nativeWidgets
+                dynamicSlots = resolved.dynamicSlots
+                fallbackCards = resolved.fallbackCards
+                let validKeys = Set(resolved.dynamicSlots.map { "\($0.slot.id)::\($0.endpointPath)" })
+                dynamicControllers = dynamicControllers.filter { validKeys.contains($0.key) }
+            } else {
+                nativeWidgets = []
+                dynamicSlots = []
+                fallbackCards = []
+                dynamicControllers = [:]
+            }
             isLoading = false
             isOffline = false
             error = nil
@@ -214,11 +269,76 @@ public final class SpacesViewModel {
         onOpenExternalURL?(url)
     }
 
+    public func openDeepLink(_ uri: String) {
+        onOpenDeepLink?(uri)
+    }
+
+    public func openApprovalDetail(_ approvalID: String?) {
+        if let approvalID, !approvalID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            onOpenDeepLink?("fdb://approvals/\(approvalID)")
+        } else {
+            onOpenDeepLink?("fdb://approvals")
+        }
+    }
+
+    public func dynamicController(for item: SpaceDynamicSlotItem) -> DynamicToneIRSlotController {
+        let key = "\(item.slot.id)::\(item.endpointPath)"
+        if let existing = dynamicControllers[key] {
+            return existing
+        }
+        let controller = DynamicToneIRSlotController(
+            slot: item.slot,
+            endpointPath: item.endpointPath,
+            fallback: item.fallback,
+            safeEntryURL: item.safeEntryURL,
+            endpoint: endpoint,
+            apiClient: apiClient,
+            defaultSpaceSlug: { [weak self] in
+                self?.activeSpace?.slug ?? self?.spaces.first?.slug
+            },
+            onOpenDeepLink: { [weak self] uri in
+                self?.openDeepLink(uri)
+            },
+            onOpenExternalURL: { [weak self] url in
+                self?.openExternalURL(url)
+            },
+            onSessionExpired: { [weak self] in
+                self?.onSessionExpired?()
+            }
+        )
+        dynamicControllers[key] = controller
+        return controller
+    }
+
+    public func makeToneIRCallbacks(expectedExtensionID: String? = nil) -> ToneIRCallbacks {
+        toneIRActionSession.makeCallbacks(
+            defaultSpaceSlug: { [weak self] in
+                self?.activeSpace?.slug ?? self?.spaces.first?.slug
+            },
+            expectedExtensionID: expectedExtensionID,
+            onOpenDeepLink: { [weak self] uri in
+                self?.openDeepLink(uri)
+            },
+            onOpenExternalURL: { [weak self] url in
+                self?.openExternalURL(url)
+            },
+            onSessionExpired: { [weak self] in
+                self?.onSessionExpired?()
+            }
+        )
+    }
+
     public func clearError() {
         error = nil
     }
 
     // MARK: - Private Helpers
+
+    private struct ResolvedSpaceSlots {
+        let nativeWidgets: [SpaceNativeWidgetItem]
+        let dynamicSlots: [SpaceDynamicSlotItem]
+        let fallbackCards: [SpaceFallbackCardItem]
+    }
 
     private func loadTree(space: SpaceSummary, path: String, nextStack: [String]) async {
         pane = .tree
@@ -274,21 +394,44 @@ public final class SpacesViewModel {
         }
     }
 
-    private static func resolveSpaceFallbacks(_ manifest: UIManifest) -> [SpaceFallbackCardItem] {
-        manifest.slots
+    private static func resolveSpaceSlots(_ manifest: UIManifest) -> ResolvedSpaceSlots {
+        var natives: [SpaceNativeWidgetItem] = []
+        var dynamics: [SpaceDynamicSlotItem] = []
+        var fallbacks: [SpaceFallbackCardItem] = []
+
+        let sorted = manifest.slots
             .filter { spaceSlots.contains($0.slot) }
             .sorted { $0.order < $1.order }
-            .compactMap { slot in
-                switch SlotDegrader.resolve(slot: slot, allowedEntryOrigins: manifest.allowedEntryOrigins) {
-                case let .renderSummaryCard(resolvedSlot, fallback, safeEntryURL):
-                    return SpaceFallbackCardItem(
+
+        for slot in sorted {
+            switch SlotDegrader.resolve(slot: slot, allowedEntryOrigins: manifest.allowedEntryOrigins) {
+            case let .renderNativeL1(resolvedSlot, document):
+                natives.append(SpaceNativeWidgetItem(slot: resolvedSlot, document: document))
+            case let .renderDynamicToneIR(resolvedSlot, endpointPath, fallback, safeEntryURL):
+                dynamics.append(
+                    SpaceDynamicSlotItem(
+                        slot: resolvedSlot,
+                        endpointPath: endpointPath,
+                        fallback: fallback ?? MobileFallbackPolicy(mode: .summaryCard),
+                        safeEntryURL: safeEntryURL
+                    )
+                )
+            case let .renderSummaryCard(resolvedSlot, fallback, safeEntryURL):
+                fallbacks.append(
+                    SpaceFallbackCardItem(
                         slot: resolvedSlot,
                         fallback: fallback,
                         safeEntryURL: safeEntryURL
                     )
-                default:
-                    return nil
-                }
+                )
+            case .hideSlot, .rejected:
+                break
             }
+        }
+        return ResolvedSpaceSlots(
+            nativeWidgets: natives,
+            dynamicSlots: dynamics,
+            fallbackCards: fallbacks
+        )
     }
 }

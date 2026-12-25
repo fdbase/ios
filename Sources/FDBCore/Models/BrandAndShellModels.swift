@@ -283,4 +283,15 @@ public struct ShellBootstrap: Sendable, Codable, Equatable, Hashable {
         profile = try container.decodeIfPresent(String.self, forKey: .profile)
         uiManifest = try container.decodeIfPresent(UIManifest.self, forKey: .uiManifest) ?? UIManifest()
     }
+
+    /// Resolves the effective organization operating mode (`"opc"` vs `"enterprise"`),
+    /// preferring `me.org.mode` and falling back to `setup.mode`.
+    public var effectiveOrgMode: String? {
+        ResilientDecode.nonBlank(me?.org?.mode) ?? ResilientDecode.nonBlank(setup.mode)
+    }
+
+    /// Returns `true` when the workspace is operating in personal (`opc`) mode.
+    public var isPersonalMode: Bool {
+        effectiveOrgMode?.lowercased() == "opc"
+    }
 }
