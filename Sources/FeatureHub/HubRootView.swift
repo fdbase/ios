@@ -4,7 +4,7 @@ import ToneIR
 import ToneUI
 
 /// Pure Tone UI v1.3 personal command hub displaying pending approvals, recent conversations,
-/// a single Primary CTA「新建对话」, and L1 Tone IR / `ui-manifest` workspace slots.
+/// a single Primary CTA「新建对话」, dynamic `nav.workspace` extension apps, and L1 Tone IR slots.
 public struct HubRootView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
@@ -52,7 +52,7 @@ private struct HubContentView: View {
                         accessibilityLabel: "刷新指挥中心",
                         isDisabled: viewModel.isLoading
                     ) {
-                        Task { await viewModel.load() }
+                        Task { await viewModel.refreshManifest() }
                     }
                 }
             )
@@ -91,13 +91,21 @@ private struct HubContentView: View {
                         }
                     }
 
-                    pendingApprovalsCard
+                    if viewModel.shouldShowApprovalsCard {
+                        pendingApprovalsCard
+                    }
+
+                    if !viewModel.extensionApps.isEmpty {
+                        extensionAppsSection
+                    }
 
                     if viewModel.isChatAvailable {
                         recentConversationsSection
                     }
 
-                    if !viewModel.nativeWidgets.isEmpty || !viewModel.fallbackCards.isEmpty {
+                    if !viewModel.nativeWidgets.isEmpty
+                        || !viewModel.dynamicWidgets.isEmpty
+                        || !viewModel.fallbackCards.isEmpty {
                         workspaceSlotsSection
                     }
                 }
@@ -105,15 +113,28 @@ private struct HubContentView: View {
                 .padding(.vertical, ToneTokens.Spacing.space5)
             }
             .refreshable {
-                await viewModel.load()
+                await viewModel.refreshManifest()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.colors.bg.color(for: colorScheme))
         .task {
-            if viewModel.conversations.isEmpty && viewModel.spaces.isEmpty && !viewModel.isLoading {
+            if viewModel.conversations.isEmpty
+                && viewModel.spaces.isEmpty
+                && viewModel.extensionApps.isEmpty
+                && !viewModel.isLoading {
                 await viewModel.load()
             }
+        }
+        .sheet(item: $viewModel.selectedExtensionApp) { app in
+            HubExtensionAppDetailSheet(
+                app: app,
+                viewModel: viewModel,
+                onClose: {
+                    viewModel.dismissExtensionApp()
+                }
+            )
+            .presentationDetents([.large])
         }
     }
 
@@ -149,6 +170,78 @@ private struct HubContentView: View {
         }
         .buttonStyle(TonePressButtonStyle(pressedScale: ToneMotion.pressScaleCard))
         .accessibilityLabel("待处理审批 \(viewModel.pendingApprovalsCount) 项")
+    }
+
+    private var extensionAppsSection: some View {
+        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
+            HStack(spacing: ToneTokens.Spacing.space2) {
+                Text("应用与扩展")
+                    .toneFont(.lg, weight: .semibold)
+                    .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                Spacer(minLength: ToneTokens.Spacing.space2)
+                Text("\(viewModel.extensionApps.count) 项")
+                    .toneFont(.xs, weight: .medium, monospacedDigits: true)
+                    .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+            }
+
+            ToneCard(padding: 0) {
+                VStack(spacing: 0) {
+                    ForEach(Array(viewModel.extensionApps.enumerated()), id: \.element.id) { index, app in
+                        if index > 0 {
+                            ToneDivider(subtle: true)
+                                .padding(.leading, ToneTokens.Spacing.space4)
+                        }
+                        extensionAppRow(app)
+                    }
+                }
+            }
+        }
+    }
+
+    private func extensionAppRow(_ app: HubExtensionAppItem) -> some View {
+        Button {
+            viewModel.selectExtensionApp(app)
+        } label: {
+            HStack(spacing: ToneTokens.Spacing.space3) {
+                Image(systemName: app.systemImage)
+                    .font(.system(size: ToneTokens.TouchTargets.iconMd, weight: .medium))
+                    .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
+                    .frame(width: ToneTokens.TouchTargets.iconXl, height: ToneTokens.TouchTargets.iconXl)
+                    .background(theme.colors.bgSubtle.color(for: colorScheme))
+                    .toneClipped(.md)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: ToneTokens.Spacing.space0_5) {
+                    Text(app.title)
+                        .toneFont(.base, weight: .medium)
+                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                        .lineLimit(1)
+
+                    if let subtitle = app.subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .toneFont(.caption, weight: .regular)
+                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: ToneTokens.Spacing.space2)
+
+                if !app.modeBadgeTitle.isEmpty {
+                    ToneBadge(app.modeBadgeTitle, tone: .neutral)
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: ToneTokens.TouchTargets.iconSm, weight: .medium))
+                    .foregroundStyle(theme.colors.inkFaint.color(for: colorScheme))
+            }
+            .padding(.horizontal, ToneTokens.Spacing.space4)
+            .padding(.vertical, ToneTokens.Spacing.space3)
+            .frame(minHeight: ToneTokens.TouchTargets.iosMinPt, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("hub_extension_app_\(app.id)")
     }
 
     private var recentConversationsSection: some View {
@@ -233,37 +326,158 @@ private struct HubContentView: View {
     }
 
     private var workspaceSlotsSection: some View {
-        let callbacks = ToneIRCallbacks(
-            onOpenDeepLink: { uri in
-                Task { @MainActor in
-                    viewModel.openDeepLink(uri)
-                }
-            },
-            onOpenExternalURL: { url in
-                Task { @MainActor in
-                    viewModel.openExternalURL(url)
-                }
-            }
-        )
-
-        return VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
+        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
             Text("工作区视图")
                 .toneFont(.lg, weight: .semibold)
                 .foregroundStyle(theme.colors.ink.color(for: colorScheme))
 
-            ForEach(viewModel.nativeWidgets) { widget in
-                ToneIRDocumentView(document: widget.document, callbacks: callbacks)
-            }
+            ToneIRActionFeedbackBanner(
+                isExecuting: viewModel.toneIRActionSession.isExecuting,
+                outcome: viewModel.toneIRActionSession.outcome,
+                onOpenApproval: { approvalID in
+                    viewModel.openApprovalDetail(approvalID)
+                },
+                onDismiss: {
+                    viewModel.toneIRActionSession.clearOutcome()
+                }
+            )
 
-            ForEach(viewModel.fallbackCards) { item in
-                UIManifestFallbackCard(
+            hubNativeWidgetsList
+            hubDynamicWidgetsList
+            hubFallbackCardsList
+        }
+    }
+
+    private var hubNativeWidgetsList: some View {
+        ForEach(viewModel.nativeWidgets) { widget in
+            ToneIRDocumentView(
+                document: widget.document,
+                callbacks: viewModel.makeToneIRCallbacks(expectedExtensionID: widget.slot.extensionID)
+            )
+        }
+    }
+
+    private var hubDynamicWidgetsList: some View {
+        ForEach(viewModel.dynamicWidgets) { item in
+            DynamicToneIRSlotView(
+                controller: viewModel.dynamicController(
                     slot: item.slot,
+                    endpointPath: item.endpointPath,
                     fallback: item.fallback,
-                    safeEntryURL: item.safeEntryURL,
-                    onOpenInBrowser: item.safeEntryURL == nil ? nil : { url in
-                        viewModel.openExternalURL(url)
+                    safeEntryURL: item.safeEntryURL
+                ),
+                onOpenApproval: { approvalID in
+                    viewModel.openApprovalDetail(approvalID)
+                },
+                onOpenExternalURL: { url in
+                    viewModel.openExternalURL(url)
+                }
+            )
+        }
+    }
+
+    private var hubFallbackCardsList: some View {
+        ForEach(viewModel.fallbackCards) { item in
+            UIManifestFallbackCard(
+                slot: item.slot,
+                fallback: item.fallback,
+                safeEntryURL: item.safeEntryURL,
+                onOpenInBrowser: item.safeEntryURL == nil ? nil : { url in
+                    viewModel.openExternalURL(url)
+                }
+            )
+        }
+    }
+}
+
+private struct HubExtensionAppDetailSheet: View {
+    let app: HubExtensionAppItem
+    @Bindable var viewModel: HubViewModel
+    let onClose: () -> Void
+
+    var body: some View {
+        ToneSheet(title: app.title, onClose: onClose) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
+                    ToneIRActionFeedbackBanner(
+                        isExecuting: viewModel.toneIRActionSession.isExecuting,
+                        outcome: viewModel.toneIRActionSession.outcome,
+                        onOpenApproval: { approvalID in
+                            onClose()
+                            viewModel.openApprovalDetail(approvalID)
+                        },
+                        onDismiss: {
+                            viewModel.toneIRActionSession.clearOutcome()
+                        }
+                    )
+
+                    switch app.decision {
+                    case let .renderDynamicToneIR(slot, endpointPath, fallback, safeEntryURL):
+                        DynamicToneIRSlotView(
+                            controller: viewModel.dynamicController(
+                                slot: slot,
+                                endpointPath: endpointPath,
+                                fallback: fallback,
+                                safeEntryURL: safeEntryURL
+                            ),
+                            onOpenApproval: { approvalID in
+                                onClose()
+                                viewModel.openApprovalDetail(approvalID)
+                            },
+                            onOpenExternalURL: { url in
+                                viewModel.openExternalURL(url)
+                            }
+                        )
+
+                    case let .renderNativeL1(slot, document):
+                        ToneIRDocumentView(
+                            document: document,
+                            callbacks: viewModel.makeToneIRCallbacks(expectedExtensionID: slot.extensionID)
+                        )
+
+                    case let .renderSummaryCard(slot, fallback, safeEntryURL):
+                        UIManifestFallbackCard(
+                            slot: slot,
+                            fallback: fallback,
+                            safeEntryURL: safeEntryURL,
+                            onOpenInBrowser: safeEntryURL == nil ? nil : { url in
+                                viewModel.openExternalURL(url)
+                            }
+                        )
+
+                    case .hideSlot, .rejected:
+                        ToneEmptyState(
+                            systemImage: "puzzlepiece.extension",
+                            title: "此扩展暂未提供移动端视图"
+                        )
                     }
-                )
+
+                    ForEach(app.relatedDynamicSlots) { related in
+                        DynamicToneIRSlotView(
+                            controller: viewModel.dynamicController(
+                                slot: related.slot,
+                                endpointPath: related.endpointPath,
+                                fallback: related.fallback,
+                                safeEntryURL: related.safeEntryURL
+                            ),
+                            onOpenApproval: { approvalID in
+                                onClose()
+                                viewModel.openApprovalDetail(approvalID)
+                            },
+                            onOpenExternalURL: { url in
+                                viewModel.openExternalURL(url)
+                            }
+                        )
+                    }
+
+                    ForEach(app.relatedNativeWidgets) { related in
+                        ToneIRDocumentView(
+                            document: related.document,
+                            callbacks: viewModel.makeToneIRCallbacks(expectedExtensionID: related.slot.extensionID)
+                        )
+                    }
+                }
+                .padding(.vertical, ToneTokens.Spacing.space2)
             }
         }
     }

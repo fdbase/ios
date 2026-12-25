@@ -136,6 +136,16 @@ public struct ToneIRSlotView: View {
         switch SlotDegrader.resolve(slot: slot, allowedEntryOrigins: allowedEntryOrigins) {
         case let .renderNativeL1(_, document):
             ToneIRDocumentView(document: document, callbacks: callbacks)
+        case let .renderDynamicToneIR(resolvedSlot, _, fallback, safeEntryURL):
+            UIManifestFallbackCard(
+                slot: resolvedSlot,
+                fallback: fallback ?? MobileFallbackPolicy(mode: .summaryCard),
+                safeEntryURL: safeEntryURL,
+                locale: locale,
+                onOpenInBrowser: safeEntryURL == nil ? nil : { url in
+                    callbacks.onOpenExternalURL(url)
+                }
+            )
         case let .renderSummaryCard(resolvedSlot, fallback, safeEntryURL):
             UIManifestFallbackCard(
                 slot: resolvedSlot,

@@ -224,23 +224,69 @@ private struct SpacesContentView: View {
             }
         }
 
-        if !viewModel.fallbackCards.isEmpty {
-            VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
-                Text("扩展功能")
-                    .toneFont(.lg, weight: .semibold)
-                    .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+        if !viewModel.nativeWidgets.isEmpty
+            || !viewModel.dynamicSlots.isEmpty
+            || !viewModel.fallbackCards.isEmpty {
+            spaceExtensionsSection
+        }
+    }
 
-                ForEach(viewModel.fallbackCards) { item in
-                    UIManifestFallbackCard(
-                        slot: item.slot,
-                        fallback: item.fallback,
-                        safeEntryURL: item.safeEntryURL,
-                        onOpenInBrowser: item.safeEntryURL == nil ? nil : { url in
-                            viewModel.openExternalURL(url)
-                        }
-                    )
+    private var spaceExtensionsSection: some View {
+        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
+            Text("扩展功能")
+                .toneFont(.lg, weight: .semibold)
+                .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+
+            ToneIRActionFeedbackBanner(
+                isExecuting: viewModel.toneIRActionSession.isExecuting,
+                outcome: viewModel.toneIRActionSession.outcome,
+                onOpenApproval: { approvalID in
+                    viewModel.openApprovalDetail(approvalID)
+                },
+                onDismiss: {
+                    viewModel.toneIRActionSession.clearOutcome()
                 }
-            }
+            )
+
+            spaceNativeWidgetsList
+            spaceDynamicSlotsList
+            spaceFallbackCardsList
+        }
+    }
+
+    private var spaceNativeWidgetsList: some View {
+        ForEach(viewModel.nativeWidgets) { widget in
+            ToneIRDocumentView(
+                document: widget.document,
+                callbacks: viewModel.makeToneIRCallbacks(expectedExtensionID: widget.slot.extensionID)
+            )
+        }
+    }
+
+    private var spaceDynamicSlotsList: some View {
+        ForEach(viewModel.dynamicSlots) { item in
+            DynamicToneIRSlotView(
+                controller: viewModel.dynamicController(for: item),
+                onOpenApproval: { approvalID in
+                    viewModel.openApprovalDetail(approvalID)
+                },
+                onOpenExternalURL: { url in
+                    viewModel.openExternalURL(url)
+                }
+            )
+        }
+    }
+
+    private var spaceFallbackCardsList: some View {
+        ForEach(viewModel.fallbackCards) { item in
+            UIManifestFallbackCard(
+                slot: item.slot,
+                fallback: item.fallback,
+                safeEntryURL: item.safeEntryURL,
+                onOpenInBrowser: item.safeEntryURL == nil ? nil : { url in
+                    viewModel.openExternalURL(url)
+                }
+            )
         }
     }
 

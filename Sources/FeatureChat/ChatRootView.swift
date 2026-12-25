@@ -93,6 +93,17 @@ private struct ChatContentView: View {
                             }
                         }
 
+                        ToneIRActionFeedbackBanner(
+                            isExecuting: viewModel.toneIRActionSession.isExecuting,
+                            outcome: viewModel.toneIRActionSession.outcome,
+                            onOpenApproval: { approvalID in
+                                viewModel.openApprovalDetail(approvalID)
+                            },
+                            onDismiss: {
+                                viewModel.toneIRActionSession.clearOutcome()
+                            }
+                        )
+
                         if viewModel.isChatPluginUnavailable {
                             ToneEmptyState(
                                 systemImage: "bubble.left.and.bubble.right",
@@ -118,8 +129,7 @@ private struct ChatContentView: View {
                             ForEach(viewModel.messages) { item in
                                 ChatMessageBubbleView(
                                     item: item,
-                                    onOpenDeepLink: { uri in viewModel.openDeepLink(uri) },
-                                    onOpenExternalURL: { url in viewModel.openExternalURL(url) }
+                                    callbacks: viewModel.makeToneIRCallbacks()
                                 )
                                 .id(item.id)
                             }
@@ -211,19 +221,10 @@ private struct ChatMessageBubbleView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     let item: ChatMessageUIItem
-    let onOpenDeepLink: (String) -> Void
-    let onOpenExternalURL: (String) -> Void
+    let callbacks: ToneIRCallbacks
 
     var body: some View {
         let isUser = item.message.role == .user
-        let callbacks = ToneIRCallbacks(
-            onOpenDeepLink: { uri in
-                Task { @MainActor in onOpenDeepLink(uri) }
-            },
-            onOpenExternalURL: { url in
-                Task { @MainActor in onOpenExternalURL(url) }
-            }
-        )
 
         HStack {
             if isUser {

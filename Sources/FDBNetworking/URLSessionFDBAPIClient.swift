@@ -863,6 +863,90 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         }
     }
 
+    // MARK: - Dynamic Plugin Tone IR & Ontology Actions
+
+    public func fetchToneIRDocument(
+        endpoint: ServerEndpoint,
+        toneIREndpointPath: String,
+        expectedExtensionID: String? = nil
+    ) async throws -> Data {
+        let validated: ValidatedToneIREndpoint
+        switch ToneIREndpointValidator.validate(toneIREndpointPath, expectedExtensionID: expectedExtensionID) {
+        case let .valid(route):
+            validated = route
+        case let .invalid(reason):
+            throw FDBAppError.problem(
+                ProblemDetail(
+                    code: "validation_failed",
+                    status: 422,
+                    title: "Invalid tone_ir_endpoint",
+                    detail: reason
+                )
+            )
+        }
+
+        let data = try await invokeExtensionRoute(
+            endpoint: endpoint,
+            slug: validated.slug,
+            path: validated.subpath,
+            method: "GET",
+            queryItems: validated.queryParams.map { URLQueryItem(name: $0.name, value: $0.value) },
+            bodyData: nil,
+            idempotencyKey: nil,
+            extraHeaders: [:]
+        )
+
+        if data.count > ToneIRDocument.maxRawBytes {
+            throw FDBAppError.httpStatus(413, rawBody: "tone_ir_payload_exceeds_max_bytes")
+        }
+        return data
+    }
+
+    public func executeOntologyAction(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        actionType: String,
+        request: OntologyActionExecuteRequest
+    ) async throws -> OntologyActionExecuteResponse {
+        let safeSpace = try Self.validateSinglePathSegment(spaceSlug, fieldName: "space_slug")
+        let safeNamespace = try Self.validateSinglePathSegment(namespace, fieldName: "namespace")
+        let safeActionType = try Self.validateSinglePathSegment(actionType, fieldName: "action_type")
+        let bodyData = try Self.makeEncoder().encode(request)
+
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: [
+                "api", "v1", "ontology", "spaces", safeSpace,
+                "namespaces", safeNamespace, "actions", safeActionType, "execute",
+            ],
+            method: "POST",
+            bodyData: bodyData
+        ) { data, response in
+            if data.isEmpty {
+                let pending = response.statusCode == 202
+                return OntologyActionExecuteResponse(
+                    status: pending ? "pending_approval" : "succeeded",
+                    requiresApproval: pending
+                )
+            }
+            let decoded = try Self.makeDecoder().decode(OntologyActionExecuteResponse.self, from: data)
+            if response.statusCode == 202 && !decoded.isPendingApproval {
+                return OntologyActionExecuteResponse(
+                    executionID: decoded.executionID,
+                    actionURI: decoded.actionURI,
+                    namespace: decoded.namespace,
+                    actionType: decoded.actionType,
+                    status: "pending_approval",
+                    requiresApproval: true,
+                    approvalID: decoded.approvalID,
+                    error: decoded.error
+                )
+            }
+            return decoded
+        }
+    }
+
     /// Strictly validates a single dynamic URL path segment (such as `conversation_id` or `run_id`),
     /// blocking empty values, path separators, dot-segments (`..`), query/fragment delimiters,
     /// control characters, and raw or multi-encoded traversal payloads.

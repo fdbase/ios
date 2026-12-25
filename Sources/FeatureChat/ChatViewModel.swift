@@ -1,5 +1,6 @@
 import FDBCore
 import Foundation
+import ToneIR
 
 public struct ChatMessageUIItem: Sendable, Equatable, Hashable, Identifiable {
     public var id: String { message.id }
@@ -43,6 +44,7 @@ public final class ChatViewModel {
     public private(set) var lastSeq: Int64?
     public private(set) var lastMessageSeq: Int64?
     public private(set) var lastMarkedReadSeq: Int64?
+    public let toneIRActionSession: ToneIRActionSession
 
     private let endpoint: ServerEndpoint
     private let apiClient: any FDBAPIClientProtocol
@@ -78,6 +80,10 @@ public final class ChatViewModel {
         self.onSessionRevoked = onSessionRevoked
         self.onOpenDeepLink = onOpenDeepLink
         self.onOpenExternalURL = onOpenExternalURL
+        self.toneIRActionSession = ToneIRActionSession(
+            endpoint: endpoint,
+            apiClient: apiClient
+        )
     }
 
     public func loadMessages() async {
@@ -343,6 +349,28 @@ public final class ChatViewModel {
 
     public func openExternalURL(_ url: String) {
         onOpenExternalURL?(url)
+    }
+
+    public func openApprovalDetail(_ approvalID: String?) {
+        if let approvalID, !approvalID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            onOpenDeepLink?("fdb://approvals/\(approvalID)")
+        } else {
+            onOpenDeepLink?("fdb://approvals")
+        }
+    }
+
+    public func makeToneIRCallbacks() -> ToneIRCallbacks {
+        toneIRActionSession.makeCallbacks(
+            onOpenDeepLink: { [weak self] uri in
+                self?.openDeepLink(uri)
+            },
+            onOpenExternalURL: { [weak self] url in
+                self?.openExternalURL(url)
+            },
+            onSessionExpired: { [weak self] in
+                self?.onSessionRevoked?()
+            }
+        )
     }
 
     /// Processes a single SSE frame with full `fdbased` wire parity (`data` / `data.payload`

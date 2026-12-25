@@ -13,6 +13,26 @@ public struct HubNativeWidgetItem: Sendable, Equatable, Hashable, Identifiable {
     }
 }
 
+public struct HubDynamicWidgetItem: Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { slot.id }
+    public let slot: UIManifestSlot
+    public let endpointPath: String
+    public let fallback: MobileFallbackPolicy
+    public let safeEntryURL: String?
+
+    public init(
+        slot: UIManifestSlot,
+        endpointPath: String,
+        fallback: MobileFallbackPolicy = MobileFallbackPolicy(mode: .summaryCard),
+        safeEntryURL: String? = nil
+    ) {
+        self.slot = slot
+        self.endpointPath = endpointPath
+        self.fallback = fallback
+        self.safeEntryURL = safeEntryURL
+    }
+}
+
 public struct HubFallbackCardItem: Sendable, Equatable, Hashable, Identifiable {
     public var id: String { slot.id }
     public let slot: UIManifestSlot
@@ -23,6 +43,52 @@ public struct HubFallbackCardItem: Sendable, Equatable, Hashable, Identifiable {
         self.slot = slot
         self.fallback = fallback
         self.safeEntryURL = safeEntryURL
+    }
+}
+
+/// Dynamic external plugin entry discovered from `ui-manifest` `nav.workspace` slots.
+public struct HubExtensionAppItem: Sendable, Equatable, Identifiable {
+    public var id: String { slot.id }
+    public let slot: UIManifestSlot
+    public let extensionSlug: String
+    public let title: String
+    public let subtitle: String?
+    public let systemImage: String
+    public let decision: UIManifestSlotDecision
+    public let relatedDynamicSlots: [HubDynamicWidgetItem]
+    public let relatedNativeWidgets: [HubNativeWidgetItem]
+
+    public init(
+        slot: UIManifestSlot,
+        extensionSlug: String,
+        title: String,
+        subtitle: String? = nil,
+        systemImage: String = "puzzlepiece.extension",
+        decision: UIManifestSlotDecision,
+        relatedDynamicSlots: [HubDynamicWidgetItem] = [],
+        relatedNativeWidgets: [HubNativeWidgetItem] = []
+    ) {
+        self.slot = slot
+        self.extensionSlug = extensionSlug
+        self.title = title
+        self.subtitle = subtitle
+        self.systemImage = systemImage
+        self.decision = decision
+        self.relatedDynamicSlots = relatedDynamicSlots
+        self.relatedNativeWidgets = relatedNativeWidgets
+    }
+
+    public var modeBadgeTitle: String {
+        switch decision {
+        case .renderNativeL1:
+            return "原生视图"
+        case .renderDynamicToneIR:
+            return "实时视图"
+        case .renderSummaryCard:
+            return "摘要"
+        case .hideSlot, .rejected:
+            return ""
+        }
     }
 }
 
@@ -37,11 +103,15 @@ public final class HubViewModel {
 
     public var workspaceName: String
     public var userDisplayName: String = ""
+    public var orgMode: String?
     public var pendingApprovalsCount: Int = 0
     public var conversations: [ConversationSummary] = []
     public var spaces: [SpaceSummary] = []
+    public var extensionApps: [HubExtensionAppItem] = []
     public var nativeWidgets: [HubNativeWidgetItem] = []
+    public var dynamicWidgets: [HubDynamicWidgetItem] = []
     public var fallbackCards: [HubFallbackCardItem] = []
+    public var selectedExtensionApp: HubExtensionAppItem?
 
     public var isLoading: Bool = false
     public var isCreatingConversation: Bool = false
@@ -50,6 +120,16 @@ public final class HubViewModel {
     public var error: HumanError?
 
     public var lastOpenedConversationID: String?
+    public let toneIRActionSession: ToneIRActionSession
+
+    public var isPersonalMode: Bool {
+        orgMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "opc"
+    }
+
+    /// Suppresses approvals UI noise in personal (`opc`) mode when there are zero pending approvals.
+    public var shouldShowApprovalsCard: Bool {
+        !(isPersonalMode && pendingApprovalsCount <= 0)
+    }
 
     private let endpoint: ServerEndpoint
     private let apiClient: any FDBAPIClientProtocol
@@ -62,9 +142,11 @@ public final class HubViewModel {
     private let onOpenExternalURL: (@MainActor (String) -> Void)?
     private let onBrandUpdated: (@MainActor (BrandConfig) -> Void)?
     private let onPendingApprovalsCountChanged: (@MainActor (Int) -> Void)?
+    private let onOrgModeChanged: (@MainActor (String?) -> Void)?
     private let onSessionExpired: (@MainActor () -> Void)?
 
     private var lastBootstrapETag: String?
+    private var dynamicControllers: [String: DynamicToneIRSlotController] = [:]
 
     public init(
         endpoint: ServerEndpoint,
@@ -78,7 +160,8 @@ public final class HubViewModel {
         onOpenExternalURL: (@MainActor (String) -> Void)? = nil,
         onBrandUpdated: (@MainActor (BrandConfig) -> Void)? = nil,
         onPendingApprovalsCountChanged: (@MainActor (Int) -> Void)? = nil,
-        onSessionExpired: (@MainActor () -> Void)? = nil
+        onSessionExpired: (@MainActor () -> Void)? = nil,
+        onOrgModeChanged: (@MainActor (String?) -> Void)? = nil
     ) {
         self.endpoint = endpoint
         self.apiClient = apiClient
@@ -93,6 +176,11 @@ public final class HubViewModel {
         self.onBrandUpdated = onBrandUpdated
         self.onPendingApprovalsCountChanged = onPendingApprovalsCountChanged
         self.onSessionExpired = onSessionExpired
+        self.onOrgModeChanged = onOrgModeChanged
+        self.toneIRActionSession = ToneIRActionSession(
+            endpoint: endpoint,
+            apiClient: apiClient
+        )
     }
 
     public func load() async {
@@ -121,7 +209,7 @@ public final class HubViewModel {
             if let bootstrap = cached.value {
                 try? await offlineCacheStore.cacheSpaces(bootstrap.spaces, for: endpoint.serverID)
                 try? await offlineCacheStore.cacheBrand(bootstrap.brand, etag: cached.etag, for: endpoint.serverID)
-                let (widgets, fallbacks) = Self.resolveHubManifestSlots(bootstrap.uiManifest)
+                let resolved = Self.resolveHubManifest(bootstrap.uiManifest)
                 let resolvedName = Self.firstNonEmpty([
                     bootstrap.me?.org?.name,
                     bootstrap.brand.brandNameZh,
@@ -138,17 +226,26 @@ public final class HubViewModel {
 
                 workspaceName = resolvedName
                 userDisplayName = bootstrap.me?.user.displayName ?? ""
+                orgMode = bootstrap.effectiveOrgMode
                 pendingApprovalsCount = bootstrap.pendingApprovalsCount
                 isChatAvailable = resolvedChatAvailable
                 conversations = resolvedConversations
                 spaces = bootstrap.spaces
-                nativeWidgets = widgets
-                fallbackCards = fallbacks
+                extensionApps = resolved.extensionApps
+                nativeWidgets = resolved.nativeWidgets
+                dynamicWidgets = resolved.dynamicWidgets
+                fallbackCards = resolved.fallbackCards
+                pruneStaleDynamicControllers(resolved: resolved)
+                if let selected = selectedExtensionApp,
+                   !resolved.extensionApps.contains(where: { $0.id == selected.id }) {
+                    selectedExtensionApp = nil
+                }
                 isLoading = false
                 isOffline = false
                 error = nil
 
                 onBrandUpdated?(bootstrap.brand)
+                onOrgModeChanged?(bootstrap.effectiveOrgMode)
                 onPendingApprovalsCountChanged?(bootstrap.pendingApprovalsCount)
             } else {
                 // 304 Not Modified: keep current workspace data and refresh conversations only if chat plugin is active.
@@ -172,6 +269,12 @@ public final class HubViewModel {
             }
             await loadOfflineFallback(networkError: presented)
         }
+    }
+
+    /// Forces a fresh `ui-manifest` fetch bypassing ETag caching (e.g. after installing/uninstalling plugins).
+    public func refreshManifest() async {
+        lastBootstrapETag = nil
+        await load()
     }
 
     public func createNewConversation(title: String? = nil) async {
@@ -211,6 +314,79 @@ public final class HubViewModel {
         }
     }
 
+    public func dynamicController(
+        slot: UIManifestSlot,
+        endpointPath: String,
+        fallback: MobileFallbackPolicy?,
+        safeEntryURL: String?
+    ) -> DynamicToneIRSlotController {
+        let key = "\(slot.id)::\(endpointPath)"
+        if let existing = dynamicControllers[key] {
+            return existing
+        }
+        let controller = DynamicToneIRSlotController(
+            slot: slot,
+            endpointPath: endpointPath,
+            fallback: fallback,
+            safeEntryURL: safeEntryURL,
+            endpoint: endpoint,
+            apiClient: apiClient,
+            defaultSpaceSlug: { [weak self] in
+                self?.spaces.first?.slug
+            },
+            onOpenDeepLink: { [weak self] uri in
+                self?.openDeepLink(uri)
+            },
+            onOpenExternalURL: { [weak self] url in
+                self?.openExternalURL(url)
+            },
+            onPendingApprovalCreated: { [weak self] _ in
+                guard let self else { return }
+                self.pendingApprovalsCount = max(1, self.pendingApprovalsCount + 1)
+                self.onPendingApprovalsCountChanged?(self.pendingApprovalsCount)
+            },
+            onSessionExpired: { [weak self] in
+                self?.onSessionExpired?()
+            }
+        )
+        dynamicControllers[key] = controller
+        return controller
+    }
+
+    public func makeToneIRCallbacks(expectedExtensionID: String? = nil) -> ToneIRCallbacks {
+        toneIRActionSession.makeCallbacks(
+            defaultSpaceSlug: { [weak self] in
+                self?.spaces.first?.slug
+            },
+            expectedExtensionID: expectedExtensionID,
+            onOpenDeepLink: { [weak self] uri in
+                self?.openDeepLink(uri)
+            },
+            onOpenExternalURL: { [weak self] url in
+                self?.openExternalURL(url)
+            },
+            onActionSucceeded: { [weak self] in
+                await self?.load()
+            },
+            onPendingApprovalCreated: { [weak self] _ in
+                guard let self else { return }
+                self.pendingApprovalsCount = max(1, self.pendingApprovalsCount + 1)
+                self.onPendingApprovalsCountChanged?(self.pendingApprovalsCount)
+            },
+            onSessionExpired: { [weak self] in
+                self?.onSessionExpired?()
+            }
+        )
+    }
+
+    public func selectExtensionApp(_ app: HubExtensionAppItem) {
+        selectedExtensionApp = app
+    }
+
+    public func dismissExtensionApp() {
+        selectedExtensionApp = nil
+    }
+
     public func openConversation(_ conversationID: String) {
         lastOpenedConversationID = conversationID
         onOpenConversation?(conversationID)
@@ -218,6 +394,14 @@ public final class HubViewModel {
 
     public func openApprovals() {
         onOpenApprovals?()
+    }
+
+    public func openApprovalDetail(_ approvalID: String?) {
+        if let approvalID, !approvalID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            onOpenDeepLink?("fdb://approvals/\(approvalID)")
+        } else {
+            onOpenApprovals?()
+        }
     }
 
     public func openSpace(_ slug: String) {
@@ -237,6 +421,29 @@ public final class HubViewModel {
     }
 
     // MARK: - Private Helpers
+
+    private struct ResolvedHubManifest {
+        let extensionApps: [HubExtensionAppItem]
+        let nativeWidgets: [HubNativeWidgetItem]
+        let dynamicWidgets: [HubDynamicWidgetItem]
+        let fallbackCards: [HubFallbackCardItem]
+    }
+
+    private func pruneStaleDynamicControllers(resolved: ResolvedHubManifest) {
+        var validKeys: Set<String> = []
+        for item in resolved.dynamicWidgets {
+            validKeys.insert("\(item.slot.id)::\(item.endpointPath)")
+        }
+        for app in resolved.extensionApps {
+            if case let .renderDynamicToneIR(slot, endpointPath, _, _) = app.decision {
+                validKeys.insert("\(slot.id)::\(endpointPath)")
+            }
+            for related in app.relatedDynamicSlots {
+                validKeys.insert("\(related.slot.id)::\(related.endpointPath)")
+            }
+        }
+        dynamicControllers = dynamicControllers.filter { validKeys.contains($0.key) }
+    }
 
     private func loadConversationsIfAvailable(
         chatSupported: Bool
@@ -293,27 +500,136 @@ public final class HubViewModel {
         onPendingApprovalsCountChanged?(pendingCount)
     }
 
-    private static func resolveHubManifestSlots(
-        _ manifest: UIManifest
-    ) -> ([HubNativeWidgetItem], [HubFallbackCardItem]) {
+    private static func resolveHubManifest(_ manifest: UIManifest) -> ResolvedHubManifest {
         var widgets: [HubNativeWidgetItem] = []
+        var dynamics: [HubDynamicWidgetItem] = []
         var fallbacks: [HubFallbackCardItem] = []
+        var navWorkspaceEntries: [(UIManifestSlot, UIManifestSlotDecision)] = []
+        var relatedDynamicByExtension: [String: [HubDynamicWidgetItem]] = [:]
+        var relatedNativeByExtension: [String: [HubNativeWidgetItem]] = [:]
 
         let sortedSlots = manifest.slots
             .filter { hubSlots.contains($0.slot) }
-            .sorted { $0.order < $1.order }
+            .sorted {
+                if $0.order != $1.order { return $0.order < $1.order }
+                return $0.id < $1.id
+            }
 
         for slot in sortedSlots {
-            switch SlotDegrader.resolve(slot: slot, allowedEntryOrigins: manifest.allowedEntryOrigins) {
+            let decision = SlotDegrader.resolve(
+                slot: slot,
+                allowedEntryOrigins: manifest.allowedEntryOrigins
+            )
+
+            switch decision {
             case let .renderNativeL1(resolvedSlot, document):
-                widgets.append(HubNativeWidgetItem(slot: resolvedSlot, document: document))
+                let widget = HubNativeWidgetItem(slot: resolvedSlot, document: document)
+                widgets.append(widget)
+                if resolvedSlot.slot == "nav.workspace" {
+                    navWorkspaceEntries.append((resolvedSlot, decision))
+                } else {
+                    let slug = resolvedSlot.normalizedExtensionSlug
+                    if !slug.isEmpty {
+                        relatedNativeByExtension[slug, default: []].append(widget)
+                    }
+                }
+
+            case let .renderDynamicToneIR(resolvedSlot, endpointPath, fallback, safeEntryURL):
+                let dynamicItem = HubDynamicWidgetItem(
+                    slot: resolvedSlot,
+                    endpointPath: endpointPath,
+                    fallback: fallback ?? MobileFallbackPolicy(mode: .summaryCard),
+                    safeEntryURL: safeEntryURL
+                )
+                if resolvedSlot.slot == "nav.workspace" {
+                    navWorkspaceEntries.append((resolvedSlot, decision))
+                } else {
+                    dynamics.append(dynamicItem)
+                    let slug = resolvedSlot.normalizedExtensionSlug
+                    if !slug.isEmpty {
+                        relatedDynamicByExtension[slug, default: []].append(dynamicItem)
+                    }
+                }
+
             case let .renderSummaryCard(resolvedSlot, fallback, safeEntryURL):
-                fallbacks.append(HubFallbackCardItem(slot: resolvedSlot, fallback: fallback, safeEntryURL: safeEntryURL))
+                if resolvedSlot.slot == "nav.workspace" {
+                    navWorkspaceEntries.append((resolvedSlot, decision))
+                } else {
+                    fallbacks.append(
+                        HubFallbackCardItem(
+                            slot: resolvedSlot,
+                            fallback: fallback,
+                            safeEntryURL: safeEntryURL
+                        )
+                    )
+                }
+
             case .hideSlot, .rejected:
                 break
             }
         }
-        return (widgets, fallbacks)
+
+        var seenAppIDs: Set<String> = []
+        var apps: [HubExtensionAppItem] = []
+        for (slot, decision) in navWorkspaceEntries {
+            guard seenAppIDs.insert(slot.id).inserted else { continue }
+            let slug = slot.normalizedExtensionSlug
+            let fallback = slot.meta?.mobileFallback
+            let title = firstNonEmpty([
+                slot.titleZh,
+                fallback?.titleZh,
+                slot.title,
+                fallback?.titleEn,
+                slug,
+            ]) ?? "扩展应用"
+            let subtitle = firstNonEmpty([
+                fallback?.hintZh,
+                fallback?.hintEn,
+            ])
+            apps.append(
+                HubExtensionAppItem(
+                    slot: slot,
+                    extensionSlug: slug,
+                    title: title,
+                    subtitle: subtitle,
+                    systemImage: resolveSystemImage(icon: slot.icon, slug: slug),
+                    decision: decision,
+                    relatedDynamicSlots: relatedDynamicByExtension[slug] ?? [],
+                    relatedNativeWidgets: relatedNativeByExtension[slug] ?? []
+                )
+            )
+        }
+
+        return ResolvedHubManifest(
+            extensionApps: apps,
+            nativeWidgets: widgets,
+            dynamicWidgets: dynamics,
+            fallbackCards: fallbacks
+        )
+    }
+
+    private static func resolveSystemImage(icon: String?, slug: String) -> String {
+        let lowerIcon = icon?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let lowerSlug = slug.lowercased()
+        if lowerSlug.contains("calendar") || lowerIcon.contains("calendar") {
+            return "calendar"
+        }
+        if lowerSlug.contains("meeting") || lowerIcon.contains("video") || lowerIcon.contains("mic") {
+            return "person.2.wave.2"
+        }
+        if lowerSlug.contains("project") || lowerSlug.contains("pm") || lowerIcon.contains("kanban") || lowerIcon.contains("check") {
+            return "checklist"
+        }
+        if lowerSlug.contains("chat") || lowerIcon.contains("message") || lowerIcon.contains("chat") {
+            return "bubble.left.and.bubble.right"
+        }
+        if lowerSlug.contains("doc") || lowerSlug.contains("office") || lowerIcon.contains("file") {
+            return "doc.text"
+        }
+        if lowerSlug.contains("table") || lowerIcon.contains("table") {
+            return "tablecells"
+        }
+        return "puzzlepiece.extension"
     }
 
     private static func firstNonEmpty(_ candidates: [String?]) -> String? {

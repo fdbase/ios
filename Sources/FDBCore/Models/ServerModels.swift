@@ -332,17 +332,24 @@ public struct OrgSummary: Sendable, Codable, Equatable, Hashable, Identifiable {
     public let id: String
     public let name: String
     public let slug: String
+    public let mode: String?
 
-    public init(id: String, name: String, slug: String = "") {
+    public init(id: String, name: String, slug: String = "", mode: String? = nil) {
         self.id = id
         self.name = name
         self.slug = slug
+        self.mode = mode
+    }
+
+    public var isPersonalMode: Bool {
+        mode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "opc"
     }
 
     enum CodingKeys: String, CodingKey {
         case id
         case name
         case slug
+        case mode
     }
 
     public init(from decoder: any Decoder) throws {
@@ -350,6 +357,7 @@ public struct OrgSummary: Sendable, Codable, Equatable, Hashable, Identifiable {
         id = ResilientDecode.stringOrInt(from: container, forKey: .id) ?? ""
         name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
         slug = try container.decodeIfPresent(String.self, forKey: .slug) ?? ""
+        mode = try container.decodeIfPresent(String.self, forKey: .mode)
     }
 }
 

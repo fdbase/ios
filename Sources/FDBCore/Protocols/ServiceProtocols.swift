@@ -128,6 +128,30 @@ public protocol FDBAPIClientProtocol: Sendable {
     // Dashboard & Extensions
     func fetchDashboardOverview(endpoint: ServerEndpoint, days: Int?, spaceSlug: String?) async throws -> DashboardOverview
     func fetchUIManifest(endpoint: ServerEndpoint) async throws -> UIManifest
+
+    // Dynamic Plugin Tone IR & Interactive Actions
+    func fetchToneIRDocument(
+        endpoint: ServerEndpoint,
+        toneIREndpointPath: String,
+        expectedExtensionID: String?
+    ) async throws -> Data
+    func executeOntologyAction(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        actionType: String,
+        request: OntologyActionExecuteRequest
+    ) async throws -> OntologyActionExecuteResponse
+    func invokeExtensionRoute(
+        endpoint: ServerEndpoint,
+        slug: String,
+        path: String,
+        method: String,
+        queryItems: [URLQueryItem],
+        bodyData: Data?,
+        idempotencyKey: String?,
+        extraHeaders: [String: String]
+    ) async throws -> Data
 }
 
 public extension FDBAPIClientProtocol {
@@ -168,6 +192,58 @@ public extension FDBAPIClientProtocol {
         reason: String?
     ) async throws -> CancelAgentRunResult {
         CancelAgentRunResult(run: HeadlessAgentRun(id: runID, status: "canceled"), canceled: true)
+    }
+
+    func fetchToneIRDocument(
+        endpoint: ServerEndpoint,
+        toneIREndpointPath: String,
+        expectedExtensionID: String?
+    ) async throws -> Data {
+        switch ToneIREndpointValidator.validate(toneIREndpointPath, expectedExtensionID: expectedExtensionID) {
+        case let .invalid(reason):
+            throw FDBAppError.problem(
+                ProblemDetail(
+                    code: "validation_failed",
+                    status: 422,
+                    title: "Invalid tone_ir_endpoint",
+                    detail: reason
+                )
+            )
+        case let .valid(route):
+            return try await invokeExtensionRoute(
+                endpoint: endpoint,
+                slug: route.slug,
+                path: route.subpath,
+                method: "GET",
+                queryItems: route.queryParams.map { URLQueryItem(name: $0.name, value: $0.value) },
+                bodyData: nil,
+                idempotencyKey: nil,
+                extraHeaders: [:]
+            )
+        }
+    }
+
+    func executeOntologyAction(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        actionType: String,
+        request: OntologyActionExecuteRequest
+    ) async throws -> OntologyActionExecuteResponse {
+        throw FDBAppError.unexpected(typeName: "UnimplementedOntologyActionAPI", detail: "executeOntologyAction")
+    }
+
+    func invokeExtensionRoute(
+        endpoint: ServerEndpoint,
+        slug: String,
+        path: String,
+        method: String,
+        queryItems: [URLQueryItem],
+        bodyData: Data?,
+        idempotencyKey: String?,
+        extraHeaders: [String: String]
+    ) async throws -> Data {
+        throw FDBAppError.pluginUnavailable(slug: slug, detail: "invokeExtensionRoute_unimplemented")
     }
 }
 

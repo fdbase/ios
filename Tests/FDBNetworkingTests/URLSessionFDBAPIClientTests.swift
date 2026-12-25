@@ -972,4 +972,114 @@ struct URLSessionFDBAPIClientTests {
         let capOnlyManifest = UIManifest(capabilities: [FDBExtensionSlugs.workspaceHubChatCapability: true])
         #expect(capOnlyManifest.isWorkspaceHubChatAvailable() == true)
     }
+
+    @Test("fetchToneIRDocument sends authenticated GET to validated plugin route and blocks cross-plugin or traversal paths")
+    func fetchToneIRDocumentSecurityAndWireParity() async throws {
+        let captured = OSAllocatedUnfairLock<[CapturedHTTPRequest]>(initialState: [])
+        let h = Self.makeHarness { req in
+            captured.withLock { $0.append(req) }
+            return StubHTTPResponse(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"],
+                json: #"{"schema_version":"tone.blocks/v1","title":"日程","blocks":[{"id":"m1","type":"MetricStrip"}]}"#
+            )
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        try await h.vault.saveBearerToken("fdb_tok_toneir", for: h.endpoint.serverID)
+
+        let data = try await h.client.fetchToneIRDocument(
+            endpoint: h.endpoint,
+            toneIREndpointPath: "/api/v1/ext/routes/workspace-calendar/mobile/summary?days=7",
+            expectedExtensionID: "workspace-calendar"
+        )
+        #expect(!data.isEmpty)
+        let reqs = captured.withLock { $0 }
+        #expect(reqs.count == 1)
+        #expect(reqs[0].method == "GET")
+        #expect(reqs[0].url.path == "/api/v1/ext/routes/workspace-calendar/mobile/summary")
+        #expect(reqs[0].url.query == "days=7")
+        #expect(reqs[0].header("Authorization") == "Bearer fdb_tok_toneir")
+
+        // Cross-plugin and absolute URL MUST throw before touching the network
+        let blockedPaths = [
+            "/api/v1/ext/routes/workspace-projects/mobile/summary",
+            "https://evil.example/api/v1/ext/routes/workspace-calendar/mobile/summary",
+            "//evil.example/api/v1/ext/routes/workspace-calendar/mobile/summary",
+            "/api/v1/ext/routes/workspace-calendar/../secret/summary",
+        ]
+        for bad in blockedPaths {
+            do {
+                _ = try await h.client.fetchToneIRDocument(
+                    endpoint: h.endpoint,
+                    toneIREndpointPath: bad,
+                    expectedExtensionID: "workspace-calendar"
+                )
+                Issue.record("Expected bad tone_ir_endpoint '\(bad)' to throw")
+            } catch {
+                // Expected validation failure
+            }
+        }
+        #expect(captured.withLock { $0.count } == 1)
+    }
+
+    @Test("executeOntologyAction calls canonical host execute endpoint and decodes both 200 OK and 202 Accepted HITL responses")
+    func executeOntologyActionWireParityAndHITL() async throws {
+        let captured = OSAllocatedUnfairLock<[CapturedHTTPRequest]>(initialState: [])
+        let h = Self.makeHarness { req in
+            captured.withLock { $0.append(req) }
+            if req.url.path.hasSuffix("/approve_discount/execute") {
+                return StubHTTPResponse(
+                    statusCode: 202,
+                    headers: ["Content-Type": "application/json"],
+                    json: """
+                    {
+                      "execution_id": "exec_202",
+                      "action_uri": "action://crm/approve_discount",
+                      "namespace": "crm",
+                      "action_type": "approve_discount",
+                      "status": "pending_approval",
+                      "requires_approval": true,
+                      "approval_id": "apv_9001"
+                    }
+                    """
+                )
+            }
+            return StubHTTPResponse(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"],
+                json: #"{"execution_id":"exec_200","status":"succeeded"}"#
+            )
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        try await h.vault.saveBearerToken("fdb_tok_ont", for: h.endpoint.serverID)
+
+        let hitlResp = try await h.client.executeOntologyAction(
+            endpoint: h.endpoint,
+            spaceSlug: "sales",
+            namespace: "crm",
+            actionType: "approve_discount",
+            request: OntologyActionExecuteRequest(parameters: ["deal_id": .string("d_1")])
+        )
+        #expect(hitlResp.isPendingApproval == true)
+        #expect(hitlResp.approvalID == "apv_9001")
+        #expect(hitlResp.executionID == "exec_202")
+
+        let okResp = try await h.client.executeOntologyAction(
+            endpoint: h.endpoint,
+            spaceSlug: "sales",
+            namespace: "crm",
+            actionType: "sync_notes",
+            request: OntologyActionExecuteRequest(parameters: ["note": .string("done")])
+        )
+        #expect(okResp.isPendingApproval == false)
+        #expect(okResp.status == "succeeded")
+
+        let reqs = captured.withLock { $0 }
+        #expect(reqs.count == 2)
+        #expect(reqs[0].method == "POST")
+        #expect(reqs[0].url.path == "/api/v1/ontology/spaces/sales/namespaces/crm/actions/approve_discount/execute")
+        #expect(reqs[0].header("Authorization") == "Bearer fdb_tok_ont")
+    }
 }

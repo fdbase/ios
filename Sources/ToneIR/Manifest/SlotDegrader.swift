@@ -17,6 +17,12 @@ public enum UIEntryURLValidationResult: Sendable, Equatable {
 /// Resolution outcome for a `/api/v1/extensions/ui-manifest` slot on mobile (`TONE_UI_MOBILE_SPEC.md` §4).
 public enum UIManifestSlotDecision: Sendable, Equatable {
     case renderNativeL1(slot: UIManifestSlot, document: ToneIRDocument)
+    case renderDynamicToneIR(
+        slot: UIManifestSlot,
+        endpointPath: String,
+        fallback: MobileFallbackPolicy?,
+        safeEntryURL: String?
+    )
     case renderSummaryCard(slot: UIManifestSlot, fallback: MobileFallbackPolicy, safeEntryURL: String?)
     case hideSlot
     case rejected(reason: String)
@@ -154,6 +160,15 @@ public enum SlotDegrader: Sendable {
         return .valid(normalizedURL: raw)
     }
 
+    /// Validates a slot's `tone_ir_endpoint`, requiring a strict plugin-scoped relative path
+    /// `/api/v1/ext/routes/<slug>/...` matching `expectedExtensionID` (when provided).
+    public static func validateToneIREndpoint(
+        _ endpointPath: String?,
+        expectedExtensionID: String? = nil
+    ) -> ToneIREndpointValidationResult {
+        ToneIREndpointValidator.validate(endpointPath, expectedExtensionID: expectedExtensionID)
+    }
+
     public static func resolve(
         slot: UIManifestSlot,
         allowedEntryOrigins: [String] = [],
@@ -163,20 +178,64 @@ public enum SlotDegrader: Sendable {
             return .rejected(reason: "Non-standard UI manifest slot '\(slot.slot)'")
         }
 
-        let normalizedTier = slot.renderTier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effectiveEntryURL = slot.effectiveEntryURL
+        let rawTier = slot.renderTier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedMode = slot.effectiveRenderMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let inferredTier: String
+        if rawTier.isEmpty {
+            inferredTier = UIManifestSlot.inferEffectiveRenderTier(
+                explicitRenderTier: nil,
+                renderMode: normalizedMode,
+                entryURL: effectiveEntryURL,
+                hasEmbeddedToneIR: slot.meta?.toneIR != nil
+            )
+        } else if rawTier.lowercased() == "l1_block",
+                  normalizedMode == "iframe",
+                  slot.meta?.toneIR == nil,
+                  effectiveEntryURL != nil {
+            inferredTier = "l2_iframe"
+        } else {
+            inferredTier = rawTier
+        }
+
+        let normalizedTier = inferredTier.lowercased()
         let platforms = (slot.meta?.platforms ?? []).map {
             $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
         let explicitlyExcludesMobile = !platforms.isEmpty && !platforms.contains("mobile")
         let fallback = slot.meta?.mobileFallback
 
+        // Validate tone_ir_endpoint Fail-Closed whenever declared on the slot.
+        var safeToneIREndpoint: String?
+        if let rawEndpoint = slot.effectiveToneIREndpoint {
+            switch validateToneIREndpoint(rawEndpoint, expectedExtensionID: slot.extensionID) {
+            case let .valid(validated):
+                safeToneIREndpoint = validated.normalizedPath
+            case let .invalid(reason):
+                return .rejected(reason: reason)
+            }
+        }
+
         switch normalizedTier {
         case "l1_block", "l1":
             if explicitlyExcludesMobile {
-                return fallbackDecision(slot: slot, fallback: fallback, safeEntryURL: nil)
+                return fallbackDecision(
+                    slot: slot,
+                    fallback: fallback,
+                    safeEntryURL: nil,
+                    safeToneIREndpoint: safeToneIREndpoint
+                )
+            }
+            if let endpointPath = safeToneIREndpoint {
+                return .renderDynamicToneIR(
+                    slot: slot,
+                    endpointPath: endpointPath,
+                    fallback: fallback,
+                    safeEntryURL: nil
+                )
             }
             guard let doc = slot.meta?.toneIR else {
-                return .rejected(reason: "L1 slot '\(slot.id)' is missing meta.tone_ir")
+                return .rejected(reason: "L1 slot '\(slot.id)' is missing meta.tone_ir and tone_ir_endpoint")
             }
             switch validator.validate(doc) {
             case .valid:
@@ -188,7 +247,7 @@ public enum SlotDegrader: Sendable {
 
         case "l2_iframe", "l3_iframe", "l2", "l3":
             var safeEntryURL: String?
-            if let entryURL = slot.entryURL,
+            if let entryURL = effectiveEntryURL,
                !entryURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 switch validateUIEntryURL(entryURL, allowedEntryOrigins: allowedEntryOrigins) {
                 case let .valid(normalized):
@@ -197,7 +256,12 @@ public enum SlotDegrader: Sendable {
                     return .rejected(reason: reason)
                 }
             }
-            return fallbackDecision(slot: slot, fallback: fallback, safeEntryURL: safeEntryURL)
+            return fallbackDecision(
+                slot: slot,
+                fallback: fallback,
+                safeEntryURL: safeEntryURL,
+                safeToneIREndpoint: safeToneIREndpoint
+            )
 
         default:
             return .rejected(reason: "Unsupported render_tier '\(slot.renderTier)'")
@@ -207,11 +271,25 @@ public enum SlotDegrader: Sendable {
     private static func fallbackDecision(
         slot: UIManifestSlot,
         fallback: MobileFallbackPolicy?,
-        safeEntryURL: String?
+        safeEntryURL: String?,
+        safeToneIREndpoint: String?
     ) -> UIManifestSlotDecision {
         switch fallback?.mode {
         case .summaryCard:
             if let fallback {
+                if let endpointPath = safeToneIREndpoint {
+                    return .renderDynamicToneIR(
+                        slot: slot,
+                        endpointPath: endpointPath,
+                        fallback: fallback,
+                        safeEntryURL: safeEntryURL
+                    )
+                }
+                return .renderSummaryCard(slot: slot, fallback: fallback, safeEntryURL: safeEntryURL)
+            }
+            return .hideSlot
+        case .link:
+            if let fallback, safeEntryURL != nil {
                 return .renderSummaryCard(slot: slot, fallback: fallback, safeEntryURL: safeEntryURL)
             }
             return .hideSlot
@@ -283,7 +361,8 @@ public enum SlotDegrader: Sendable {
 }
 
 /// Native Tone UI summary card rendered when an L2/L3 desktop-oriented manifest slot degrades
-/// gracefully on mobile (`mobile_fallback.mode == "summary_card"`).
+/// gracefully on mobile (`mobile_fallback.mode == "summary_card"`) or when a dynamic
+/// `tone_ir_endpoint` fetch is offline/unavailable.
 public struct UIManifestFallbackCard: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
@@ -292,6 +371,8 @@ public struct UIManifestFallbackCard: View {
     private let fallback: MobileFallbackPolicy
     private let safeEntryURL: String?
     private let locale: ErrorLocale
+    private let degradedNotice: HumanError?
+    private let onRetry: (() -> Void)?
     private let onOpenInBrowser: ((String) -> Void)?
 
     public init(
@@ -299,12 +380,16 @@ public struct UIManifestFallbackCard: View {
         fallback: MobileFallbackPolicy,
         safeEntryURL: String? = nil,
         locale: ErrorLocale = .zh,
+        degradedNotice: HumanError? = nil,
+        onRetry: (() -> Void)? = nil,
         onOpenInBrowser: ((String) -> Void)? = nil
     ) {
         self.slot = slot
         self.fallback = fallback
         self.safeEntryURL = safeEntryURL
         self.locale = locale
+        self.degradedNotice = degradedNotice
+        self.onRetry = onRetry
         self.onOpenInBrowser = onOpenInBrowser
     }
 
@@ -316,7 +401,12 @@ public struct UIManifestFallbackCard: View {
                         .toneFont(.base, weight: .semibold)
                         .foregroundStyle(theme.colors.ink.color(for: colorScheme))
                     Spacer(minLength: ToneTokens.Spacing.space2)
-                    ToneBadge(locale == .zh ? "桌面端" : "Desktop", tone: .neutral)
+                    ToneBadge(
+                        degradedNotice == nil
+                            ? (locale == .zh ? "桌面端" : "Desktop")
+                            : (locale == .zh ? "摘要视图" : "Summary"),
+                        tone: .neutral
+                    )
                 }
 
                 if let hint = resolvedHint, !hint.isEmpty {
@@ -325,13 +415,32 @@ public struct UIManifestFallbackCard: View {
                         .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
                 }
 
-                if let safeEntryURL, let onOpenInBrowser {
-                    ToneButton(
-                        resolvedActionLabel,
-                        systemImage: "arrow.up.right.square",
-                        variant: .secondary
-                    ) {
-                        onOpenInBrowser(safeEntryURL)
+                if let degradedNotice {
+                    ToneInlineBanner(
+                        title: degradedNotice.title,
+                        message: degradedNotice.message,
+                        tone: .neutral
+                    )
+                }
+
+                HStack(spacing: ToneTokens.Spacing.space2) {
+                    if let onRetry {
+                        ToneButton(
+                            locale == .zh ? "重试加载" : "Retry",
+                            systemImage: "arrow.clockwise",
+                            variant: .secondary,
+                            action: onRetry
+                        )
+                    }
+
+                    if let safeEntryURL, let onOpenInBrowser {
+                        ToneButton(
+                            resolvedActionLabel,
+                            systemImage: "arrow.up.right.square",
+                            variant: .secondary
+                        ) {
+                            onOpenInBrowser(safeEntryURL)
+                        }
                     }
                 }
             }

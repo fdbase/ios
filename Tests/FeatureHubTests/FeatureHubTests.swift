@@ -313,4 +313,210 @@ struct FeatureHubTests {
         #expect(vm.conversations.isEmpty)
         #expect(vm.error == nil)
     }
+
+    @MainActor
+    @Test("Personal mode (org.mode == opc) hides approvals noise at zero pending and reveals when approvals arrive or upgraded to enterprise")
+    func personalModeApprovalsVisibility() async {
+        let api = MockHubAPIClient()
+        let cache = MockHubOfflineCache()
+        var reportedModes: [String?] = []
+
+        let opcZeroBootstrap = ShellBootstrap(
+            setup: ShellSetupStatus(initialized: true, mode: "opc"),
+            brand: BrandConfig(brandName: "Solo"),
+            me: ShellAuthMe(
+                user: UserProfile(id: "u1", username: "solo"),
+                org: OrgSummary(id: "o1", name: "我的工作区", slug: "personal", mode: "opc")
+            ),
+            pendingApprovalsCount: 0
+        )
+        await api.setBootstrapResult(.success(CachedResponse(value: opcZeroBootstrap, etag: "\"opc-0\"", notModified: false)))
+
+        let vm = HubViewModel(
+            endpoint: endpoint,
+            apiClient: api,
+            offlineCacheStore: cache,
+            onOrgModeChanged: { reportedModes.append($0) }
+        )
+
+        await vm.load()
+        #expect(vm.isPersonalMode == true)
+        #expect(vm.shouldShowApprovalsCard == false)
+        #expect(reportedModes.last == "opc")
+
+        // Pending approvals > 0 in personal mode MUST immediately reveal approvals card
+        let opcPendingBootstrap = ShellBootstrap(
+            setup: ShellSetupStatus(initialized: true, mode: "opc"),
+            brand: BrandConfig(brandName: "Solo"),
+            me: ShellAuthMe(
+                user: UserProfile(id: "u1", username: "solo"),
+                org: OrgSummary(id: "o1", name: "我的工作区", slug: "personal", mode: "opc")
+            ),
+            pendingApprovalsCount: 2
+        )
+        await api.setBootstrapResult(.success(CachedResponse(value: opcPendingBootstrap, etag: "\"opc-2\"", notModified: false)))
+        await vm.refreshManifest()
+        #expect(vm.isPersonalMode == true)
+        #expect(vm.shouldShowApprovalsCard == true)
+
+        // Upgrading to enterprise shows approvals even at 0 pending
+        let entBootstrap = ShellBootstrap(
+            setup: ShellSetupStatus(initialized: true, mode: "enterprise"),
+            brand: BrandConfig(brandName: "Corp"),
+            me: ShellAuthMe(
+                user: UserProfile(id: "u1", username: "solo"),
+                org: OrgSummary(id: "o1", name: "星核企业", slug: "corp", mode: "enterprise")
+            ),
+            pendingApprovalsCount: 0
+        )
+        await api.setBootstrapResult(.success(CachedResponse(value: entBootstrap, etag: "\"ent-0\"", notModified: false)))
+        await vm.refreshManifest()
+        #expect(vm.isPersonalMode == false)
+        #expect(vm.shouldShowApprovalsCard == true)
+        #expect(reportedModes.last == "enterprise")
+    }
+
+    @MainActor
+    @Test("Dynamically lists nav.workspace external plugins from ui-manifest, rejects unsafe routes, and updates live on install/uninstall refresh")
+    func dynamicExtensionAppsFromManifest() async {
+        let api = MockHubAPIClient()
+        let cache = MockHubOfflineCache()
+
+        let initialManifest = UIManifest(
+            slots: [
+                UIManifestSlot(
+                    id: "workspace-calendar-nav",
+                    slot: "nav.workspace",
+                    extensionID: "workspace-calendar",
+                    title: "Calendar",
+                    titleZh: "日程",
+                    order: 10,
+                    entryURL: "/apps/workspace-calendar/index.html",
+                    meta: UIManifestSlotMeta(
+                        platforms: ["web", "desktop"],
+                        mobileFallback: MobileFallbackPolicy(mode: .summaryCard),
+                        renderMode: "iframe",
+                        toneIREndpoint: "/api/v1/ext/routes/workspace-calendar/mobile/summary"
+                    )
+                ),
+                UIManifestSlot(
+                    id: "workspace-projects-nav",
+                    slot: "nav.workspace",
+                    extensionID: "workspace-projects",
+                    title: "Projects",
+                    titleZh: "项目",
+                    order: 20,
+                    entryURL: "/apps/workspace-projects/index.html",
+                    meta: UIManifestSlotMeta(
+                        platforms: ["web", "desktop"],
+                        mobileFallback: MobileFallbackPolicy(mode: .summaryCard),
+                        renderMode: "iframe",
+                        toneIREndpoint: "/api/v1/ext/routes/workspace-projects/mobile/summary"
+                    )
+                ),
+                UIManifestSlot(
+                    id: "pm-workspace",
+                    slot: "nav.workspace",
+                    extensionID: "ext-pm",
+                    title: "PM",
+                    titleZh: "项目管理",
+                    order: 30,
+                    renderTier: "l2_iframe",
+                    entryURL: "/apps/ext-pm/index.html",
+                    meta: UIManifestSlotMeta(
+                        platforms: ["web", "desktop"],
+                        mobileFallback: MobileFallbackPolicy(mode: .summaryCard),
+                        toneIREndpoint: "/api/v1/ext/routes/ext-pm/mobile/summary"
+                    )
+                ),
+                UIManifestSlot(
+                    id: "pm.milestones.timeline",
+                    slot: "view.route",
+                    extensionID: "ext-pm",
+                    title: "Milestones",
+                    titleZh: "里程碑",
+                    order: 31,
+                    renderTier: "l1_block",
+                    meta: UIManifestSlotMeta(
+                        platforms: ["web", "desktop", "mobile"],
+                        toneIREndpoint: "/api/v1/ext/routes/ext-pm/mobile/milestones"
+                    )
+                ),
+                // Malicious cross-plugin slot MUST be silently filtered out
+                UIManifestSlot(
+                    id: "evil-cross-plugin",
+                    slot: "nav.workspace",
+                    extensionID: "ext-evil",
+                    title: "Evil",
+                    order: 40,
+                    renderTier: "l2_iframe",
+                    meta: UIManifestSlotMeta(
+                        platforms: ["web"],
+                        mobileFallback: MobileFallbackPolicy(mode: .summaryCard),
+                        toneIREndpoint: "/api/v1/ext/routes/workspace-calendar/mobile/summary"
+                    )
+                ),
+            ]
+        )
+
+        let bootstrap1 = ShellBootstrap(
+            brand: BrandConfig(brandName: "Workspace"),
+            me: ShellAuthMe(user: UserProfile(id: "u1", username: "alice")),
+            uiManifest: initialManifest
+        )
+        await api.setBootstrapResult(.success(CachedResponse(value: bootstrap1, etag: "\"m1\"", notModified: false)))
+
+        let vm = HubViewModel(endpoint: endpoint, apiClient: api, offlineCacheStore: cache)
+        await vm.load()
+
+        #expect(vm.extensionApps.map(\.extensionSlug) == ["workspace-calendar", "workspace-projects", "ext-pm"])
+        #expect(vm.extensionApps.allSatisfy { $0.extensionSlug != "ext-evil" })
+        let pmApp = vm.extensionApps.first { $0.extensionSlug == "ext-pm" }
+        #expect(pmApp?.relatedDynamicSlots.map(\.id) == ["pm.milestones.timeline"])
+        #expect(vm.dynamicWidgets.map(\.id) == ["pm.milestones.timeline"])
+
+        // Simulate uninstalling workspace-projects and installing a brand-new external plugin ext-crm-lite
+        let updatedManifest = UIManifest(
+            slots: [
+                UIManifestSlot(
+                    id: "workspace-calendar-nav",
+                    slot: "nav.workspace",
+                    extensionID: "workspace-calendar",
+                    title: "Calendar",
+                    titleZh: "日程",
+                    order: 10,
+                    entryURL: "/apps/workspace-calendar/index.html",
+                    meta: UIManifestSlotMeta(
+                        platforms: ["web", "desktop"],
+                        mobileFallback: MobileFallbackPolicy(mode: .summaryCard),
+                        renderMode: "iframe",
+                        toneIREndpoint: "/api/v1/ext/routes/workspace-calendar/mobile/summary"
+                    )
+                ),
+                UIManifestSlot(
+                    id: "crm-lite-nav",
+                    slot: "nav.workspace",
+                    extensionID: "ext-crm-lite",
+                    title: "CRM Lite",
+                    titleZh: "客户跟进",
+                    order: 15,
+                    renderTier: "l1_block",
+                    meta: UIManifestSlotMeta(
+                        platforms: ["web", "desktop", "mobile"],
+                        toneIREndpoint: "/api/v1/ext/routes/ext-crm-lite/mobile/summary"
+                    )
+                ),
+            ]
+        )
+        let bootstrap2 = ShellBootstrap(
+            brand: BrandConfig(brandName: "Workspace"),
+            me: ShellAuthMe(user: UserProfile(id: "u1", username: "alice")),
+            uiManifest: updatedManifest
+        )
+        await api.setBootstrapResult(.success(CachedResponse(value: bootstrap2, etag: "\"m2\"", notModified: false)))
+        await vm.refreshManifest()
+
+        #expect(vm.extensionApps.map(\.extensionSlug) == ["workspace-calendar", "ext-crm-lite"])
+        #expect(vm.extensionApps.first(where: { $0.extensionSlug == "ext-crm-lite" })?.title == "客户跟进")
+    }
 }

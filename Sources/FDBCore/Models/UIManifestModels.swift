@@ -11,11 +11,16 @@ public enum FDBExtensionSlugs {
 public enum MobileFallbackMode: String, Sendable, Codable, Equatable, Hashable {
     case hide
     case summaryCard = "summary_card"
+    case link
 
     public static func fromWire(_ raw: String?) -> MobileFallbackMode {
         switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "summary_card":
             return .summaryCard
+        case "link":
+            return .link
+        case "hide", "hidden":
+            return .hide
         default:
             return .hide
         }
@@ -97,21 +102,38 @@ public struct UIManifestSlotMeta: Sendable, Codable, Equatable, Hashable {
     public let platforms: [String]
     public let mobileFallback: MobileFallbackPolicy?
     public let toneIR: ToneIRDocument?
+    public let renderMode: String?
+    public let renderTier: String?
+    public let toneIREndpoint: String?
+    public let entry: String?
 
     public init(
         platforms: [String] = [],
         mobileFallback: MobileFallbackPolicy? = nil,
-        toneIR: ToneIRDocument? = nil
+        toneIR: ToneIRDocument? = nil,
+        renderMode: String? = nil,
+        renderTier: String? = nil,
+        toneIREndpoint: String? = nil,
+        entry: String? = nil
     ) {
         self.platforms = platforms
         self.mobileFallback = mobileFallback
         self.toneIR = toneIR
+        self.renderMode = renderMode
+        self.renderTier = renderTier
+        self.toneIREndpoint = toneIREndpoint
+        self.entry = entry
     }
 
     enum CodingKeys: String, CodingKey {
         case platforms
         case mobileFallback = "mobile_fallback"
         case toneIR = "tone_ir"
+        case renderMode = "render_mode"
+        case renderTier = "render_tier"
+        case toneIREndpoint = "tone_ir_endpoint"
+        case entry
+        case entryURL = "entry_url"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -119,6 +141,44 @@ public struct UIManifestSlotMeta: Sendable, Codable, Equatable, Hashable {
         platforms = try container.decodeIfPresent([String].self, forKey: .platforms) ?? []
         mobileFallback = try container.decodeIfPresent(MobileFallbackPolicy.self, forKey: .mobileFallback)
         toneIR = try container.decodeIfPresent(ToneIRDocument.self, forKey: .toneIR)
+        renderMode = try container.decodeIfPresent(String.self, forKey: .renderMode)
+        renderTier = try container.decodeIfPresent(String.self, forKey: .renderTier)
+        toneIREndpoint = try container.decodeIfPresent(String.self, forKey: .toneIREndpoint)
+        entry = try ResilientDecode.firstNonBlank(from: container, keys: [.entryURL, .entry])
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if !platforms.isEmpty {
+            try container.encode(platforms, forKey: .platforms)
+        }
+        try container.encodeIfPresent(mobileFallback, forKey: .mobileFallback)
+        try container.encodeIfPresent(toneIR, forKey: .toneIR)
+        try container.encodeIfPresent(renderMode, forKey: .renderMode)
+        try container.encodeIfPresent(renderTier, forKey: .renderTier)
+        try container.encodeIfPresent(toneIREndpoint, forKey: .toneIREndpoint)
+        try container.encodeIfPresent(entry, forKey: .entry)
+    }
+
+    public static func merged(primary: UIManifestSlotMeta?, secondary: UIManifestSlotMeta?) -> UIManifestSlotMeta? {
+        switch (primary, secondary) {
+        case (nil, nil):
+            return nil
+        case let (p?, nil):
+            return p
+        case let (nil, s?):
+            return s
+        case let (p?, s?):
+            return UIManifestSlotMeta(
+                platforms: p.platforms.isEmpty ? s.platforms : p.platforms,
+                mobileFallback: p.mobileFallback ?? s.mobileFallback,
+                toneIR: p.toneIR ?? s.toneIR,
+                renderMode: ResilientDecode.nonBlank(p.renderMode) ?? ResilientDecode.nonBlank(s.renderMode),
+                renderTier: ResilientDecode.nonBlank(p.renderTier) ?? ResilientDecode.nonBlank(s.renderTier),
+                toneIREndpoint: ResilientDecode.nonBlank(p.toneIREndpoint) ?? ResilientDecode.nonBlank(s.toneIREndpoint),
+                entry: ResilientDecode.nonBlank(p.entry) ?? ResilientDecode.nonBlank(s.entry)
+            )
+        }
     }
 }
 
@@ -133,7 +193,9 @@ public struct UIManifestSlot: Sendable, Codable, Equatable, Hashable, Identifiab
     public let uriPattern: String?
     public let order: Int
     public let renderTier: String
+    public let renderMode: String?
     public let entryURL: String?
+    public let toneIREndpoint: String?
     public let meta: UIManifestSlotMeta?
 
     public init(
@@ -146,9 +208,11 @@ public struct UIManifestSlot: Sendable, Codable, Equatable, Hashable, Identifiab
         path: String? = nil,
         uriPattern: String? = nil,
         order: Int = 0,
-        renderTier: String = "l1_block",
+        renderTier: String? = nil,
         entryURL: String? = nil,
-        meta: UIManifestSlotMeta? = nil
+        meta: UIManifestSlotMeta? = nil,
+        renderMode: String? = nil,
+        toneIREndpoint: String? = nil
     ) {
         self.id = id
         self.slot = slot
@@ -159,9 +223,69 @@ public struct UIManifestSlot: Sendable, Codable, Equatable, Hashable, Identifiab
         self.path = path
         self.uriPattern = uriPattern
         self.order = order
-        self.renderTier = renderTier
-        self.entryURL = entryURL
+        let resolvedEntryURL = ResilientDecode.nonBlank(entryURL) ?? ResilientDecode.nonBlank(meta?.entry)
+        let resolvedRenderMode = ResilientDecode.nonBlank(renderMode) ?? ResilientDecode.nonBlank(meta?.renderMode)
+        let resolvedToneIREndpoint = ResilientDecode.nonBlank(toneIREndpoint) ?? ResilientDecode.nonBlank(meta?.toneIREndpoint)
+        self.entryURL = resolvedEntryURL
+        self.renderMode = resolvedRenderMode
+        self.toneIREndpoint = resolvedToneIREndpoint
         self.meta = meta
+        self.renderTier = Self.inferEffectiveRenderTier(
+            explicitRenderTier: ResilientDecode.nonBlank(renderTier) ?? ResilientDecode.nonBlank(meta?.renderTier),
+            renderMode: resolvedRenderMode,
+            entryURL: resolvedEntryURL,
+            hasEmbeddedToneIR: meta?.toneIR != nil
+        )
+    }
+
+    public var effectiveRenderMode: String? {
+        ResilientDecode.nonBlank(renderMode) ?? ResilientDecode.nonBlank(meta?.renderMode)
+    }
+
+    public var effectiveEntryURL: String? {
+        ResilientDecode.nonBlank(entryURL) ?? ResilientDecode.nonBlank(meta?.entry)
+    }
+
+    public var effectiveToneIREndpoint: String? {
+        ResilientDecode.nonBlank(toneIREndpoint) ?? ResilientDecode.nonBlank(meta?.toneIREndpoint)
+    }
+
+    /// Normalizes `extensionID` (e.g. `"fdbase.workspace-calendar"` or `"workspace-calendar"`)
+    /// to its canonical plugin slug for route scoping and UI display.
+    public var normalizedExtensionSlug: String {
+        Self.normalizeExtensionSlug(extensionID)
+    }
+
+    public static func normalizeExtensionSlug(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.hasPrefix("fdbase.") {
+            return String(trimmed.dropFirst("fdbase.".count))
+        }
+        return trimmed
+    }
+
+    /// Derives the canonical `render_tier` when `render_tier` is absent, preserving compatibility
+    /// with manifests that declare `render_mode == "iframe"` or `/apps/...` entry paths.
+    public static func inferEffectiveRenderTier(
+        explicitRenderTier: String?,
+        renderMode: String?,
+        entryURL: String?,
+        hasEmbeddedToneIR: Bool
+    ) -> String {
+        if let explicit = ResilientDecode.nonBlank(explicitRenderTier) {
+            return explicit
+        }
+        let normalizedMode = renderMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalizedMode == "iframe" {
+            return "l2_iframe"
+        }
+        if let entry = ResilientDecode.nonBlank(entryURL), !hasEmbeddedToneIR {
+            let lowerEntry = entry.lowercased()
+            if lowerEntry.hasPrefix("/apps/") {
+                return "l2_iframe"
+            }
+        }
+        return "l1_block"
     }
 
     enum CodingKeys: String, CodingKey {
@@ -175,8 +299,14 @@ public struct UIManifestSlot: Sendable, Codable, Equatable, Hashable, Identifiab
         case uriPattern = "uri_pattern"
         case order
         case renderTier = "render_tier"
+        case renderMode = "render_mode"
         case entryURL = "entry_url"
+        case entry
+        case toneIREndpoint = "tone_ir_endpoint"
+        case mobileFallback = "mobile_fallback"
+        case platforms
         case meta
+        case props
     }
 
     public init(from decoder: any Decoder) throws {
@@ -190,9 +320,65 @@ public struct UIManifestSlot: Sendable, Codable, Equatable, Hashable, Identifiab
         path = try container.decodeIfPresent(String.self, forKey: .path)
         uriPattern = try container.decodeIfPresent(String.self, forKey: .uriPattern)
         order = try container.decodeIfPresent(Int.self, forKey: .order) ?? 0
-        renderTier = try container.decodeIfPresent(String.self, forKey: .renderTier) ?? "l1_block"
-        entryURL = try container.decodeIfPresent(String.self, forKey: .entryURL)
-        meta = try container.decodeIfPresent(UIManifestSlotMeta.self, forKey: .meta)
+
+        let decodedMeta = try container.decodeIfPresent(UIManifestSlotMeta.self, forKey: .meta)
+        let decodedProps = try container.decodeIfPresent(UIManifestSlotMeta.self, forKey: .props)
+        let topLevelFallback = try container.decodeIfPresent(MobileFallbackPolicy.self, forKey: .mobileFallback)
+        let topLevelPlatforms = try container.decodeIfPresent([String].self, forKey: .platforms) ?? []
+        let topLevelRenderMode = try container.decodeIfPresent(String.self, forKey: .renderMode)
+        let topLevelRenderTier = try container.decodeIfPresent(String.self, forKey: .renderTier)
+        let topLevelToneIREndpoint = try container.decodeIfPresent(String.self, forKey: .toneIREndpoint)
+        let topLevelEntry = try ResilientDecode.firstNonBlank(from: container, keys: [.entryURL, .entry])
+
+        let baseMeta = UIManifestSlotMeta.merged(primary: decodedMeta, secondary: decodedProps)
+        let mergedMeta: UIManifestSlotMeta?
+        if baseMeta != nil || topLevelFallback != nil || !topLevelPlatforms.isEmpty
+            || topLevelRenderMode != nil || topLevelToneIREndpoint != nil {
+            mergedMeta = UIManifestSlotMeta(
+                platforms: baseMeta?.platforms.isEmpty == false ? (baseMeta?.platforms ?? []) : topLevelPlatforms,
+                mobileFallback: baseMeta?.mobileFallback ?? topLevelFallback,
+                toneIR: baseMeta?.toneIR,
+                renderMode: ResilientDecode.nonBlank(topLevelRenderMode) ?? ResilientDecode.nonBlank(baseMeta?.renderMode),
+                renderTier: ResilientDecode.nonBlank(topLevelRenderTier) ?? ResilientDecode.nonBlank(baseMeta?.renderTier),
+                toneIREndpoint: ResilientDecode.nonBlank(topLevelToneIREndpoint) ?? ResilientDecode.nonBlank(baseMeta?.toneIREndpoint),
+                entry: topLevelEntry ?? ResilientDecode.nonBlank(baseMeta?.entry)
+            )
+        } else {
+            mergedMeta = nil
+        }
+
+        let resolvedEntryURL = topLevelEntry ?? ResilientDecode.nonBlank(mergedMeta?.entry)
+        let resolvedRenderMode = ResilientDecode.nonBlank(topLevelRenderMode) ?? ResilientDecode.nonBlank(mergedMeta?.renderMode)
+        let resolvedToneIREndpoint = ResilientDecode.nonBlank(topLevelToneIREndpoint) ?? ResilientDecode.nonBlank(mergedMeta?.toneIREndpoint)
+
+        meta = mergedMeta
+        entryURL = resolvedEntryURL
+        renderMode = resolvedRenderMode
+        toneIREndpoint = resolvedToneIREndpoint
+        renderTier = Self.inferEffectiveRenderTier(
+            explicitRenderTier: ResilientDecode.nonBlank(topLevelRenderTier) ?? ResilientDecode.nonBlank(mergedMeta?.renderTier),
+            renderMode: resolvedRenderMode,
+            entryURL: resolvedEntryURL,
+            hasEmbeddedToneIR: mergedMeta?.toneIR != nil
+        )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(slot, forKey: .slot)
+        try container.encode(extensionID, forKey: .extensionID)
+        try container.encode(title, forKey: .title)
+        try container.encodeIfPresent(titleZh, forKey: .titleZh)
+        try container.encodeIfPresent(icon, forKey: .icon)
+        try container.encodeIfPresent(path, forKey: .path)
+        try container.encodeIfPresent(uriPattern, forKey: .uriPattern)
+        try container.encode(order, forKey: .order)
+        try container.encode(renderTier, forKey: .renderTier)
+        try container.encodeIfPresent(renderMode, forKey: .renderMode)
+        try container.encodeIfPresent(entryURL, forKey: .entryURL)
+        try container.encodeIfPresent(toneIREndpoint, forKey: .toneIREndpoint)
+        try container.encodeIfPresent(meta, forKey: .meta)
     }
 }
 
