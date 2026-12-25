@@ -1,6 +1,6 @@
 import Foundation
 
-/// All 14 canonical L1 Tone IR block types matching `shared/contracts/tone-ir-golden.json`.
+/// All 14 canonical L1 Tone IR block types matching `contracts/tone-ir-golden.json`.
 public enum ToneIRBlockType: String, Sendable, Codable, Equatable, Hashable, CaseIterable {
     case appPage = "AppPage"
     case splitMasterDetail = "SplitMasterDetail"
@@ -18,7 +18,7 @@ public enum ToneIRBlockType: String, Sendable, Codable, Equatable, Hashable, Cas
     case runAgentButton = "RunAgentButton"
 }
 
-/// All 9 canonical Tone UI L3 chart types matching `shared/contracts/tone-ir-golden.json`.
+/// All 9 canonical Tone UI L3 chart types matching `contracts/tone-ir-golden.json`.
 public enum ToneIRChartType: String, Sendable, Codable, Equatable, Hashable, CaseIterable {
     case lineArea = "LineArea"
     case bar = "Bar"

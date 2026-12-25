@@ -347,7 +347,7 @@ public final class FDBAppShellRouter {
     }
 }
 
-/// Top-level SwiftUI root hosted by `ios/App/FDBaseApp.swift`.
+/// Top-level SwiftUI root hosted by `App/FDBaseApp.swift`.
 /// System `.onOpenURL` is handled once by `FDBaseApp` to avoid duplicate deep-link dispatch.
 public struct FDBAppRootView: View {
     @Environment(\.scenePhase) private var scenePhase

@@ -1,5 +1,5 @@
 // GENERATED FILE — DO NOT HAND-EDIT.
-// Source: shared/tokens/tone-tokens.json (Tone UI v1.3.0 / TN-BRAND-111)
+// Source: contracts/tone-tokens.json (Tone UI v1.3.0 / TN-BRAND-111)
 // Regenerate with: python3 scripts/generate-tone-tokens.py
 
 import CoreGraphics
@@ -547,7 +547,6 @@ public enum ToneTokens: Sendable {
     }
 
     public enum TouchTargets: Sendable {
-        public static let androidMinDp: CGFloat = 48.0
         public static let controlHeightLg: CGFloat = 42.0
         public static let controlHeightMd: CGFloat = 36.0
         public static let controlHeightSm: CGFloat = 32.0

@@ -549,7 +549,7 @@ struct FDBCoreContractsTests {
 
     // MARK: - Tone IR Golden Fixture Parity
 
-    @Test("Decodes shared/contracts/tone-ir-golden.json covering all 14 blocks, 9 charts, manifest cases, and XSS keys")
+    @Test("Decodes contracts/tone-ir-golden.json covering all 14 blocks, 9 charts, manifest cases, and XSS keys")
     func decodesToneIRGoldenFixture() throws {
         struct GoldenDocumentCase: Decodable {
             let name: String
@@ -583,15 +583,13 @@ struct FDBCoreContractsTests {
             }
         }
 
-        // Navigate from ios/Tests/FDBCoreTests/<file> -> repo root/shared/contracts/tone-ir-golden.json
+        // Navigate from Tests/FDBCoreTests/<file> -> repo root/contracts/tone-ir-golden.json
         let fileURL = URL(fileURLWithPath: #filePath)
         let repoRoot = fileURL
             .deletingLastPathComponent() // FDBCoreTests
             .deletingLastPathComponent() // Tests
-            .deletingLastPathComponent() // ios
             .deletingLastPathComponent() // repo root
         let goldenURL = repoRoot
-            .appendingPathComponent("shared")
             .appendingPathComponent("contracts")
             .appendingPathComponent("tone-ir-golden.json")
 

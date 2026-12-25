@@ -18,15 +18,13 @@ struct ToneIRGoldenContractTests {
     }
 
     private static func locateGoldenContractFile() -> URL {
-        // Derive repo root relative to this source file (`ios/Tests/ToneIRTests/ToneIRGoldenContractTests.swift`)
+        // Derive repo root relative to this source file (`Tests/ToneIRTests/ToneIRGoldenContractTests.swift`)
         let thisFile = URL(fileURLWithPath: #filePath)
         let repoRoot = thisFile
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .deletingLastPathComponent()
         let direct = repoRoot
-            .appendingPathComponent("shared")
             .appendingPathComponent("contracts")
             .appendingPathComponent("tone-ir-golden.json")
         if FileManager.default.fileExists(atPath: direct.path) {
@@ -35,7 +33,6 @@ struct ToneIRGoldenContractTests {
         var dir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         while dir.path != "/" {
             let candidate = dir
-                .appendingPathComponent("shared")
                 .appendingPathComponent("contracts")
                 .appendingPathComponent("tone-ir-golden.json")
             if FileManager.default.fileExists(atPath: candidate.path) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for deterministic Tone UI v1.3 token codegen (scripts/generate-tone-tokens.py)."""
+"""Unit tests for deterministic Swift Tone UI v1.3 token codegen (scripts/generate-tone-tokens.py)."""
 
 from __future__ import annotations
 
@@ -24,14 +24,12 @@ SAMPLE_TOKENS_CATEGORIZED = {
                 "light": {
                     "raw": "#ffffff",
                     "hex": "#ffffff",
-                    "argbHex": "#ffffffff",
                     "srgb": [1.0, 1.0, 1.0, 1.0],
                     "displayP3": [1.0, 1.0, 1.0, 1.0],
                 },
                 "dark": {
                     "raw": "#0a0a0b",
                     "hex": "#0a0a0b",
-                    "argbHex": "#ff0a0a0b",
                     "srgb": [0.0392, 0.0392, 0.0431, 1.0],
                     "displayP3": [0.0392, 0.0392, 0.0428, 1.0],
                 },
@@ -40,14 +38,12 @@ SAMPLE_TOKENS_CATEGORIZED = {
                 "light": {
                     "raw": "rgba(9, 9, 11, 0.045)",
                     "hex": "#09090b",
-                    "argbHex": "#0b09090b",
                     "srgb": [0.0353, 0.0353, 0.0431, 0.045],
                     "displayP3": [0.0353, 0.0353, 0.0425, 0.045],
                 },
                 "dark": {
                     "raw": "rgba(255, 255, 255, 0.075)",
                     "hex": "#ffffff",
-                    "argbHex": "#13ffffff",
                     "srgb": [1.0, 1.0, 1.0, 0.075],
                     "displayP3": [1.0, 1.0, 1.0, 0.075],
                 },
@@ -62,12 +58,12 @@ SAMPLE_TOKENS_CATEGORIZED = {
     },
     "mediaGlass": {
         "bg": {
-            "light": {"raw": "rgba(255, 255, 255, 0.66)", "argbHex": "#a8ffffff", "srgb": [1.0, 1.0, 1.0, 0.66]},
-            "dark": {"raw": "rgba(18, 18, 20, 0.68)", "argbHex": "#ad121214", "srgb": [0.0706, 0.0706, 0.0784, 0.68]},
+            "light": {"raw": "rgba(255, 255, 255, 0.66)", "srgb": [1.0, 1.0, 1.0, 0.66]},
+            "dark": {"raw": "rgba(18, 18, 20, 0.68)", "srgb": [0.0706, 0.0706, 0.0784, 0.68]},
         },
         "border": {
-            "light": {"raw": "rgba(9, 9, 11, 0.14)", "argbHex": "#2409090b", "srgb": [0.0353, 0.0353, 0.0431, 0.14]},
-            "dark": {"raw": "rgba(255, 255, 255, 0.22)", "argbHex": "#38ffffff", "srgb": [1.0, 1.0, 1.0, 0.22]},
+            "light": {"raw": "rgba(9, 9, 11, 0.14)", "srgb": [0.0353, 0.0353, 0.0431, 0.14]},
+            "dark": {"raw": "rgba(255, 255, 255, 0.22)", "srgb": [1.0, 1.0, 1.0, 0.22]},
         },
     },
     "spacing": {
@@ -79,7 +75,6 @@ SAMPLE_TOKENS_CATEGORIZED = {
         "scalePtDp": {"sm": 6, "md": 10, "pill": 9999},
     },
     "touchTargets": {
-        "androidMinDp": 48,
         "iosMinPt": 44,
         "iconSizesPtDp": {"md": 16},
     },
@@ -100,7 +95,6 @@ SAMPLE_TOKENS_CATEGORIZED = {
                 "bounce": 0.1217,
                 "roundedSettleMs": 240,
                 "swiftui": {"response": 0.261, "dampingFraction": 0.878},
-                "compose": {"dampingRatio": 0.878, "stiffness": 577.8},
             }
         }
     },
@@ -128,72 +122,60 @@ SAMPLE_TOKENS_GROUPED = {
 
 class TestGenerateToneTokens(unittest.TestCase):
     def test_deterministic_categorized_schema_codegen(self) -> None:
-        kt1 = GEN.generate_kotlin(SAMPLE_TOKENS_CATEGORIZED)
-        kt2 = GEN.generate_kotlin(SAMPLE_TOKENS_CATEGORIZED)
         sw1 = GEN.generate_swift(SAMPLE_TOKENS_CATEGORIZED)
         sw2 = GEN.generate_swift(SAMPLE_TOKENS_CATEGORIZED)
 
-        self.assertEqual(kt1, kt2)
         self.assertEqual(sw1, sw2)
-
-        self.assertIn("package com.fdbase.mobile.core.tone.tokens", kt1)
-        self.assertIn("bg = Color(0xFFFFFFFFL)", kt1)
-        self.assertIn("bg = Color(0xFF0A0A0BL)", kt1)
-        self.assertIn("bgMuted = Color(0x0B09090BL)", kt1)
-        self.assertIn("glassMediaBg = Color(0xA8FFFFFFL)", kt1)
-        self.assertIn("val space0_5: Dp = 2.dp", kt1)
-        self.assertIn("val cardPadding: Dp = 20.dp", kt1)
-        self.assertIn("val pill: Dp = 9999.dp", kt1)
-        self.assertIn("val size2xl: ToneTypeScaleSpec", kt1)
-        self.assertIn("stiffness = 577.8f", kt1)
-        self.assertIn("val iconMd: Dp = 16.dp", kt1)
-
+        self.assertIn("Source: contracts/tone-tokens.json", sw1)
         self.assertIn("public enum ToneTokens: Sendable", sw1)
         self.assertIn("public static let bg = ToneAdaptiveColor(", sw1)
         self.assertIn("public static let glassMediaBg = ToneAdaptiveColor(", sw1)
         self.assertIn("p3Red: 0.0392, p3Green: 0.0392, p3Blue: 0.0428", sw1)
-        self.assertIn("public static let androidMinDp: CGFloat = 48.0", sw1)
+        self.assertIn("public static let space0_5: CGFloat = 2.0", sw1)
+        self.assertIn("public static let cardPadding: CGFloat = 20.0", sw1)
+        self.assertIn("public static let pill: CGFloat = 9999.0", sw1)
         self.assertIn("public static let iosMinPt: CGFloat = 44.0", sw1)
+        self.assertIn("public static let iconMd: CGFloat = 16.0", sw1)
+        self.assertIn("public static let size2xl = ToneTypeScaleSpec(", sw1)
         self.assertIn("response: 0.261, dampingFraction: 0.878", sw1)
         self.assertIn(".spring(duration: response, bounce: bounce)", sw1)
 
     def test_grouped_light_dark_schema_supported(self) -> None:
-        kt = GEN.generate_kotlin(SAMPLE_TOKENS_GROUPED)
         sw = GEN.generate_swift(SAMPLE_TOKENS_GROUPED)
-        self.assertIn("bgCanvas = Color(0xFFF8F7F4L)", kt)
-        self.assertIn("accent = Color(0xFF5B8CFFL)", kt)
+        self.assertIn("public static let bgCanvas = ToneAdaptiveColor(", sw)
         self.assertIn("p3Red: 0.17, p3Green: 0.36, p3Blue: 0.96", sw)
 
     def test_cli_generate_and_check_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             inp = root / "tone-tokens.json"
-            kt_out = root / "ToneTokens.kt"
             sw_out = root / "ToneTokens.swift"
+            sw_target = root / "TargetToneTokens.swift"
             inp.write_text(json.dumps(SAMPLE_TOKENS_CATEGORIZED), encoding="utf-8")
 
             rc_gen = GEN.main([
                 "--input", str(inp),
-                "--android-out", str(kt_out),
-                "--ios-out", str(sw_out),
+                "--out", str(sw_out),
+                "--target-out", str(sw_target),
             ])
             self.assertEqual(rc_gen, 0)
-            self.assertTrue(kt_out.is_file())
             self.assertTrue(sw_out.is_file())
+            self.assertTrue(sw_target.is_file())
+            self.assertEqual(sw_out.read_bytes(), sw_target.read_bytes())
 
             rc_check_ok = GEN.main([
                 "--input", str(inp),
-                "--android-out", str(kt_out),
-                "--ios-out", str(sw_out),
+                "--out", str(sw_out),
+                "--target-out", str(sw_target),
                 "--check",
             ])
             self.assertEqual(rc_check_ok, 0)
 
-            kt_out.write_text(kt_out.read_text(encoding="utf-8") + "\n// drift\n", encoding="utf-8")
+            sw_target.write_text(sw_target.read_text(encoding="utf-8") + "\n// drift\n", encoding="utf-8")
             rc_check_fail = GEN.main([
                 "--input", str(inp),
-                "--android-out", str(kt_out),
-                "--ios-out", str(sw_out),
+                "--out", str(sw_out),
+                "--target-out", str(sw_target),
                 "--check",
             ])
             self.assertNotEqual(rc_check_fail, 0)
@@ -207,12 +189,12 @@ class TestGenerateToneTokens(unittest.TestCase):
             "springs": {"snappy": {"stiffness": 400, "damping": 30}},
         }
         with self.assertRaises(ValueError):
-            GEN.generate_kotlin(bad)
+            GEN.generate_swift(bad)
 
     def test_repo_ssot_in_sync_if_present(self) -> None:
         if GEN.DEFAULT_INPUT.is_file():
             rc = GEN.main(["--check"])
-            self.assertEqual(rc, 0, "Repository generated ToneTokens files drifted from tone-tokens.json")
+            self.assertEqual(rc, 0, "Repository generated ToneTokens.swift drifted from contracts/tone-tokens.json")
 
 
 if __name__ == "__main__":

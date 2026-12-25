@@ -1,7 +1,7 @@
 import Foundation
 
 /// Cross-platform deterministic redactor implementing the 8 golden rules in
-/// `shared/contracts/diagnostics-redaction-golden.json` (ADR-0009).
+/// `contracts/diagnostics-redaction-golden.json` (ADR-0009).
 public struct DiagnosticsRedactor: Sendable {
     private struct Rule: Sendable {
         let pattern: String

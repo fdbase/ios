@@ -18,7 +18,7 @@ public enum ToneIRParseResult: Sendable, Equatable {
 }
 
 /// Static security and schema validator for L1 Tone IR (`tone.blocks/v1`),
-/// 100% isomorphic with `server/pkg/extsdk/tone_ir.go` and `shared/contracts/tone-ir-golden.json`.
+/// 100% isomorphic with `server/pkg/extsdk/tone_ir.go` and `contracts/tone-ir-golden.json`.
 public struct DefaultToneIRValidator: ToneIRValidator, Sendable {
     public static let shared = DefaultToneIRValidator()
 

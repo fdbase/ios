@@ -118,7 +118,7 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
 private func locateRepoRoot() -> URL {
     var current = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     for _ in 0..<8 {
-        let candidate = current.appendingPathComponent("shared/contracts/diagnostics-redaction-golden.json")
+        let candidate = current.appendingPathComponent("contracts/diagnostics-redaction-golden.json")
         if FileManager.default.fileExists(atPath: candidate.path) {
             return current
         }
@@ -142,10 +142,10 @@ private func makeStubSession() -> URLSession {
 
 @Suite("FDBDiagnostics 跨端黄金脱敏、并发存储、离线熔断与 Wire v1 契约", .serialized)
 struct FDBDiagnosticsTests {
-    @Test("100% 通过 shared/contracts/diagnostics-redaction-golden.json 全量 8 组脱敏黄金向量")
+    @Test("100% 通过 contracts/diagnostics-redaction-golden.json 全量 8 组脱敏黄金向量")
     func passesAllGoldenRedactionVectors() throws {
         let repoRoot = locateRepoRoot()
-        let goldenURL = repoRoot.appendingPathComponent("shared/contracts/diagnostics-redaction-golden.json")
+        let goldenURL = repoRoot.appendingPathComponent("contracts/diagnostics-redaction-golden.json")
         let data = try Data(contentsOf: goldenURL)
         let golden = try JSONDecoder().decode(GoldenVectorFile.self, from: data)
 

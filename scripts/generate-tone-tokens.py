@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Deterministic Tone UI v1.3 token generator for pure-native Android & iOS (stdlib only).
+"""Deterministic Tone UI v1.3 token generator for pure-native iOS (Swift 6 + SwiftUI, stdlib only).
 
-Reads shared/tokens/tone-tokens.json and deterministically generates:
-  - shared/generated/android/ToneTokens.kt   (Jetpack Compose Color / Dp / TextUnit / Spring)
-  - shared/generated/ios/ToneTokens.swift    (Swift 6 Sendable adaptive sRGB/Display P3 tokens)
+Reads contracts/tone-tokens.json and deterministically generates:
+  - contracts/generated/ToneTokens.swift
+  - Sources/ToneUI/Generated/ToneTokens.swift
 
 Supports --check to fail on drift in CI without modifying files.
 """
@@ -20,9 +20,9 @@ import sys
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_INPUT = REPO_ROOT / "shared" / "tokens" / "tone-tokens.json"
-DEFAULT_ANDROID_OUT = REPO_ROOT / "shared" / "generated" / "android" / "ToneTokens.kt"
-DEFAULT_IOS_OUT = REPO_ROOT / "shared" / "generated" / "ios" / "ToneTokens.swift"
+DEFAULT_INPUT = REPO_ROOT / "contracts" / "tone-tokens.json"
+DEFAULT_OUT = REPO_ROOT / "contracts" / "generated" / "ToneTokens.swift"
+DEFAULT_TARGET_OUT = REPO_ROOT / "Sources" / "ToneUI" / "Generated" / "ToneTokens.swift"
 
 HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 RGBA_FUNC_RE = re.compile(
@@ -34,12 +34,6 @@ P3_FUNC_RE = re.compile(
     re.IGNORECASE,
 )
 
-KOTLIN_KEYWORDS = {
-    "as", "break", "class", "continue", "do", "else", "false", "for", "fun",
-    "if", "in", "interface", "is", "null", "object", "package", "return",
-    "super", "this", "throw", "true", "try", "typealias", "typeof", "val",
-    "var", "when", "while",
-}
 SWIFT_KEYWORDS = {
     "associatedtype", "class", "deinit", "enum", "extension", "fileprivate",
     "func", "import", "init", "inout", "internal", "let", "open", "operator",
@@ -65,10 +59,6 @@ def to_camel_case(raw: str, numeric_prefix: str = "t") -> str:
     if out[0].isdigit():
         out = f"{numeric_prefix}{out}"
     return out
-
-
-def safe_kotlin_ident(name: str) -> str:
-    return f"`{name}`" if name in KOTLIN_KEYWORDS else name
 
 
 def safe_swift_ident(name: str) -> str:
@@ -138,9 +128,8 @@ def parse_p3_value(raw: Any) -> tuple[float, float, float, float] | None:
 
 
 def parse_color_entry(entry: Any) -> dict[str, Any]:
-    """Normalize a single color token into sRGB RGBA floats, ARGB hex, and optional Display P3."""
+    """Normalize a single color token into sRGB RGBA floats and optional Display P3."""
     p3: tuple[float, float, float, float] | None = None
-    argb_override: str | None = None
 
     if isinstance(entry, str):
         r, g, b, a = parse_color_string(entry)
@@ -167,10 +156,6 @@ def parse_color_entry(entry: Any) -> dict[str, Any]:
             if "alpha" in entry:
                 a = parse_alpha(entry["alpha"])
 
-        raw_argb = entry.get("argbHex")
-        if isinstance(raw_argb, str) and re.fullmatch(r"#?[0-9a-fA-F]{8}", raw_argb.strip()):
-            argb_override = "0x" + raw_argb.strip().lstrip("#").upper()
-
         p3 = parse_p3_value(entry.get("displayP3", entry.get("p3", entry.get("display_p3"))))
     else:
         raise ValueError(f"Unsupported color entry type: {type(entry).__name__}")
@@ -181,14 +166,12 @@ def parse_color_entry(entry: Any) -> dict[str, Any]:
         int(round(b * 255)),
         int(round(a * 255)),
     )
-    argb_hex = argb_override or f"0x{ai:02X}{ri:02X}{gi:02X}{bi:02X}"
     css_hex = f"#{ri:02X}{gi:02X}{bi:02X}" if ai == 255 else f"#{ri:02X}{gi:02X}{bi:02X}{ai:02X}"
     return {
         "r": round(r, 6),
         "g": round(g, 6),
         "b": round(b, 6),
         "a": round(a, 6),
-        "argb_hex": argb_hex,
         "hex": css_hex,
         "p3": tuple(round(x, 6) for x in p3) if p3 is not None else None,
     }
@@ -375,18 +358,14 @@ def extract_springs(data: dict[str, Any]) -> dict[str, dict[str, float | int]]:
         damping = parse_numeric(entry.get("damping", 30.0))
         mass = parse_numeric(entry.get("mass", 1.0))
 
-        compose_cfg = entry.get("compose") if isinstance(entry.get("compose"), dict) else {}
         swiftui_cfg = entry.get("swiftui") if isinstance(entry.get("swiftui"), dict) else {}
 
-        damping_ratio_raw = compose_cfg.get(
-            "dampingRatio", entry.get("dampingRatio", entry.get("damping_ratio"))
-        )
+        damping_ratio_raw = entry.get("dampingRatio", entry.get("damping_ratio"))
         if damping_ratio_raw is not None:
             damping_ratio = parse_numeric(damping_ratio_raw)
         else:
             damping_ratio = damping / (2.0 * math.sqrt(stiffness * mass))
 
-        compose_stiffness = parse_numeric(compose_cfg.get("stiffness", stiffness / mass))
         duration_ms_raw = entry.get(
             "roundedSettleMs",
             entry.get("settleMs", entry.get("durationMs", entry.get("duration_ms", 220))),
@@ -409,10 +388,8 @@ def extract_springs(data: dict[str, Any]) -> dict[str, dict[str, float | int]]:
 
         out[to_camel_case(raw_key)] = {
             "stiffness": round(stiffness, 3),
-            "compose_stiffness": round(compose_stiffness, 3),
             "damping": round(damping, 3),
             "mass": round(mass, 3),
-            "damping_ratio": round(damping_ratio, 4),
             "damping_fraction": round(damping_fraction, 4),
             "response": round(response_sec, 4),
             "duration_ms": duration_ms,
@@ -430,6 +407,8 @@ def extract_touch_targets(data: dict[str, Any]) -> dict[str, float]:
         if not isinstance(section, dict):
             continue
         for k in sorted(section.keys()):
+            if k.lower().startswith("android"):
+                continue
             val = section[k]
             if k == "iconSizesPtDp" and isinstance(val, dict):
                 for ik in sorted(val.keys()):
@@ -441,7 +420,7 @@ def extract_touch_targets(data: dict[str, Any]) -> dict[str, float]:
                 continue
         if extracted:
             return extracted
-    return {"androidMinDp": 48.0, "iosMinPt": 44.0}
+    return {"iosMinPt": 44.0}
 
 
 def extract_meta(data: dict[str, Any]) -> tuple[str, str]:
@@ -461,146 +440,9 @@ def extract_meta(data: dict[str, Any]) -> tuple[str, str]:
     return version, brand
 
 
-def fmt_num(value: float) -> str:
-    if abs(value - round(value)) < 1e-6:
-        return str(int(round(value)))
-    return f"{value:.4f}".rstrip("0").rstrip(".")
-
-
 def fmt_float(value: float) -> str:
     s = f"{value:.6f}".rstrip("0").rstrip(".")
     return f"{s}.0" if "." not in s else s
-
-
-def generate_kotlin(data: dict[str, Any]) -> str:
-    spec_version, brand_code = extract_meta(data)
-    light_colors, dark_colors = extract_colors(data)
-    spacing = extract_spacing(data)
-    radii, corner_smoothing = extract_radii(data)
-    typography = extract_typography(data)
-    springs = extract_springs(data)
-    touch_targets = extract_touch_targets(data)
-
-    color_keys = sorted(light_colors.keys())
-
-    lines: list[str] = [
-        "// GENERATED FILE — DO NOT HAND-EDIT.",
-        f"// Source: shared/tokens/tone-tokens.json (Tone UI v{spec_version} / {brand_code})",
-        "// Regenerate with: python3 scripts/generate-tone-tokens.py",
-        "",
-        "package com.fdbase.mobile.core.tone.tokens",
-        "",
-        "import androidx.compose.animation.core.SpringSpec",
-        "import androidx.compose.animation.core.spring",
-        "import androidx.compose.runtime.Immutable",
-        "import androidx.compose.ui.graphics.Color",
-        "import androidx.compose.ui.unit.Dp",
-        "import androidx.compose.ui.unit.TextUnit",
-        "import androidx.compose.ui.unit.dp",
-        "import androidx.compose.ui.unit.sp",
-        "",
-        "@Immutable",
-        "data class ToneColorPalette(",
-    ]
-    for idx, key in enumerate(color_keys):
-        comma = "," if idx < len(color_keys) - 1 else ""
-        lines.append(f"    val {safe_kotlin_ident(key)}: Color{comma}")
-    lines.extend([
-        ")",
-        "",
-        "@Immutable",
-        "data class ToneTypeScaleSpec(",
-        "    val fontSize: TextUnit,",
-        "    val lineHeight: TextUnit,",
-        "    val fontWeight: Int,",
-        "    val letterSpacingEm: Float,",
-        ")",
-        "",
-        "@Immutable",
-        "data class ToneSpringPreset(",
-        "    val dampingRatio: Float,",
-        "    val stiffness: Float,",
-        "    val settleMs: Int,",
-        ") {",
-        "    fun <T> toComposeSpring(): SpringSpec<T> = spring(",
-        "        dampingRatio = dampingRatio,",
-        "        stiffness = stiffness,",
-        "    )",
-        "}",
-        "",
-        "object ToneTokens {",
-        f'    const val SPEC_VERSION: String = "{spec_version}"',
-        f'    const val BRAND_CODE: String = "{brand_code}"',
-        "    const val SUPERELLIPSE_EXPONENT: Float = 1.75f",
-        f"    const val CORNER_SMOOTHING: Float = {fmt_float(corner_smoothing)}f",
-        "",
-        "    val LightColors: ToneColorPalette = ToneColorPalette(",
-    ])
-    for idx, key in enumerate(color_keys):
-        c = light_colors[key]
-        comma = "," if idx < len(color_keys) - 1 else ""
-        lines.append(f"        {safe_kotlin_ident(key)} = Color({c['argb_hex']}L){comma}")
-    lines.extend([
-        "    )",
-        "",
-        "    val DarkColors: ToneColorPalette = ToneColorPalette(",
-    ])
-    for idx, key in enumerate(color_keys):
-        c = dark_colors[key]
-        comma = "," if idx < len(color_keys) - 1 else ""
-        lines.append(f"        {safe_kotlin_ident(key)} = Color({c['argb_hex']}L){comma}")
-    lines.extend([
-        "    )",
-        "",
-        "    object Spacing {",
-    ])
-    for key, val in spacing.items():
-        lines.append(f"        val {safe_kotlin_ident(key)}: Dp = {fmt_num(val)}.dp")
-    lines.extend([
-        "    }",
-        "",
-        "    object Radii {",
-    ])
-    for key, val in radii.items():
-        lines.append(f"        val {safe_kotlin_ident(key)}: Dp = {fmt_num(val)}.dp")
-    lines.extend([
-        "    }",
-        "",
-        "    object TouchTargets {",
-    ])
-    for key, val in touch_targets.items():
-        lines.append(f"        val {safe_kotlin_ident(key)}: Dp = {fmt_num(val)}.dp")
-    lines.extend([
-        "    }",
-        "",
-        "    object Typography {",
-    ])
-    for key, spec in typography.items():
-        lines.append(
-            f"        val {safe_kotlin_ident(key)}: ToneTypeScaleSpec = ToneTypeScaleSpec("
-            f"fontSize = {fmt_num(spec['size'])}.sp, "
-            f"lineHeight = {fmt_num(spec['line_height'])}.sp, "
-            f"fontWeight = {spec['weight']}, "
-            f"letterSpacingEm = {fmt_float(spec['tracking_em'])}f)"
-        )
-    lines.extend([
-        "    }",
-        "",
-        "    object Motion {",
-    ])
-    for key, sp in springs.items():
-        lines.append(
-            f"        val {safe_kotlin_ident(key)}: ToneSpringPreset = ToneSpringPreset("
-            f"dampingRatio = {fmt_float(float(sp['damping_ratio']))}f, "
-            f"stiffness = {fmt_float(float(sp['compose_stiffness']))}f, "
-            f"settleMs = {int(sp['duration_ms'])})"
-        )
-    lines.extend([
-        "    }",
-        "}",
-        "",
-    ])
-    return "\n".join(lines)
 
 
 def _swift_color_value_expr(c: dict[str, Any]) -> str:
@@ -632,7 +474,7 @@ def generate_swift(data: dict[str, Any]) -> str:
 
     lines: list[str] = [
         "// GENERATED FILE — DO NOT HAND-EDIT.",
-        f"// Source: shared/tokens/tone-tokens.json (Tone UI v{spec_version} / {brand_code})",
+        f"// Source: contracts/tone-tokens.json (Tone UI v{spec_version} / {brand_code})",
         "// Regenerate with: python3 scripts/generate-tone-tokens.py",
         "",
         "import CoreGraphics",
@@ -859,11 +701,16 @@ def write_or_check(path: Path, expected: str, check_only: bool) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate deterministic Kotlin Compose & SwiftUI Tone UI v1.3 token files"
+        description="Generate deterministic SwiftUI Tone UI v1.3 token files"
     )
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
-    parser.add_argument("--android-out", type=Path, default=DEFAULT_ANDROID_OUT)
-    parser.add_argument("--ios-out", type=Path, default=DEFAULT_IOS_OUT)
+    parser.add_argument("--out", "--ios-out", dest="out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument(
+        "--target-out",
+        type=Path,
+        default=None,
+        help="Optional second output path to keep in sync (defaults to Sources/ToneUI/Generated/ToneTokens.swift when --out is default)",
+    )
     parser.add_argument(
         "--check",
         action="store_true",
@@ -876,21 +723,31 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     data = json.loads(args.input.read_text(encoding="utf-8"))
-    kotlin_src = generate_kotlin(data)
     swift_src = generate_swift(data)
 
-    ok_kt = write_or_check(args.android_out, kotlin_src, args.check)
-    ok_sw = write_or_check(args.ios_out, swift_src, args.check)
-    if not (ok_kt and ok_sw):
+    outputs: list[Path] = [args.out]
+    target_out = args.target_out
+    if target_out is None and args.out.resolve() == DEFAULT_OUT.resolve():
+        target_out = DEFAULT_TARGET_OUT
+    if target_out is not None and target_out.resolve() != args.out.resolve():
+        outputs.append(target_out)
+
+    all_ok = True
+    for out_path in outputs:
+        if not write_or_check(out_path, swift_src, args.check):
+            all_ok = False
+
+    if not all_ok:
         if args.check:
             print(
-                "Run 'python3 scripts/generate-tone-tokens.py' to regenerate ToneTokens.kt and ToneTokens.swift.",
+                "Run 'python3 scripts/generate-tone-tokens.py' to regenerate ToneTokens.swift.",
                 file=sys.stderr,
             )
         return 1
 
     action = "verified (in sync)" if args.check else "generated"
-    print(f"PASS: Tone UI tokens {action} -> {args.android_out.name} & {args.ios_out.name}")
+    rendered = ", ".join(p.name for p in outputs)
+    print(f"PASS: Tone UI Swift tokens {action} -> {rendered}")
     return 0
 
 

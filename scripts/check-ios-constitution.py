@@ -2,12 +2,12 @@
 """FDBase iOS Engineering Constitution, DAG & TONE-IOS-001..012 Static Gate (stdlib only).
 
 Enforces docs/IOS_CONSTITUTION.md:
-  1. Byte-for-byte parity between shared/generated/ios/ToneTokens.swift and
-     ios/Sources/ToneUI/Generated/ToneTokens.swift.
-  2. Strict compile-time & source-level DAG in ios/Package.swift and Swift imports
+  1. Byte-for-byte parity between contracts/generated/ToneTokens.swift and
+     Sources/ToneUI/Generated/ToneTokens.swift.
+  2. Strict compile-time & source-level DAG in Package.swift and Swift imports
      (FDBCore zero SwiftUI/UIKit; ToneUI zero FDBCore/infra; Feature* zero cross-feature
      or infra imports; every target declares Swift 6 language mode).
-  3. All TONE-IOS-001..012 guardrails across ios/Sources/** and ios/App/**.
+  3. All TONE-IOS-001..012 guardrails across Sources/** and App/**.
   4. Apple PrivacyInfo.xcprivacy (Required Reason APIs CA92.1 / C617.1 / E174.1,
      NSPrivacyTracking = false) and Info.plist (CFBundleURLSchemes = [fdb],
      NSAllowsLocalNetworking = YES, NO NSAllowsArbitraryLoads).
@@ -241,36 +241,36 @@ def extract_string_literals_from_line(raw_line: str) -> list[str]:
 
 
 def check_tone_tokens_parity(repo_root: Path, errors: list[str]) -> None:
-    ssot = repo_root / "shared" / "generated" / "ios" / "ToneTokens.swift"
-    target = repo_root / "ios" / "Sources" / "ToneUI" / "Generated" / "ToneTokens.swift"
+    ssot = repo_root / "contracts" / "generated" / "ToneTokens.swift"
+    target = repo_root / "Sources" / "ToneUI" / "Generated" / "ToneTokens.swift"
     if not ssot.is_file():
-        errors.append("Missing SSOT generated token file: shared/generated/ios/ToneTokens.swift")
+        errors.append("Missing SSOT generated token file: contracts/generated/ToneTokens.swift")
         return
     if not target.is_file():
-        errors.append("Missing ToneUI generated token file: ios/Sources/ToneUI/Generated/ToneTokens.swift")
+        errors.append("Missing ToneUI generated token file: Sources/ToneUI/Generated/ToneTokens.swift")
         return
     if ssot.read_bytes() != target.read_bytes():
         errors.append(
-            "TONE-IOS-001/drift: ios/Sources/ToneUI/Generated/ToneTokens.swift differs from "
-            "shared/generated/ios/ToneTokens.swift"
+            "TONE-IOS-001/drift: Sources/ToneUI/Generated/ToneTokens.swift differs from "
+            "contracts/generated/ToneTokens.swift"
         )
     else:
         print("PASS: ToneTokens.swift byte-for-byte parity verified")
 
 
 def check_package_manifest_dag(repo_root: Path, errors: list[str]) -> None:
-    pkg_path = repo_root / "ios" / "Package.swift"
+    pkg_path = repo_root / "Package.swift"
     if not pkg_path.is_file():
-        errors.append("Missing ios/Package.swift")
+        errors.append("Missing Package.swift")
         return
 
     text = pkg_path.read_text(encoding="utf-8")
     first_line = text.splitlines()[0].strip() if text.splitlines() else ""
     if not re.match(r"^//\s*swift-tools-version:\s*6\.\d+", first_line):
-        errors.append(f"ios/Package.swift must declare swift-tools-version: 6.0+ (got: {first_line!r})")
+        errors.append(f"Package.swift must declare swift-tools-version: 6.0+ (got: {first_line!r})")
 
     if ".swiftLanguageMode(.v6)" not in text:
-        errors.append("ios/Package.swift must enable .swiftLanguageMode(.v6) on targets")
+        errors.append("Package.swift must enable .swiftLanguageMode(.v6) on targets")
 
     # Parse every .target( ... ) declaration cleanly via balanced parentheses
     found_targets: dict[str, set[str]] = {}
@@ -291,7 +291,7 @@ def check_package_manifest_dag(repo_root: Path, errors: list[str]) -> None:
             continue
         tname = name_m.group(1)
         if "swiftSettings" not in body:
-            errors.append(f"ios/Package.swift target '{tname}' missing swiftSettings (.swiftLanguageMode(.v6))")
+            errors.append(f"Package.swift target '{tname}' missing swiftSettings (.swiftLanguageMode(.v6))")
         if kind == "testTarget":
             continue
 
@@ -303,7 +303,7 @@ def check_package_manifest_dag(repo_root: Path, errors: list[str]) -> None:
 
     missing_targets = sorted(ALL_LOCAL_TARGETS - set(found_targets.keys()))
     if missing_targets:
-        errors.append("ios/Package.swift missing required DAG target(s): " + ", ".join(missing_targets))
+        errors.append("Package.swift missing required DAG target(s): " + ", ".join(missing_targets))
 
     for tname, declared_deps in sorted(found_targets.items()):
         allowed = ALLOWED_LOCAL_DEPS.get(tname)
@@ -313,17 +313,16 @@ def check_package_manifest_dag(repo_root: Path, errors: list[str]) -> None:
         disallowed = sorted(local_deps - allowed)
         if disallowed:
             errors.append(
-                f"TONE-IOS-010 DAG violation in ios/Package.swift: target '{tname}' "
+                f"TONE-IOS-010 DAG violation in Package.swift: target '{tname}' "
                 f"must not depend on {', '.join(disallowed)}"
             )
 
     if not any("Package.swift" in e for e in errors):
-        print(f"PASS: ios/Package.swift Swift 6 & DAG verified ({len(found_targets)} library targets)")
+        print(f"PASS: Package.swift Swift 6 & DAG verified ({len(found_targets)} library targets)")
 
 
 def check_swift_sources(repo_root: Path, errors: list[str]) -> None:
-    ios_root = repo_root / "ios"
-    scan_roots = [ios_root / "Sources", ios_root / "App"]
+    scan_roots = [repo_root / "Sources", repo_root / "App"]
     swift_files: list[Path] = []
     for root in scan_roots:
         if root.is_dir():
@@ -335,14 +334,14 @@ def check_swift_sources(repo_root: Path, errors: list[str]) -> None:
         raw_lines = raw_text.splitlines()
         code_lines = strip_comments_and_strings(raw_text)
 
-        is_generated_tokens = rel == "ios/Sources/ToneUI/Generated/ToneTokens.swift"
-        is_tone_chrome = rel == "ios/Sources/ToneUI/Surface/ToneChrome.swift"
-        is_human_error = rel == "ios/Sources/FDBCore/Errors/HumanError.swift"
+        is_generated_tokens = rel == "Sources/ToneUI/Generated/ToneTokens.swift"
+        is_tone_chrome = rel == "Sources/ToneUI/Surface/ToneChrome.swift"
+        is_human_error = rel == "Sources/FDBCore/Errors/HumanError.swift"
         is_skeleton = path.name.startswith("ToneSkeleton")
 
-        # Identify target name if under ios/Sources/<Target>/
+        # Identify target name if under Sources/<Target>/
         target_name: str | None = None
-        rel_parts = path.relative_to(ios_root).parts
+        rel_parts = path.relative_to(repo_root).parts
         if len(rel_parts) >= 2 and rel_parts[0] == "Sources":
             target_name = rel_parts[1]
 
@@ -399,7 +398,7 @@ def check_swift_sources(repo_root: Path, errors: list[str]) -> None:
             if USER_DEFAULTS_SECRET_RE.search(raw_line):
                 errors.append(f"TONE-IOS-008 UserDefaults secret storage in {rel}:{lineno}")
 
-            is_ui_target = (target_name in UI_LAYER_TARGETS) or rel.startswith("ios/App/")
+            is_ui_target = (target_name in UI_LAYER_TARGETS) or rel.startswith("App/")
 
             if is_ui_target and not is_human_error:
                 if RAW_ERROR_LEAK_RE.search(code_line):
@@ -421,9 +420,9 @@ def check_swift_sources(repo_root: Path, errors: list[str]) -> None:
 
 
 def check_app_manifests(repo_root: Path, errors: list[str]) -> None:
-    info_path = repo_root / "ios" / "App" / "Resources" / "Info.plist"
+    info_path = repo_root / "App" / "Resources" / "Info.plist"
     if not info_path.is_file():
-        errors.append("Missing ios/App/Resources/Info.plist")
+        errors.append("Missing App/Resources/Info.plist")
     else:
         try:
             with info_path.open("rb") as fp:
@@ -452,9 +451,9 @@ def check_app_manifests(repo_root: Path, errors: list[str]) -> None:
             if "NSAllowsArbitraryLoads" in ats:
                 errors.append("Info.plist MUST NOT declare NSAllowsArbitraryLoads")
 
-    privacy_path = repo_root / "ios" / "App" / "Resources" / "PrivacyInfo.xcprivacy"
+    privacy_path = repo_root / "App" / "Resources" / "PrivacyInfo.xcprivacy"
     if not privacy_path.is_file():
-        errors.append("Missing ios/App/Resources/PrivacyInfo.xcprivacy")
+        errors.append("Missing App/Resources/PrivacyInfo.xcprivacy")
     else:
         try:
             with privacy_path.open("rb") as fp:
@@ -489,7 +488,7 @@ def check_app_manifests(repo_root: Path, errors: list[str]) -> None:
 
 
 def main() -> int:
-    repo_root = Path(__file__).resolve().parent.parent.parent
+    repo_root = Path(__file__).resolve().parent.parent
     errors: list[str] = []
 
     check_tone_tokens_parity(repo_root, errors)
