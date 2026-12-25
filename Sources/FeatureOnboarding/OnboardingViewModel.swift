@@ -1,0 +1,625 @@
+import CryptoKit
+import FDBCore
+import Foundation
+
+public struct PairConfirmationState: Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { "\(origin)#\(code)" }
+    public let origin: String
+    public let code: String
+    public let preview: PairCodePreview
+    public let isRedeeming: Bool
+
+    public init(
+        origin: String,
+        code: String,
+        preview: PairCodePreview,
+        isRedeeming: Bool = false
+    ) {
+        self.origin = origin
+        self.code = code
+        self.preview = preview
+        self.isRedeeming = isRedeeming
+    }
+}
+
+public struct UntrustedCertificatePrompt: Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { "\(host)#\(actualFingerprint)" }
+    public let host: String
+    public let subject: String
+    /// Always holds the NEW `actual` certificate SHA-256 fingerprint — never a stale expected pin.
+    public let actualFingerprint: String
+    public let isPinMismatch: Bool
+
+    public init(
+        host: String,
+        subject: String,
+        actualFingerprint: String,
+        isPinMismatch: Bool
+    ) {
+        self.host = host
+        self.subject = subject
+        self.actualFingerprint = actualFingerprint
+        self.isPinMismatch = isPinMismatch
+    }
+}
+
+@Observable
+@MainActor
+public final class OnboardingViewModel {
+    public static let defaultClientVersion = "0.1.0"
+    public static let defaultDeviceName = "iOS"
+    public static let defaultCallbackScheme = "fdb"
+    #if DEBUG
+    public static let defaultAllowLoopbackHTTP = true
+    #else
+    public static let defaultAllowLoopbackHTTP = false
+    #endif
+
+    public var serverURLInput: String = ""
+    public var normalizedServerURL: String?
+    public var serverID: String?
+    public var capabilities: ServerCapabilities?
+    public var versionSkew: VersionSkewState?
+    public var skewWarningDismissed: Bool = false
+    public var oidcProviders: [OIDCProvider] = []
+    public var usernameInput: String = ""
+    public var passwordInput: String = ""
+    public var pairCodeInput: String = ""
+
+    public var isProbing: Bool = false
+    public var isAuthenticating: Bool = false
+    public var isPreviewingPair: Bool = false
+    public var hasPendingOIDCSession: Bool = false
+    public var pairConfirmation: PairConfirmationState?
+    public var untrustedCertificate: UntrustedCertificatePrompt?
+    public var error: HumanError?
+
+    public var isHardBlocked: Bool {
+        if case .hardBlock = versionSkew {
+            return true
+        }
+        return false
+    }
+
+    public var authenticatedProfile: ServerProfile?
+
+    private let apiClient: any FDBAPIClientProtocol
+    private let credentialVault: any CredentialVaultProtocol
+    private let offlineCacheStore: any OfflineCacheStoreProtocol
+    private let oidcLauncher: (any OIDCAuthLauncherProtocol)?
+    private let spkiPinRegistrar: (any SPKIPinRegistrarProtocol)?
+    private let clientVersion: String
+    private let allowLoopbackHTTP: Bool
+    private let deviceName: String
+    private let deviceIDProvider: @Sendable () -> String
+    private let clockEpochMs: @Sendable () -> Int64
+    private let onAuthenticated: (@MainActor (ServerProfile) -> Void)?
+
+    private var pendingRetryAfterTrust: PendingTrustRetry = .probe
+
+    private enum PendingTrustRetry {
+        case probe
+        case pairPreview(origin: String, code: String)
+    }
+
+    public init(
+        apiClient: any FDBAPIClientProtocol,
+        credentialVault: any CredentialVaultProtocol,
+        offlineCacheStore: any OfflineCacheStoreProtocol,
+        oidcLauncher: (any OIDCAuthLauncherProtocol)? = nil,
+        spkiPinRegistrar: (any SPKIPinRegistrarProtocol)? = nil,
+        clientVersion: String = OnboardingViewModel.defaultClientVersion,
+        allowLoopbackHTTP: Bool = OnboardingViewModel.defaultAllowLoopbackHTTP,
+        deviceName: String = OnboardingViewModel.defaultDeviceName,
+        deviceIDProvider: @escaping @Sendable () -> String = { UUID().uuidString },
+        clockEpochMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000.0) },
+        onAuthenticated: (@MainActor (ServerProfile) -> Void)? = nil
+    ) {
+        self.apiClient = apiClient
+        self.credentialVault = credentialVault
+        self.offlineCacheStore = offlineCacheStore
+        self.oidcLauncher = oidcLauncher
+        self.spkiPinRegistrar = spkiPinRegistrar
+        self.clientVersion = clientVersion
+        self.allowLoopbackHTTP = allowLoopbackHTTP
+        self.deviceName = deviceName
+        self.deviceIDProvider = deviceIDProvider
+        self.clockEpochMs = clockEpochMs
+        self.onAuthenticated = onAuthenticated
+    }
+
+    public func dismissSkewWarning() {
+        skewWarningDismissed = true
+    }
+
+    public func clearError() {
+        error = nil
+    }
+
+    public func probeServer() async {
+        let trimmed = serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let normalized = validateAndNormalizeOrigin(trimmed) else { return }
+        let derivedID = Self.deriveServerID(normalized)
+
+        isProbing = true
+        normalizedServerURL = normalized
+        serverID = derivedID
+        capabilities = nil
+        versionSkew = nil
+        skewWarningDismissed = false
+        oidcProviders = []
+        untrustedCertificate = nil
+        error = nil
+        pendingRetryAfterTrust = .probe
+
+        do {
+            let response = try await apiClient.fetchCapabilities(baseURL: normalized, ifNoneMatch: nil)
+            let caps = response.value ?? ServerCapabilities()
+            let skew = VersionSkewEvaluator.evaluate(clientVersion: clientVersion, capabilities: caps)
+            var providers: [OIDCProvider] = []
+            if caps.oidcEnabled, case .hardBlock = skew {
+                providers = []
+            } else if caps.oidcEnabled {
+                providers = (try? await apiClient.listOIDCProviders(baseURL: normalized)) ?? []
+            }
+            capabilities = caps
+            versionSkew = skew
+            oidcProviders = providers
+            isProbing = false
+            error = nil
+        } catch {
+            isProbing = false
+            if let certPrompt = Self.extractUntrustedCertificatePrompt(from: error, origin: normalized) {
+                untrustedCertificate = certPrompt
+                self.error = nil
+            } else {
+                self.error = HumanError.present(anyError: error)
+            }
+        }
+    }
+
+    public func confirmTrustCertificate() async {
+        guard let prompt = untrustedCertificate, let currentServerID = serverID else { return }
+        let pin = prompt.actualFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pin.isEmpty else {
+            untrustedCertificate = nil
+            return
+        }
+
+        let updatedPins: Set<String>
+        if prompt.isPinMismatch {
+            // Pin rotation: replace stale pins cleanly with the newly confirmed fingerprint.
+            updatedPins = [pin]
+        } else {
+            let existing = (try? await credentialVault.readSPKIPins(for: currentServerID)) ?? []
+            updatedPins = existing.union([pin])
+        }
+
+        do {
+            try await credentialVault.saveSPKIPins(updatedPins, for: currentServerID)
+            if let spkiPinRegistrar {
+                try await spkiPinRegistrar.registerPins(updatedPins, for: currentServerID, host: prompt.host)
+            }
+        } catch {
+            self.error = HumanError.present(anyError: error)
+            return
+        }
+
+        untrustedCertificate = nil
+        error = nil
+
+        switch pendingRetryAfterTrust {
+        case .probe:
+            await probeServer()
+        case let .pairPreview(origin, code):
+            await previewPairCode(overrideOrigin: origin, overrideCode: code)
+        }
+    }
+
+    public func dismissTrustCertificate() {
+        untrustedCertificate = nil
+    }
+
+    public func submitPasswordLogin() async {
+        guard let origin = normalizedServerURL, let currentServerID = serverID, !isHardBlocked else {
+            return
+        }
+        let username = usernameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = passwordInput
+        if username.isEmpty || password.isEmpty {
+            error = HumanError(
+                title: "请完善登录信息",
+                message: "请输入账号和密码后再试。",
+                recoveryAction: .fixInput,
+                diagnostic: "empty_credentials"
+            )
+            return
+        }
+
+        isAuthenticating = true
+        error = nil
+
+        let endpoint = ServerEndpoint(serverID: currentServerID, baseURL: origin)
+        let request = LoginRequest(
+            username: username,
+            password: password,
+            deviceName: deviceName,
+            issueDesktopToken: true
+        )
+
+        do {
+            let response = try await apiClient.login(endpoint: endpoint, request: request)
+            let existingPins = (try? await credentialVault.readSPKIPins(for: currentServerID)) ?? []
+            try await credentialVault.saveCredentials(
+                ServerCredentials(
+                    bearerToken: response.desktopToken,
+                    sessionCookie: response.sessionCookie,
+                    sessionID: response.sessionID,
+                    tokenExpiresAt: response.desktopTokenExpiresAt ?? response.expiresAt,
+                    spkiPins: existingPins
+                ),
+                for: currentServerID
+            )
+            let profile = try await persistAuthenticatedServer(
+                serverID: currentServerID,
+                origin: origin,
+                displayName: response.org?.name ?? Self.hostLabel(from: origin),
+                serverVersion: capabilities?.serverVersion,
+                spkiPin: existingPins.first
+            )
+            isAuthenticating = false
+            passwordInput = ""
+            error = nil
+            authenticatedProfile = profile
+            onAuthenticated?(profile)
+        } catch {
+            isAuthenticating = false
+            self.error = HumanError.present(anyError: error)
+        }
+    }
+
+    public func startOIDCLogin(provider: OIDCProvider) async {
+        guard let origin = normalizedServerURL, let currentServerID = serverID, !isHardBlocked else {
+            return
+        }
+        guard let oidcLauncher else {
+            error = HumanError(
+                title: "暂无法发起企业单点登录",
+                message: "当前环境未启用系统浏览器认证，请改用账号密码或配对码登录。",
+                recoveryAction: .contactAdmin,
+                diagnostic: "oidc_launcher_missing"
+            )
+            return
+        }
+
+        isAuthenticating = true
+        hasPendingOIDCSession = true
+        error = nil
+        defer {
+            hasPendingOIDCSession = false
+            isAuthenticating = false
+        }
+
+        do {
+            let authResult = try await oidcLauncher.authenticate(
+                baseURL: origin,
+                providerSlug: provider.slug,
+                callbackScheme: Self.defaultCallbackScheme
+            )
+            let exchangeRequest = DesktopExchangeRequest(
+                code: authResult.code,
+                codeVerifier: authResult.codeVerifier,
+                deviceName: deviceName
+            )
+            let response = try await apiClient.exchangeDesktopOIDCCode(baseURL: origin, request: exchangeRequest)
+            let existingPins = (try? await credentialVault.readSPKIPins(for: currentServerID)) ?? []
+            try await credentialVault.saveCredentials(
+                ServerCredentials(
+                    bearerToken: response.desktopToken,
+                    sessionCookie: response.sessionCookie,
+                    sessionID: response.sessionID,
+                    tokenExpiresAt: response.desktopTokenExpiresAt ?? response.expiresAt,
+                    spkiPins: existingPins
+                ),
+                for: currentServerID
+            )
+            let profile = try await persistAuthenticatedServer(
+                serverID: currentServerID,
+                origin: origin,
+                displayName: response.org?.name ?? Self.hostLabel(from: origin),
+                serverVersion: capabilities?.serverVersion,
+                spkiPin: existingPins.first
+            )
+            error = nil
+            authenticatedProfile = profile
+            onAuthenticated?(profile)
+        } catch {
+            let presented = HumanError.present(anyError: error)
+            if presented.recoveryAction != .dismiss {
+                self.error = presented
+            }
+        }
+    }
+
+    /// Handles an incoming `fdb://pair` deep link strictly via two-step anti-CSRF flow:
+    /// validates origin & code, calls non-consuming preview ONLY, and waits for explicit
+    /// user tap on primary CTA「确认连接」before redeeming.
+    public func handlePairDeepLink(origin: String, code: String, spki: String? = nil) async {
+        guard let normalized = validateAndNormalizeOrigin(origin) else { return }
+        let cleanCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanCode.isEmpty else {
+            error = HumanError(
+                title: "配对链接不完整",
+                message: "缺少有效的配对码，请在电脑端重新生成二维码。",
+                recoveryAction: .fixInput,
+                diagnostic: "empty_pair_code"
+            )
+            return
+        }
+
+        let derivedID = Self.deriveServerID(normalized)
+        serverURLInput = normalized
+        normalizedServerURL = normalized
+        serverID = derivedID
+        pairCodeInput = cleanCode
+        error = nil
+
+        // Never blindly persist an unconfirmed deep-link SPKI pin into Keychain before user
+        // consent; self-signed LAN servers surface the explicit TOFU certificate confirmation sheet.
+        _ = spki
+        await previewPairCode(overrideOrigin: normalized, overrideCode: cleanCode)
+    }
+
+    /// Step 1 of two-step anti-CSRF pairing: calls non-consuming `POST /api/v1/auth/pair-codes/preview`.
+    /// NEVER redeems automatically.
+    public func previewPairCode(
+        overrideOrigin: String? = nil,
+        overrideCode: String? = nil
+    ) async {
+        let rawOrigin = overrideOrigin ?? normalizedServerURL ?? serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let origin = validateAndNormalizeOrigin(rawOrigin) else { return }
+        let code = (overrideCode ?? pairCodeInput).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else {
+            error = HumanError(
+                title: "请输入配对码",
+                message: "请先在电脑端生成配对码后再输入。",
+                recoveryAction: .fixInput,
+                diagnostic: "empty_pair_code"
+            )
+            return
+        }
+        guard !isHardBlocked else { return }
+
+        let derivedID = Self.deriveServerID(origin)
+        normalizedServerURL = origin
+        serverID = derivedID
+        isPreviewingPair = true
+        error = nil
+        pendingRetryAfterTrust = .pairPreview(origin: origin, code: code)
+
+        do {
+            let preview = try await apiClient.previewPairCode(baseURL: origin, code: code)
+            isPreviewingPair = false
+            pairConfirmation = PairConfirmationState(
+                origin: origin,
+                code: code,
+                preview: preview,
+                isRedeeming: false
+            )
+            error = nil
+        } catch {
+            isPreviewingPair = false
+            if let certPrompt = Self.extractUntrustedCertificatePrompt(from: error, origin: origin) {
+                untrustedCertificate = certPrompt
+                self.error = nil
+            } else {
+                self.error = HumanError.present(anyError: error)
+            }
+        }
+    }
+
+    /// Step 2 of two-step anti-CSRF pairing: invoked ONLY after explicit user tap on「确认连接」.
+    /// Enforces `enrollNode = false` for mobile clients.
+    public func confirmPairRedeem() async {
+        guard let confirmation = pairConfirmation, !confirmation.isRedeeming else { return }
+        let targetServerID = Self.deriveServerID(confirmation.origin)
+        pairConfirmation = PairConfirmationState(
+            origin: confirmation.origin,
+            code: confirmation.code,
+            preview: confirmation.preview,
+            isRedeeming: true
+        )
+        error = nil
+
+        let request = PairCodeRedeemRequest(
+            code: confirmation.code,
+            deviceID: deviceIDProvider(),
+            deviceName: deviceName,
+            enrollNode: false
+        )
+
+        do {
+            let redeemed = try await apiClient.redeemPairCode(baseURL: confirmation.origin, request: request)
+            let existingPins = (try? await credentialVault.readSPKIPins(for: targetServerID)) ?? []
+            try await credentialVault.saveCredentials(
+                ServerCredentials(
+                    bearerToken: redeemed.result.desktopToken,
+                    sessionCookie: redeemed.sessionCookie,
+                    sessionID: redeemed.result.sessionID,
+                    tokenExpiresAt: redeemed.result.desktopTokenExpiresAt,
+                    spkiPins: existingPins
+                ),
+                for: targetServerID
+            )
+            let fallbackOrg = confirmation.preview.orgName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName = redeemed.result.org?.name
+                ?? (fallbackOrg.isEmpty ? Self.hostLabel(from: confirmation.origin) : fallbackOrg)
+            let profile = try await persistAuthenticatedServer(
+                serverID: targetServerID,
+                origin: confirmation.origin,
+                displayName: resolvedName,
+                serverVersion: capabilities?.serverVersion,
+                spkiPin: existingPins.first
+            )
+            pairConfirmation = nil
+            pairCodeInput = ""
+            error = nil
+            authenticatedProfile = profile
+            onAuthenticated?(profile)
+        } catch {
+            pairConfirmation = nil
+            self.error = HumanError.present(anyError: error)
+        }
+    }
+
+    public func cancelPairConfirmation() {
+        pairConfirmation = nil
+    }
+
+    public static func deriveServerID(_ normalizedOrigin: String) -> String {
+        let digest = SHA256.hash(data: Data(normalizedOrigin.lowercased().utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "srv_\(hex.prefix(16))"
+    }
+
+    public static func extractUntrustedCertificatePrompt(
+        from error: any Error,
+        origin: String
+    ) -> UntrustedCertificatePrompt? {
+        if let appError = error as? FDBAppError {
+            switch appError {
+            case let .spkiPinMismatch(_, actual):
+                guard let actualPin = actual?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !actualPin.isEmpty else {
+                    return nil
+                }
+                let host = hostLabel(from: origin)
+                return UntrustedCertificatePrompt(
+                    host: host,
+                    subject: host,
+                    actualFingerprint: actualPin,
+                    isPinMismatch: true
+                )
+
+            case let .tlsError(detail):
+                // Only prompt TOFU for genuinely untrusted certificates; expired/not-yet-valid
+                // (`certificate_validity_window`), empty chain, or invalid DER MUST fail closed.
+                guard let detail, detail.hasPrefix("untrusted_certificate ") else { return nil }
+                guard let extractedPin = extractRegexGroup(
+                    in: detail,
+                    pattern: #"sha256/[A-Za-z0-9+/=]{20,64}"#,
+                    groupIndex: 0
+                ) else {
+                    return nil
+                }
+                let host = extractRegexGroup(in: detail, pattern: #"host=([^\s]+)"#, groupIndex: 1)
+                    ?? hostLabel(from: origin)
+                let subject = extractRegexGroup(in: detail, pattern: #"subject=(.+?)\s+spki="#, groupIndex: 1)
+                    ?? host
+                return UntrustedCertificatePrompt(
+                    host: host,
+                    subject: subject,
+                    actualFingerprint: extractedPin,
+                    isPinMismatch: false
+                )
+
+            default:
+                return nil
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Private Helpers
+
+    private func persistAuthenticatedServer(
+        serverID: String,
+        origin: String,
+        displayName: String,
+        serverVersion: String?,
+        spkiPin: String?
+    ) async throws -> ServerProfile {
+        let now = clockEpochMs()
+        let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profile = ServerProfile(
+            id: serverID,
+            name: trimmedName.isEmpty ? Self.hostLabel(from: origin) : trimmedName,
+            baseURL: origin,
+            spkiPinSHA256: spkiPin,
+            addedAtEpochMs: now,
+            lastConnectedAtEpochMs: now,
+            serverVersion: serverVersion,
+            isActive: true
+        )
+        try await offlineCacheStore.upsertServerProfile(profile)
+        try await offlineCacheStore.setActiveServer(serverID: serverID)
+        return profile
+    }
+
+    private func validateAndNormalizeOrigin(_ rawInput: String) -> String? {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            error = HumanError(
+                title: "请输入工作区地址",
+                message: "填写团队提供的工作区网址后再试。",
+                recoveryAction: .fixInput,
+                diagnostic: "empty_origin"
+            )
+            return nil
+        }
+
+        let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        guard let normalized = FDBDeepLinkParser.normalizePairOrigin(candidate) else {
+            let message: String
+            if candidate.lowercased().hasPrefix("http://") {
+                message = "请使用加密连接地址，确保账号与资料传输安全。"
+            } else if candidate.contains("@") {
+                message = "地址格式包含不支持的身份前缀，请核对后重新输入。"
+            } else {
+                message = "无法识别该工作区地址，请核对拼写后重试。"
+            }
+            error = HumanError(
+                title: "工作区地址格式不正确",
+                message: message,
+                recoveryAction: .fixInput,
+                diagnostic: "invalid_origin"
+            )
+            return nil
+        }
+
+        if !allowLoopbackHTTP && normalized.lowercased().hasPrefix("http://") {
+            error = HumanError(
+                title: "工作区地址格式不正确",
+                message: "请使用加密连接地址，确保账号与资料传输安全。",
+                recoveryAction: .fixInput,
+                diagnostic: "http_not_allowed"
+            )
+            return nil
+        }
+
+        return normalized
+    }
+
+    private static func hostOnly(from origin: String) -> String? {
+        URLComponents(string: origin)?.host?.lowercased()
+    }
+
+    private static func hostLabel(from origin: String) -> String {
+        if let host = hostOnly(from: origin), !host.isEmpty {
+            return host
+        }
+        return origin
+    }
+
+    private static func extractRegexGroup(in text: String, pattern: String, groupIndex: Int) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, range: range),
+              groupIndex < match.numberOfRanges,
+              let swiftRange = Range(match.range(at: groupIndex), in: text) else {
+            return nil
+        }
+        let value = String(text[swiftRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+}

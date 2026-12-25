@@ -43,6 +43,7 @@ public struct ToneButton: View {
     private let isLoading: Bool
     private let isDisabled: Bool
     private let fullWidth: Bool
+    private let accessibilityIdentifier: String?
     private let action: () -> Void
 
     public init(
@@ -52,6 +53,7 @@ public struct ToneButton: View {
         isLoading: Bool = false,
         isDisabled: Bool = false,
         fullWidth: Bool = false,
+        accessibilityIdentifier: String? = nil,
         action: @escaping () -> Void
     ) {
         self.title = title
@@ -60,6 +62,7 @@ public struct ToneButton: View {
         self.isLoading = isLoading
         self.isDisabled = isDisabled
         self.fullWidth = fullWidth
+        self.accessibilityIdentifier = accessibilityIdentifier
         self.action = action
     }
 
@@ -98,6 +101,7 @@ public struct ToneButton: View {
         .buttonStyle(TonePressButtonStyle(pressedScale: ToneMotion.pressScaleButton))
         .disabled(effectivelyDisabled)
         .accessibilityLabel(title)
+        .modifier(OptionalAccessibilityIdentifierModifier(identifier: accessibilityIdentifier))
     }
 
     private var backgroundColor: Color {
@@ -212,5 +216,18 @@ public struct ToneIconButton: View {
         .buttonStyle(TonePressButtonStyle(pressedScale: ToneMotion.pressScaleIcon))
         .disabled(isDisabled)
         .accessibilityLabel(accessibilityLabelText)
+    }
+}
+
+struct OptionalAccessibilityIdentifierModifier: ViewModifier {
+    let identifier: String?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let identifier, !identifier.isEmpty {
+            content.accessibilityIdentifier(identifier)
+        } else {
+            content
+        }
     }
 }

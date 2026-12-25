@@ -132,6 +132,7 @@ public struct ToneTabBar: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(item.title)
+                    .accessibilityIdentifier("tab_\(item.id)")
                     .accessibilityAddTraits(isSelected ? [.isSelected] : [])
                 }
             }

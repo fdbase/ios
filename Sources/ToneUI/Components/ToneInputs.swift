@@ -14,6 +14,7 @@ public struct ToneTextField: View {
     private let isSecure: Bool
     private let isMultiline: Bool
     private let isDisabled: Bool
+    private let accessibilityIdentifier: String?
 
     public init(
         label: String? = nil,
@@ -23,7 +24,8 @@ public struct ToneTextField: View {
         errorMessage: String? = nil,
         isSecure: Bool = false,
         isMultiline: Bool = false,
-        isDisabled: Bool = false
+        isDisabled: Bool = false,
+        accessibilityIdentifier: String? = nil
     ) {
         self.label = label
         self.placeholder = placeholder
@@ -33,6 +35,7 @@ public struct ToneTextField: View {
         self.isSecure = isSecure
         self.isMultiline = isMultiline
         self.isDisabled = isDisabled
+        self.accessibilityIdentifier = accessibilityIdentifier
     }
 
     public var body: some View {
@@ -76,6 +79,7 @@ public struct ToneTextField: View {
             .toneBorder(borderColor, radius: ToneTokens.Radii.md, lineWidth: 1.0)
             .disabled(isDisabled)
             .accessibilityLabel(label ?? placeholder)
+            .modifier(OptionalAccessibilityIdentifierModifier(identifier: accessibilityIdentifier))
 
             if let errorMessage, !errorMessage.isEmpty {
                 Text(errorMessage)

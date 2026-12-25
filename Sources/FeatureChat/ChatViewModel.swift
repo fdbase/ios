@@ -1,0 +1,672 @@
+import FDBCore
+import Foundation
+
+public struct ChatMessageUIItem: Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { message.id }
+    public let message: ChatMessage
+    public let inlineToneIR: ToneIRDocument?
+
+    public init(message: ChatMessage, inlineToneIR: ToneIRDocument? = nil) {
+        self.message = message
+        self.inlineToneIR = inlineToneIR
+    }
+}
+
+@Observable
+@MainActor
+public final class ChatViewModel {
+    private static let terminalRevocationEvents: Set<String> = [
+        "auth_revoked",
+        "session_revoked",
+        "kill_switch",
+    ]
+    private static let terminalEvents: Set<String> = [
+        "auth_revoked",
+        "session_revoked",
+        "kill_switch",
+        "shutdown",
+    ]
+
+    public let conversationID: String
+    public var title: String
+    public var messages: [ChatMessageUIItem] = []
+    public var composerInput: String = ""
+    public var isLoading: Bool = false
+    public var isSending: Bool = false
+    public var isStreaming: Bool = false
+    public var isOffline: Bool = false
+    public var sessionRevoked: Bool = false
+    public var activeRunID: String?
+    public var error: HumanError?
+
+    public private(set) var lastSeq: Int64?
+    public private(set) var lastMarkedReadSeq: Int64?
+
+    private let endpoint: ServerEndpoint
+    private let apiClient: any FDBAPIClientProtocol
+    private let sseClient: any FDBSSEClientProtocol
+    private let offlineCacheStore: any OfflineCacheStoreProtocol
+    private let readReceiptDebounceNanoseconds: UInt64
+    private let onSessionRevoked: (@MainActor () -> Void)?
+    private let onOpenDeepLink: (@MainActor (String) -> Void)?
+    private let onOpenExternalURL: (@MainActor (String) -> Void)?
+
+    private var sseTask: Task<Void, Never>?
+    private var readReceiptTask: Task<Void, Never>?
+
+    public init(
+        endpoint: ServerEndpoint,
+        conversationID: String,
+        apiClient: any FDBAPIClientProtocol,
+        sseClient: any FDBSSEClientProtocol,
+        offlineCacheStore: any OfflineCacheStoreProtocol,
+        initialTitle: String = "对话",
+        readReceiptDebounceNanoseconds: UInt64 = 350_000_000,
+        onSessionRevoked: (@MainActor () -> Void)? = nil,
+        onOpenDeepLink: (@MainActor (String) -> Void)? = nil,
+        onOpenExternalURL: (@MainActor (String) -> Void)? = nil
+    ) {
+        self.endpoint = endpoint
+        self.conversationID = conversationID
+        self.apiClient = apiClient
+        self.sseClient = sseClient
+        self.offlineCacheStore = offlineCacheStore
+        self.title = initialTitle
+        self.readReceiptDebounceNanoseconds = readReceiptDebounceNanoseconds
+        self.onSessionRevoked = onSessionRevoked
+        self.onOpenDeepLink = onOpenDeepLink
+        self.onOpenExternalURL = onOpenExternalURL
+    }
+
+    public func loadMessages() async {
+        if title == "对话",
+           let cachedConv = (try? await offlineCacheStore.readConversations(for: endpoint.serverID))?.first(where: { $0.id == conversationID }),
+           !cachedConv.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            title = cachedConv.title
+        }
+
+        isLoading = true
+        error = nil
+
+        do {
+            let fetched = try await apiClient.listMessages(
+                endpoint: endpoint,
+                conversationID: conversationID,
+                afterSeq: nil,
+                limit: nil
+            )
+            try? await offlineCacheStore.cacheMessages(fetched, conversationID: conversationID, for: endpoint.serverID)
+            messages = fetched.map { ChatMessageUIItem(message: $0) }
+            if let maxSeq = fetched.compactMap(\.seq).max() {
+                updateLastSeq(maxSeq)
+                scheduleMarkConversationRead(lastReadSeq: maxSeq)
+            }
+            isLoading = false
+            isOffline = false
+            error = nil
+        } catch {
+            let presented = HumanError.present(anyError: error)
+            if presented.recoveryAction == .signInAgain {
+                isLoading = false
+                sessionRevoked = true
+                self.error = presented
+                onSessionRevoked?()
+                return
+            }
+            let cached = (try? await offlineCacheStore.readMessages(conversationID: conversationID, for: endpoint.serverID)) ?? []
+            messages = cached.map { ChatMessageUIItem(message: $0) }
+            isLoading = false
+            isOffline = true
+            self.error = cached.isEmpty ? presented : nil
+        }
+    }
+
+    public func sendMessage() async {
+        let trimmed = composerInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isSending, !sessionRevoked else { return }
+
+        let optimisticID = "local_user_\(UUID().uuidString)"
+        let optimistic = ChatMessage(
+            id: optimisticID,
+            conversationID: conversationID,
+            role: .user,
+            content: trimmed
+        )
+
+        composerInput = ""
+        isSending = true
+        error = nil
+        messages.append(ChatMessageUIItem(message: optimistic))
+
+        do {
+            let result = try await apiClient.sendMessage(
+                endpoint: endpoint,
+                conversationID: conversationID,
+                request: SendMessageRequest(content: trimmed, message: trimmed)
+            )
+            if let serverUserMsg = result.userMessage {
+                messages = messages.map { item in
+                    item.message.id == optimisticID ? ChatMessageUIItem(message: serverUserMsg) : item
+                }
+            }
+            if let updatedTitle = result.conversation?.title.trimmingCharacters(in: .whitespacesAndNewlines),
+               !updatedTitle.isEmpty {
+                title = updatedTitle
+            }
+            if let responseSeq = result.lastSeq ?? result.userMessage?.seq {
+                updateLastSeq(responseSeq)
+            }
+            isSending = false
+            isStreaming = true
+            activeRunID = result.run?.id
+            startSSEStream(runID: result.run?.id)
+        } catch {
+            let presented = HumanError.present(anyError: error)
+            if presented.recoveryAction == .signInAgain {
+                isSending = false
+                sessionRevoked = true
+                self.error = presented
+                onSessionRevoked?()
+            } else {
+                isSending = false
+                composerInput = trimmed
+                messages.removeAll { $0.message.id == optimisticID }
+                self.error = presented
+            }
+        }
+    }
+
+    public func startSSEStream(runID: String? = nil) {
+        sseTask?.cancel()
+        let effectiveRunID = runID ?? activeRunID
+        isStreaming = true
+        activeRunID = effectiveRunID
+
+        let stream = sseClient.streamConversationEvents(
+            endpoint: endpoint,
+            conversationID: conversationID,
+            afterSeq: lastSeq,
+            runID: effectiveRunID
+        )
+
+        sseTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                for try await frame in stream {
+                    if Task.isCancelled { break }
+                    await self.handleSSEFrame(frame)
+                }
+                if !Task.isCancelled && self.isStreaming {
+                    self.finalizeStreamingAssistantMessage()
+                }
+            } catch is CancellationError {
+                // Normal cancellation on stop or navigation away
+            } catch {
+                let presented = HumanError.present(anyError: error)
+                self.finalizeStreamingAssistantMessage()
+                if presented.recoveryAction == .signInAgain {
+                    self.sessionRevoked = true
+                    self.error = presented
+                    self.onSessionRevoked?()
+                } else {
+                    self.error = presented
+                }
+            }
+        }
+    }
+
+    public func waitForStreamCompletion() async {
+        await sseTask?.value
+    }
+
+    public func flushPendingReadReceipt() async {
+        await readReceiptTask?.value
+    }
+
+    public func stopRun() async {
+        let wasStreaming = isStreaming
+        sseTask?.cancel()
+        sseTask = nil
+        if wasStreaming {
+            _ = try? await apiClient.stopConversation(endpoint: endpoint, conversationID: conversationID)
+        }
+        finalizeStreamingAssistantMessage()
+    }
+
+    public func disconnectStream() {
+        sseTask?.cancel()
+        sseTask = nil
+        readReceiptTask?.cancel()
+        readReceiptTask = nil
+    }
+
+    public func clearError() {
+        error = nil
+    }
+
+    public func openDeepLink(_ uri: String) {
+        onOpenDeepLink?(uri)
+    }
+
+    public func openExternalURL(_ url: String) {
+        onOpenExternalURL?(url)
+    }
+
+    /// Processes a single SSE frame with full `fdbased` wire parity (`data` / `data.payload`
+    /// unwrapping, `activeRunID` filtering, dotted events, tool aggregation, and `auth_revoked`).
+    public func handleSSEFrame(_ frame: SSEFrame) async {
+        if let seq = frame.seq ?? frame.id.flatMap(Int64.init) {
+            updateLastSeq(seq)
+        }
+
+        let event = frame.event.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let payloadObj = Self.parseJSONObject(frame.data)
+        let dataObj = payloadObj?["data"]?.objectValue ?? payloadObj
+        let nestedPayload = dataObj?["payload"]?.objectValue
+
+        // Ignore replayed frames from older runs when tracking a specific active run.
+        let frameRunID = Self.extractString(dataObj, keys: ["run_id"])
+            ?? Self.extractString(payloadObj, keys: ["run_id"])
+        if let currentRun = activeRunID,
+           let frameRunID,
+           frameRunID != currentRun,
+           !Self.terminalEvents.contains(event) {
+            return
+        }
+
+        switch event {
+        case let ev where Self.terminalRevocationEvents.contains(ev):
+            sseTask?.cancel()
+            sseTask = nil
+            finalizeStreamingAssistantMessage()
+            sessionRevoked = true
+            error = HumanError(
+                title: "登录状态已失效",
+                message: "为保障数据安全，实时连接已停止，请重新登录。",
+                recoveryAction: .signInAgain,
+                diagnostic: ev
+            )
+            onSessionRevoked?()
+
+        case "text_delta", "content_delta", "delta", "message_delta", "message":
+            let delta = Self.extractString(nestedPayload, keys: ["delta", "text", "content"])
+                ?? Self.extractString(dataObj, keys: ["delta", "text", "content"])
+                ?? Self.extractString(payloadObj, keys: ["delta", "text", "content"])
+                ?? (!frame.data.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") && !frame.data.isEmpty ? frame.data : nil)
+            guard let delta else { return }
+            updateOrCreateStreamingAssistant(runID: frameRunID) { item in
+                ChatMessageUIItem(
+                    message: ChatMessage(
+                        id: item.message.id,
+                        conversationID: item.message.conversationID,
+                        role: .assistant,
+                        content: item.message.content + delta,
+                        thinking: item.message.thinking,
+                        toolCalls: item.message.toolCalls,
+                        createdAt: item.message.createdAt,
+                        runID: item.message.runID,
+                        isStreaming: true,
+                        seq: item.message.seq
+                    ),
+                    inlineToneIR: item.inlineToneIR
+                )
+            }
+
+        case "message.created":
+            guard let msgObj = dataObj else { return }
+            let senderType = (Self.extractString(msgObj, keys: ["role", "sender_type"]) ?? "").lowercased()
+            guard senderType == "assistant" || senderType == "agent" else { return }
+            guard let content = Self.extractString(msgObj, keys: ["content", "content_md"]) else { return }
+            let serverMsgID = Self.extractString(msgObj, keys: ["id"])
+            let msgSeq = Self.extractInt64(msgObj, keys: ["seq"]) ?? frame.seq
+            if let msgSeq {
+                updateLastSeq(msgSeq)
+            }
+            updateOrCreateStreamingAssistant(runID: frameRunID) { item in
+                let trimmedExisting = item.message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                return ChatMessageUIItem(
+                    message: ChatMessage(
+                        id: serverMsgID ?? item.message.id,
+                        conversationID: item.message.conversationID,
+                        role: .assistant,
+                        content: trimmedExisting.isEmpty ? content : item.message.content,
+                        thinking: item.message.thinking,
+                        toolCalls: item.message.toolCalls,
+                        createdAt: item.message.createdAt,
+                        runID: item.message.runID,
+                        isStreaming: true,
+                        seq: msgSeq ?? item.message.seq
+                    ),
+                    inlineToneIR: item.inlineToneIR
+                )
+            }
+
+        case "thinking_delta", "reasoning_delta":
+            guard let delta = Self.extractString(nestedPayload, keys: ["delta", "thinking", "text"])
+                ?? Self.extractString(dataObj, keys: ["delta", "thinking", "text"])
+                ?? Self.extractString(payloadObj, keys: ["delta", "thinking", "text"]) else {
+                return
+            }
+            updateOrCreateStreamingAssistant(runID: frameRunID) { item in
+                ChatMessageUIItem(
+                    message: ChatMessage(
+                        id: item.message.id,
+                        conversationID: item.message.conversationID,
+                        role: .assistant,
+                        content: item.message.content,
+                        thinking: (item.message.thinking ?? "") + delta,
+                        toolCalls: item.message.toolCalls,
+                        createdAt: item.message.createdAt,
+                        runID: item.message.runID,
+                        isStreaming: true,
+                        seq: item.message.seq
+                    ),
+                    inlineToneIR: item.inlineToneIR
+                )
+            }
+
+        case "tool_start", "tool_call":
+            let stepID = Self.extractString(nestedPayload, keys: ["step_id", "tool_call_id", "id"])
+                ?? Self.extractString(dataObj, keys: ["step_id", "tool_call_id", "id"])
+                ?? Self.extractString(payloadObj, keys: ["step_id", "tool_call_id", "id"])
+                ?? "tool_\(UUID().uuidString)"
+            let toolName = Self.extractString(nestedPayload, keys: ["tool_name", "name"])
+                ?? Self.extractString(dataObj, keys: ["tool_name", "name"])
+                ?? Self.extractString(payloadObj, keys: ["tool_name", "name"])
+                ?? "tool"
+            let humanSummary = Self.extractString(nestedPayload, keys: ["human_summary", "summary"])
+                ?? Self.extractString(dataObj, keys: ["human_summary", "summary"])
+                ?? Self.humanizeToolName(toolName)
+            let inputPreview = Self.extractString(nestedPayload, keys: ["input_preview", "arguments"])
+                ?? Self.extractString(dataObj, keys: ["input_preview", "arguments"])
+
+            let newStep = ChatToolCall(
+                id: stepID,
+                toolName: toolName,
+                humanSummary: humanSummary,
+                status: .running,
+                inputPreview: inputPreview
+            )
+            updateOrCreateStreamingAssistant(runID: frameRunID) { item in
+                var steps = item.message.toolCalls
+                if let idx = steps.firstIndex(where: { $0.id == stepID }) {
+                    steps[idx] = newStep
+                } else {
+                    steps.append(newStep)
+                }
+                return ChatMessageUIItem(
+                    message: ChatMessage(
+                        id: item.message.id,
+                        conversationID: item.message.conversationID,
+                        role: .assistant,
+                        content: item.message.content,
+                        thinking: item.message.thinking,
+                        toolCalls: steps,
+                        createdAt: item.message.createdAt,
+                        runID: item.message.runID,
+                        isStreaming: true,
+                        seq: item.message.seq
+                    ),
+                    inlineToneIR: item.inlineToneIR
+                )
+            }
+
+        case "tool_end", "tool_result":
+            let stepID = Self.extractString(nestedPayload, keys: ["step_id", "tool_call_id", "id"])
+                ?? Self.extractString(dataObj, keys: ["step_id", "tool_call_id", "id"])
+                ?? Self.extractString(payloadObj, keys: ["step_id", "tool_call_id", "id"])
+            let toolName = Self.extractString(nestedPayload, keys: ["tool_name", "name"])
+                ?? Self.extractString(dataObj, keys: ["tool_name", "name"])
+                ?? Self.extractString(payloadObj, keys: ["tool_name", "name"])
+                ?? "tool"
+            let isError = nestedPayload?["is_error"]?.boolValue == true
+                || dataObj?["is_error"]?.boolValue == true
+            let rawStatus = (Self.extractString(nestedPayload, keys: ["status"])
+                ?? Self.extractString(dataObj, keys: ["status"]))?.lowercased()
+            let status: ChatToolCallStatus = (isError || rawStatus == "failed" || rawStatus == "error")
+                ? .failed
+                : .completed
+            let durationMs = Self.extractInt64(nestedPayload, keys: ["duration_ms"])
+                ?? Self.extractInt64(dataObj, keys: ["duration_ms"])
+            let outputPreview = Self.extractString(nestedPayload, keys: ["output_preview", "result"])
+                ?? Self.extractString(dataObj, keys: ["output_preview", "result"])
+            let humanSummary = Self.extractString(nestedPayload, keys: ["human_summary", "summary"])
+                ?? Self.extractString(dataObj, keys: ["human_summary", "summary"])
+
+            updateOrCreateStreamingAssistant(runID: frameRunID) { item in
+                var steps = item.message.toolCalls
+                let targetIdx = steps.lastIndex { step in
+                    if let stepID {
+                        return step.id == stepID
+                    }
+                    return step.toolName == toolName && step.status == .running
+                }
+                if let targetIdx {
+                    let existing = steps[targetIdx]
+                    steps[targetIdx] = ChatToolCall(
+                        id: existing.id,
+                        toolName: existing.toolName,
+                        humanSummary: humanSummary ?? existing.humanSummary,
+                        status: status,
+                        durationMs: durationMs ?? existing.durationMs,
+                        inputPreview: existing.inputPreview,
+                        outputPreview: outputPreview ?? existing.outputPreview
+                    )
+                } else {
+                    steps.append(
+                        ChatToolCall(
+                            id: stepID ?? "tool_\(UUID().uuidString)",
+                            toolName: toolName,
+                            humanSummary: humanSummary ?? Self.humanizeToolName(toolName),
+                            status: status,
+                            durationMs: durationMs,
+                            outputPreview: outputPreview
+                        )
+                    )
+                }
+                return ChatMessageUIItem(
+                    message: ChatMessage(
+                        id: item.message.id,
+                        conversationID: item.message.conversationID,
+                        role: .assistant,
+                        content: item.message.content,
+                        thinking: item.message.thinking,
+                        toolCalls: steps,
+                        createdAt: item.message.createdAt,
+                        runID: item.message.runID,
+                        isStreaming: true,
+                        seq: item.message.seq
+                    ),
+                    inlineToneIR: item.inlineToneIR
+                )
+            }
+
+        case "tone_ir", "ui_block":
+            let docValue = nestedPayload?["document"]
+                ?? nestedPayload?["tone_ir"]
+                ?? dataObj?["document"]
+                ?? dataObj?["tone_ir"]
+                ?? payloadObj?["document"]
+                ?? payloadObj?["tone_ir"]
+                ?? dataObj.map(AnyJSONValue.object)
+            guard let docValue, let doc = Self.decodeToneIRDocument(from: docValue) else { return }
+            updateOrCreateStreamingAssistant(runID: frameRunID) { item in
+                ChatMessageUIItem(message: item.message, inlineToneIR: doc)
+            }
+
+        case "done", "run_completed", "run.completed", "message_end", "completed":
+            finalizeStreamingAssistantMessage()
+            sseTask?.cancel()
+            sseTask = nil
+            try? await offlineCacheStore.cacheMessages(
+                messages.map(\.message),
+                conversationID: conversationID,
+                for: endpoint.serverID
+            )
+            if let currentSeq = lastSeq {
+                scheduleMarkConversationRead(lastReadSeq: currentSeq)
+            }
+
+        case "error", "run_failed", "run.failed", "run.aborted":
+            finalizeStreamingAssistantMessage()
+            sseTask?.cancel()
+            sseTask = nil
+            let code = Self.extractString(nestedPayload, keys: ["code"])
+                ?? Self.extractString(dataObj, keys: ["code"])
+                ?? Self.extractString(payloadObj, keys: ["code"])
+            error = HumanError(
+                title: "本次回复未能完成",
+                message: "智能助手处理过程中遇到问题，请稍后重试。",
+                recoveryAction: .retry,
+                diagnostic: code ?? "sse_run_error",
+                isRetryable: true
+            )
+
+        default:
+            break
+        }
+    }
+
+    public static func toolCallsSummaryText(for calls: [ChatToolCall]) -> String {
+        guard !calls.isEmpty else { return "" }
+        let runningCount = calls.filter { $0.status == .running }.count
+        if runningCount > 0 {
+            return "正在查阅资料（已处理 \(calls.count) 项）…"
+        }
+        return "已查阅 \(calls.count) 项资料"
+    }
+
+    // MARK: - Private Helpers
+
+    private func updateLastSeq(_ seq: Int64) {
+        if let existing = lastSeq {
+            lastSeq = max(existing, seq)
+        } else {
+            lastSeq = seq
+        }
+    }
+
+    private func scheduleMarkConversationRead(lastReadSeq: Int64) {
+        guard lastReadSeq > 0 else { return }
+        if let marked = lastMarkedReadSeq, marked >= lastReadSeq {
+            return
+        }
+        readReceiptTask?.cancel()
+        let delay = readReceiptDebounceNanoseconds
+        let targetEndpoint = endpoint
+        let convID = conversationID
+        let client = apiClient
+
+        readReceiptTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled, let self else { return }
+            let succeeded = (try? await client.markConversationRead(
+                endpoint: targetEndpoint,
+                conversationID: convID,
+                lastReadSeq: lastReadSeq
+            )) ?? false
+            if succeeded {
+                self.lastMarkedReadSeq = max(self.lastMarkedReadSeq ?? 0, lastReadSeq)
+            }
+        }
+    }
+
+    private func updateOrCreateStreamingAssistant(
+        runID: String?,
+        transform: (ChatMessageUIItem) -> ChatMessageUIItem
+    ) {
+        if let lastIdx = messages.lastIndex(where: { $0.message.role == .assistant && $0.message.isStreaming }) {
+            messages[lastIdx] = transform(messages[lastIdx])
+        } else {
+            let fresh = ChatMessageUIItem(
+                message: ChatMessage(
+                    id: "stream_\(runID ?? UUID().uuidString)",
+                    conversationID: conversationID,
+                    role: .assistant,
+                    content: "",
+                    runID: runID ?? activeRunID,
+                    isStreaming: true
+                )
+            )
+            messages.append(transform(fresh))
+        }
+        isStreaming = true
+        if let runID {
+            activeRunID = runID
+        }
+    }
+
+    private func finalizeStreamingAssistantMessage() {
+        messages = messages.map { item in
+            guard item.message.isStreaming else { return item }
+            return ChatMessageUIItem(
+                message: ChatMessage(
+                    id: item.message.id,
+                    conversationID: item.message.conversationID,
+                    role: item.message.role,
+                    content: item.message.content,
+                    thinking: item.message.thinking,
+                    toolCalls: item.message.toolCalls,
+                    createdAt: item.message.createdAt,
+                    runID: item.message.runID,
+                    isStreaming: false,
+                    seq: item.message.seq
+                ),
+                inlineToneIR: item.inlineToneIR
+            )
+        }
+        isStreaming = false
+        activeRunID = nil
+    }
+
+    private static func humanizeToolName(_ toolName: String) -> String {
+        switch toolName.lowercased() {
+        case "kb_search", "search":
+            return "检索空间知识库"
+        case "table_list", "table_query":
+            return "查阅空间数据表"
+        case "file_read", "read_file":
+            return "查阅工作区文档"
+        default:
+            return "查阅工作区资料"
+        }
+    }
+
+    private static func parseJSONObject(_ raw: String) -> [String: AnyJSONValue]? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8) else {
+            return nil
+        }
+        guard let decoded = try? JSONDecoder().decode(AnyJSONValue.self, from: data) else {
+            return nil
+        }
+        return decoded.objectValue
+    }
+
+    private static func extractString(_ obj: [String: AnyJSONValue]?, keys: [String]) -> String? {
+        guard let obj else { return nil }
+        for key in keys {
+            if let value = obj[key]?.stringValue, !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private static func extractInt64(_ obj: [String: AnyJSONValue]?, keys: [String]) -> Int64? {
+        guard let obj else { return nil }
+        for key in keys {
+            if let value = obj[key]?.intValue {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private static func decodeToneIRDocument(from value: AnyJSONValue) -> ToneIRDocument? {
+        guard let data = try? JSONEncoder().encode(value) else { return nil }
+        return try? JSONDecoder().decode(ToneIRDocument.self, from: data)
+    }
+}

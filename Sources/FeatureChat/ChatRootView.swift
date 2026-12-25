@@ -3,19 +3,320 @@ import SwiftUI
 import ToneIR
 import ToneUI
 
+/// Pure Tone UI v1.3 streaming AI conversation view with L0 tool-call aggregation,
+/// collapsible L2 execution trace, inline Tone IR rendering, and `.safeAreaInset` composer.
 public struct ChatRootView: View {
+    @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
 
-    public init() {}
+    private let viewModel: ChatViewModel?
+    private let onNavigateBack: (() -> Void)?
+
+    public init(
+        viewModel: ChatViewModel? = nil,
+        onNavigateBack: (() -> Void)? = nil
+    ) {
+        self.viewModel = viewModel
+        self.onNavigateBack = onNavigateBack
+    }
 
     public var body: some View {
-        VStack(spacing: ToneTokens.Spacing.space3) {
-            Text("对话")
-                .font(.system(size: ToneTokens.Typography.xl.size, weight: .semibold))
-                .foregroundStyle(ToneTokens.Colors.ink.color(for: colorScheme))
+        if let viewModel {
+            ChatContentView(viewModel: viewModel, onNavigateBack: onNavigateBack)
+        } else {
+            VStack(spacing: 0) {
+                ToneHeaderBar(title: "对话")
+                Spacer()
+                ToneEmptyState(
+                    systemImage: "bubble.left.and.bubble.right",
+                    title: "选择一个对话开始交流",
+                    message: "在指挥中心新建或打开对话后即可查看流式回复。"
+                )
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(theme.colors.bg.color(for: colorScheme))
         }
-        .padding(ToneTokens.Spacing.cardPadding)
+    }
+}
+
+private struct ChatContentView: View {
+    @Environment(\.toneTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    @Bindable var viewModel: ChatViewModel
+    let onNavigateBack: (() -> Void)?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ToneHeaderBar(
+                title: viewModel.title,
+                leading: {
+                    if let onNavigateBack {
+                        ToneIconButton(
+                            systemImage: "chevron.left",
+                            accessibilityLabel: "返回"
+                        ) {
+                            viewModel.disconnectStream()
+                            onNavigateBack()
+                        }
+                    }
+                },
+                trailing: {
+                    if viewModel.isStreaming {
+                        ToneButton(
+                            "停止",
+                            systemImage: "stop.fill",
+                            variant: .secondary
+                        ) {
+                            Task { await viewModel.stopRun() }
+                        }
+                    }
+                }
+            )
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
+                        if viewModel.isOffline {
+                            ToneInlineBanner(
+                                title: "当前处于离线模式",
+                                message: "正在展示本地缓存的历史消息，恢复连接后可继续对话。",
+                                tone: .neutral
+                            )
+                        }
+
+                        if let error = viewModel.error {
+                            ToneHumanErrorView(error: error) {
+                                viewModel.clearError()
+                                Task { await viewModel.loadMessages() }
+                            }
+                        }
+
+                        if viewModel.isLoading && viewModel.messages.isEmpty {
+                            HStack(spacing: ToneTokens.Spacing.space2) {
+                                ToneSpinner(size: ToneTokens.TouchTargets.iconMd)
+                                Text("正在加载对话记录…")
+                                    .toneFont(.sm, weight: .regular)
+                                    .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            }
+                            .padding(.vertical, ToneTokens.Spacing.space6)
+                            .frame(maxWidth: .infinity)
+                        } else if viewModel.messages.isEmpty {
+                            ToneEmptyState(
+                                systemImage: "text.bubble",
+                                title: "开始新对话",
+                                message: "在下方输入您的问题，工作区助手将为您查阅资料并回复。"
+                            )
+                        } else {
+                            ForEach(viewModel.messages) { item in
+                                ChatMessageBubbleView(
+                                    item: item,
+                                    onOpenDeepLink: { uri in viewModel.openDeepLink(uri) },
+                                    onOpenExternalURL: { url in viewModel.openExternalURL(url) }
+                                )
+                                .id(item.id)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, ToneTokens.Spacing.space4)
+                    .padding(.vertical, ToneTokens.Spacing.space4)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: viewModel.messages.count) { _, _ in
+                    if let lastID = viewModel.messages.last?.id {
+                        proxy.scrollTo(lastID, anchor: .bottom)
+                    }
+                }
+            }
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(ToneTokens.Colors.bg.color(for: colorScheme))
+        .background(theme.colors.bg.color(for: colorScheme))
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            composerBar
+        }
+        .task {
+            if viewModel.messages.isEmpty && !viewModel.isLoading {
+                await viewModel.loadMessages()
+            }
+        }
+        .onDisappear {
+            viewModel.disconnectStream()
+        }
+    }
+
+    private var composerBar: some View {
+        let canSend = !viewModel.composerInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !viewModel.isSending
+            && !viewModel.sessionRevoked
+            && !viewModel.isOffline
+
+        return VStack(spacing: 0) {
+            Rectangle()
+                .fill(theme.colors.borderSubtle.color(for: colorScheme))
+                .frame(height: 0.5)
+
+            HStack(alignment: .bottom, spacing: ToneTokens.Spacing.space2) {
+                TextField("输入消息…", text: $viewModel.composerInput, axis: .vertical)
+                    .font(ToneTypography.inputFont)
+                    .lineLimit(1...5)
+                    .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                    .padding(.horizontal, ToneTokens.Spacing.space3)
+                    .padding(.vertical, ToneTokens.Spacing.space2)
+                    .frame(minHeight: ToneTokens.TouchTargets.iosMinPt, alignment: .center)
+                    .background(theme.colors.bgInput.color(for: colorScheme))
+                    .toneClipped(.md)
+                    .toneBorder(theme.colors.borderControl.color(for: colorScheme), radius: ToneTokens.Radii.md, lineWidth: 1.0)
+                    .disabled(viewModel.sessionRevoked || viewModel.isOffline)
+                    .accessibilityLabel("输入消息")
+                    .accessibilityIdentifier("chat_input")
+
+                if viewModel.isStreaming {
+                    ToneButton(
+                        "停止",
+                        variant: .secondary,
+                        accessibilityIdentifier: "chat_stop_btn"
+                    ) {
+                        Task { await viewModel.stopRun() }
+                    }
+                } else {
+                    ToneButton(
+                        "发送",
+                        variant: .primary,
+                        isLoading: viewModel.isSending,
+                        isDisabled: !canSend,
+                        accessibilityIdentifier: "chat_send_btn"
+                    ) {
+                        Task { await viewModel.sendMessage() }
+                    }
+                }
+            }
+            .padding(.horizontal, ToneTokens.Spacing.space4)
+            .padding(.vertical, ToneTokens.Spacing.space3)
+            .background(theme.colors.bgSurface.color(for: colorScheme))
+        }
+    }
+}
+
+private struct ChatMessageBubbleView: View {
+    @Environment(\.toneTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    let item: ChatMessageUIItem
+    let onOpenDeepLink: (String) -> Void
+    let onOpenExternalURL: (String) -> Void
+
+    var body: some View {
+        let isUser = item.message.role == .user
+        let callbacks = ToneIRCallbacks(
+            onOpenDeepLink: { uri in
+                Task { @MainActor in onOpenDeepLink(uri) }
+            },
+            onOpenExternalURL: { url in
+                Task { @MainActor in onOpenExternalURL(url) }
+            }
+        )
+
+        HStack {
+            if isUser {
+                Spacer(minLength: ToneTokens.Spacing.space8)
+            }
+
+            VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
+                if !isUser && !item.message.toolCalls.isEmpty {
+                    toolCallsSection(item.message.toolCalls)
+                }
+
+                if !item.message.content.isEmpty {
+                    Text(item.message.content)
+                        .toneFont(.base, weight: .regular)
+                        .foregroundStyle(
+                            isUser
+                                ? theme.colors.inkOnPrimary.color(for: colorScheme)
+                                : theme.colors.ink.color(for: colorScheme)
+                        )
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if item.message.isStreaming {
+                    HStack(spacing: ToneTokens.Spacing.space2) {
+                        ToneSpinner(size: ToneTokens.TouchTargets.iconSm)
+                        Text("正在生成回复…")
+                            .toneFont(.sm, weight: .regular)
+                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                    }
+                }
+
+                if let doc = item.inlineToneIR {
+                    ToneIRDocumentView(document: doc, callbacks: callbacks)
+                }
+            }
+            .padding(ToneTokens.Spacing.space4)
+            .background(
+                isUser
+                    ? theme.colors.primary.color(for: colorScheme)
+                    : theme.colors.bgCard.color(for: colorScheme)
+            )
+            .toneClipped(.lg)
+            .toneBorder(
+                isUser ? .clear : theme.colors.border.color(for: colorScheme),
+                radius: ToneTokens.Radii.lg,
+                lineWidth: isUser ? 0.0 : 1.0
+            )
+
+            if !isUser {
+                Spacer(minLength: ToneTokens.Spacing.space4)
+            }
+        }
+    }
+
+    private func toolCallsSection(_ calls: [ChatToolCall]) -> some View {
+        let summary = ChatViewModel.toolCallsSummaryText(for: calls)
+        let tracePayload = calls.map { call in
+            // l2-diagnostic
+            "\(call.toolName) [\(call.status.rawValue)] \(call.humanSummary)"
+        }.joined(separator: "\n")
+
+        return VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
+            HStack(spacing: ToneTokens.Spacing.space2) {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .font(.system(size: ToneTokens.TouchTargets.iconSm, weight: .medium))
+                    .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                    .accessibilityHidden(true)
+
+                Text(summary)
+                    .toneFont(.xs, weight: .medium, monospacedDigits: true)
+                    .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
+            }
+
+            ToneL2Disclosure(title: "查看过程记录", copyPayload: tracePayload) {
+                VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
+                    ForEach(calls) { call in
+                        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space1) {
+                            HStack(spacing: ToneTokens.Spacing.space2) {
+                                Text(call.humanSummary)
+                                    .toneFont(.xs, weight: .semibold)
+                                    .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                                Spacer()
+                                if let duration = call.durationMs {
+                                    // l2-diagnostic
+                                    Text("\(duration) ms")
+                                        .toneFont(.code, weight: .regular, monospacedDigits: true)
+                                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                                }
+                            }
+                            Text(call.toolName)
+                                .toneFont(.code, weight: .regular)
+                                .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            if let output = call.outputPreview, !output.isEmpty {
+                                Text(output)
+                                    .toneFont(.xs, weight: .regular)
+                                    .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
+                                    .lineLimit(3)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -150,8 +150,38 @@ let package = Package(
             swiftSettings: swift6Settings
         ),
         .testTarget(
+            name: "FeatureOnboardingTests",
+            dependencies: ["FeatureOnboarding", "FDBCore"],
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
+            name: "FeatureHubTests",
+            dependencies: ["FeatureHub", "FDBCore", "ToneIR"],
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
+            name: "FeatureChatTests",
+            dependencies: ["FeatureChat", "FDBCore", "ToneIR"],
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
+            name: "FeatureApprovalsTests",
+            dependencies: ["FeatureApprovals", "FDBCore"],
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
+            name: "FeatureSpacesTests",
+            dependencies: ["FeatureSpaces", "FDBCore", "ToneIR"],
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
+            name: "FeatureSettingsTests",
+            dependencies: ["FeatureSettings", "FDBCore"],
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
             name: "FDBAppShellTests",
-            dependencies: ["FDBAppShell", "FDBCore"],
+            dependencies: ["FDBAppShell", "FDBCore", "FDBSecurity", "FDBNetworking", "FDBPersistence", "FeatureOnboarding"],
             swiftSettings: swift6Settings
         ),
     ]

@@ -1,0 +1,284 @@
+import FDBCore
+import FeatureChat
+import Foundation
+import Testing
+
+private actor MockChatAPIClient: FDBAPIClientProtocol {
+    var messagesResult: Result<[ChatMessage], any Error> = .success([])
+    var sendResult: Result<SendMessageResult, any Error> = .success(SendMessageResult())
+    var markedReadSeqs: [Int64] = []
+    var stopCallCount = 0
+
+    func setMessagesResult(_ result: Result<[ChatMessage], any Error>) {
+        messagesResult = result
+    }
+
+    func setSendResult(_ result: Result<SendMessageResult, any Error>) {
+        sendResult = result
+    }
+
+    func fetchHealth(baseURL: String) async throws -> ServerHealthResponse { ServerHealthResponse() }
+    func fetchCapabilities(baseURL: String, ifNoneMatch: String?) async throws -> CachedResponse<ServerCapabilities> {
+        CachedResponse(value: ServerCapabilities(), etag: nil, notModified: false)
+    }
+    func fetchShellBootstrap(endpoint: ServerEndpoint, ifNoneMatch: String?) async throws -> CachedResponse<ShellBootstrap> {
+        CachedResponse(value: ShellBootstrap(), etag: nil, notModified: false)
+    }
+    func fetchBrand(endpoint: ServerEndpoint) async throws -> BrandConfig { BrandConfig() }
+    func login(endpoint: ServerEndpoint, request: LoginRequest) async throws -> LoginResponse { LoginResponse() }
+    func fetchAuthMe(endpoint: ServerEndpoint) async throws -> ShellAuthMe {
+        ShellAuthMe(user: UserProfile(id: "u1", username: "alice"))
+    }
+    func listAuthSessions(endpoint: ServerEndpoint) async throws -> [SessionInfo] { [] }
+    func revokeAuthSession(endpoint: ServerEndpoint, sessionID: String) async throws -> Bool { true }
+    func logout(endpoint: ServerEndpoint) async throws -> Bool { true }
+    func previewPairCode(baseURL: String, code: String) async throws -> PairCodePreview {
+        PairCodePreview(orgName: "", origin: baseURL, username: "", displayName: "", expiresAt: "")
+    }
+    func redeemPairCode(baseURL: String, request: PairCodeRedeemRequest) async throws -> PairCodeRedeemResponse {
+        PairCodeRedeemResponse(result: PairCodeRedeemResult(desktopToken: "", user: UserProfile(id: "u1", username: "a")))
+    }
+    func listOIDCProviders(baseURL: String) async throws -> [OIDCProvider] { [] }
+    func exchangeDesktopOIDCCode(baseURL: String, request: DesktopExchangeRequest) async throws -> LoginResponse { LoginResponse() }
+    func listSpaces(endpoint: ServerEndpoint) async throws -> [SpaceSummary] { [] }
+    func fetchSpaceTree(endpoint: ServerEndpoint, spaceSlug: String, path: String?) async throws -> [FileTreeNode] { [] }
+    func fetchSpaceFile(endpoint: ServerEndpoint, spaceSlug: String, path: String) async throws -> FileContent { FileContent() }
+    func search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?) async throws -> [SearchHit] { [] }
+    func listConversations(endpoint: ServerEndpoint, spaceSlug: String?, limit: Int?, offset: Int?) async throws -> [ConversationSummary] { [] }
+    func createConversation(endpoint: ServerEndpoint, request: CreateConversationRequest) async throws -> ConversationSummary {
+        ConversationSummary(id: "c1", title: "对话")
+    }
+    func fetchUnreadSummary(endpoint: ServerEndpoint, spaceSlug: String?) async throws -> ConversationUnreadSummary { ConversationUnreadSummary() }
+
+    func listMessages(endpoint: ServerEndpoint, conversationID: String, afterSeq: Int64?, limit: Int?) async throws -> [ChatMessage] {
+        try messagesResult.get()
+    }
+
+    func sendMessage(endpoint: ServerEndpoint, conversationID: String, request: SendMessageRequest) async throws -> SendMessageResult {
+        try sendResult.get()
+    }
+
+    func stopConversation(endpoint: ServerEndpoint, conversationID: String) async throws -> Bool {
+        stopCallCount += 1
+        return true
+    }
+
+    func markConversationRead(endpoint: ServerEndpoint, conversationID: String, lastReadSeq: Int64) async throws -> Bool {
+        markedReadSeqs.append(lastReadSeq)
+        return true
+    }
+
+    func listApprovals(endpoint: ServerEndpoint, status: String?, spaceSlug: String?, limit: Int?, offset: Int?) async throws -> [ApprovalItem] { [] }
+    func fetchApprovalCount(endpoint: ServerEndpoint, status: String?, spaceSlug: String?) async throws -> ApprovalCountSummary { ApprovalCountSummary() }
+    func fetchApproval(endpoint: ServerEndpoint, approvalID: String) async throws -> ApprovalItem { ApprovalItem(id: approvalID, title: "审批") }
+    func fetchApprovalTimeline(endpoint: ServerEndpoint, approvalID: String) async throws -> [ApprovalTimelineEntry] { [] }
+    func decideApproval(endpoint: ServerEndpoint, approvalID: String, decision: ApprovalDecision, idempotencyKey: String) async throws -> DecideApprovalResponse { DecideApprovalResponse() }
+    func fetchDashboardOverview(endpoint: ServerEndpoint, days: Int?, spaceSlug: String?) async throws -> DashboardOverview { DashboardOverview() }
+    func fetchUIManifest(endpoint: ServerEndpoint) async throws -> UIManifest { UIManifest() }
+}
+
+private actor MockChatOfflineCache: OfflineCacheStoreProtocol {
+    var cachedMessages: [ChatMessage] = []
+
+    func clearServerCache(serverID: String) async throws {}
+    func upsertServerProfile(_ profile: ServerProfile) async throws {}
+    func listServerProfiles() async throws -> [ServerProfile] { [] }
+    func getActiveServerProfile() async throws -> ServerProfile? { nil }
+    func setActiveServer(serverID: String) async throws {}
+    func removeServerProfile(serverID: String) async throws {}
+    func cacheSpaces(_ spaces: [SpaceSummary], for serverID: String) async throws {}
+    func readSpaces(for serverID: String) async throws -> [SpaceSummary] { [] }
+    func cacheConversations(_ conversations: [ConversationSummary], for serverID: String) async throws {}
+    func readConversations(for serverID: String) async throws -> [ConversationSummary] { [] }
+    func cacheMessages(_ messages: [ChatMessage], conversationID: String, for serverID: String) async throws {
+        cachedMessages = messages
+    }
+    func readMessages(conversationID: String, for serverID: String) async throws -> [ChatMessage] { cachedMessages }
+    func cacheApprovals(_ approvals: [ApprovalItem], for serverID: String) async throws {}
+    func readApprovals(for serverID: String) async throws -> [ApprovalItem] { [] }
+    func cacheBrand(_ brand: BrandConfig, etag: String?, for serverID: String) async throws {}
+    func readBrand(for serverID: String) async throws -> BrandConfig? { nil }
+    func enqueueOutboxMutation(_ mutation: OutboxMutation) async throws {}
+    func listPendingOutboxMutations(for serverID: String) async throws -> [OutboxMutation] { [] }
+    func recordOutboxFailure(idempotencyKey: String, lastError: String?) async throws {}
+    func removeOutboxMutation(idempotencyKey: String) async throws {}
+}
+
+private final class MockChatSSEClient: FDBSSEClientProtocol, Sendable {
+    private let frames: [SSEFrame]
+
+    init(frames: [SSEFrame] = []) {
+        self.frames = frames
+    }
+
+    func streamConversationEvents(
+        endpoint: ServerEndpoint,
+        conversationID: String,
+        afterSeq: Int64?,
+        runID: String?
+    ) -> AsyncThrowingStream<SSEFrame, any Error> {
+        let framesToEmit = frames
+        return AsyncThrowingStream { continuation in
+            for frame in framesToEmit {
+                continuation.yield(frame)
+            }
+            continuation.finish()
+        }
+    }
+
+    func streamAuthEvents(endpoint: ServerEndpoint, lastEventID: String?) -> AsyncThrowingStream<SSEFrame, any Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+}
+
+@Suite("FeatureChat ViewModel")
+struct FeatureChatTests {
+    private let endpoint = ServerEndpoint(serverID: "srv_1", baseURL: "https://team.example.com")
+
+    @MainActor
+    @Test("Loads messages and automatically calls markConversationRead with highest seq")
+    func loadMessagesAndAutoReadReceipt() async {
+        let api = MockChatAPIClient()
+        let cache = MockChatOfflineCache()
+        await api.setMessagesResult(
+            .success([
+                ChatMessage(id: "m1", conversationID: "conv_1", role: .user, content: "你好", seq: 4),
+                ChatMessage(id: "m2", conversationID: "conv_1", role: .assistant, content: "你好，有什么可以帮你？", seq: 9),
+            ])
+        )
+
+        let vm = ChatViewModel(
+            endpoint: endpoint,
+            conversationID: "conv_1",
+            apiClient: api,
+            sseClient: MockChatSSEClient(),
+            offlineCacheStore: cache,
+            readReceiptDebounceNanoseconds: 0
+        )
+
+        await vm.loadMessages()
+        await vm.flushPendingReadReceipt()
+
+        #expect(vm.messages.count == 2)
+        #expect(vm.lastSeq == 9)
+        #expect(await api.markedReadSeqs == [9])
+        #expect(vm.lastMarkedReadSeq == 9)
+    }
+
+    @MainActor
+    @Test("Streams live text_delta, tool_start/tool_end L0 summary, activeRunID filtering, and run.completed")
+    func liveSSEStreamAndRunFiltering() async throws {
+        let api = MockChatAPIClient()
+        let cache = MockChatOfflineCache()
+        await api.setSendResult(
+            .success(
+                SendMessageResult(
+                    conversation: ConversationSummary(id: "conv_1", title: "季度分析"),
+                    run: AgentRunSummary(id: "run_current", status: "running"),
+                    userMessage: ChatMessage(id: "u_msg_1", conversationID: "conv_1", role: .user, content: "分析 Q4 营收", seq: 10),
+                    lastSeq: 10
+                )
+            )
+        )
+
+        let sseFrames: [SSEFrame] = [
+            // Stale frame from an older run MUST be filtered out
+            SSEFrame(
+                id: "11",
+                event: "text_delta",
+                data: #"{"seq":11,"data":{"run_id":"run_stale_old","delta":"STALE_NOISE"}}"#,
+                seq: 11
+            ),
+            // Active run tool_start & tool_end with nested data.payload
+            SSEFrame(
+                id: "12",
+                event: "tool_start",
+                data: #"{"seq":12,"data":{"run_id":"run_current","step_id":"s1","tool_name":"kb_search","payload":{"human_summary":"检索财务资料库"}}}"#,
+                seq: 12
+            ),
+            SSEFrame(
+                id: "13",
+                event: "tool_end",
+                data: #"{"seq":13,"data":{"run_id":"run_current","step_id":"s1","tool_name":"kb_search","payload":{"status":"completed","duration_ms":42,"output_preview":"找到 3 份报表"}}}"#,
+                seq: 13
+            ),
+            // Active run text deltas
+            SSEFrame(
+                id: "14",
+                event: "text_delta",
+                data: #"{"seq":14,"data":{"run_id":"run_current","delta":"Q4 营收增长 "}}"#,
+                seq: 14
+            ),
+            SSEFrame(
+                id: "15",
+                event: "text_delta",
+                data: #"{"seq":15,"data":{"run_id":"run_current","delta":"18%。"}}"#,
+                seq: 15
+            ),
+            // Dotted completion event
+            SSEFrame(
+                id: "16",
+                event: "run.completed",
+                data: #"{"seq":16,"data":{"run_id":"run_current"}}"#,
+                seq: 16
+            ),
+        ]
+
+        let vm = ChatViewModel(
+            endpoint: endpoint,
+            conversationID: "conv_1",
+            apiClient: api,
+            sseClient: MockChatSSEClient(frames: sseFrames),
+            offlineCacheStore: cache,
+            readReceiptDebounceNanoseconds: 0
+        )
+
+        vm.composerInput = "分析 Q4 营收"
+        await vm.sendMessage()
+        await vm.waitForStreamCompletion()
+        await vm.flushPendingReadReceipt()
+
+        #expect(vm.title == "季度分析")
+        #expect(vm.isStreaming == false)
+        #expect(vm.messages.count == 2)
+
+        let assistant = try #require(vm.messages.last?.message)
+        #expect(assistant.role == .assistant)
+        #expect(assistant.content == "Q4 营收增长 18%。")
+        #expect(!assistant.content.contains("STALE_NOISE"))
+        #expect(assistant.toolCalls.count == 1)
+        #expect(assistant.toolCalls[0].status == .completed)
+        #expect(assistant.toolCalls[0].durationMs == 42)
+        #expect(ChatViewModel.toolCallsSummaryText(for: assistant.toolCalls) == "已查阅 1 项资料")
+        #expect(await api.markedReadSeqs.last == 16)
+    }
+
+    @MainActor
+    @Test("Triggers onSessionRevoked on auth_revoked SSE event and supports stopRun")
+    func authRevokedCallbackAndStopRun() async {
+        let api = MockChatAPIClient()
+        let cache = MockChatOfflineCache()
+        var revokedCalled = false
+
+        let vm = ChatViewModel(
+            endpoint: endpoint,
+            conversationID: "conv_1",
+            apiClient: api,
+            sseClient: MockChatSSEClient(),
+            offlineCacheStore: cache,
+            onSessionRevoked: { revokedCalled = true }
+        )
+
+        // Test stopRun while streaming
+        vm.isStreaming = true
+        await vm.stopRun()
+        #expect(await api.stopCallCount == 1)
+        #expect(vm.isStreaming == false)
+
+        // Test auth_revoked terminal SSE event
+        await vm.handleSSEFrame(SSEFrame(id: "20", event: "auth_revoked", data: "{}", seq: 20))
+        #expect(vm.sessionRevoked == true)
+        #expect(revokedCalled == true)
+        #expect(vm.error?.recoveryAction == .signInAgain)
+    }
+}
