@@ -182,9 +182,11 @@ public final class HubViewModel {
         error = nil
 
         do {
+            let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = (trimmedTitle?.isEmpty == false) ? trimmedTitle : "新对话"
             let created = try await apiClient.createConversation(
                 endpoint: endpoint,
-                request: CreateConversationRequest(title: title)
+                request: CreateConversationRequest(title: resolvedTitle)
             )
             let updatedList = [created] + conversations.filter { $0.id != created.id }
             try? await offlineCacheStore.cacheConversations(updatedList, for: endpoint.serverID)

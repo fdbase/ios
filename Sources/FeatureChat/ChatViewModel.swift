@@ -40,6 +40,7 @@ public final class ChatViewModel {
     public var error: HumanError?
 
     public private(set) var lastSeq: Int64?
+    public private(set) var lastMessageSeq: Int64?
     public private(set) var lastMarkedReadSeq: Int64?
 
     private let endpoint: ServerEndpoint
@@ -99,6 +100,7 @@ public final class ChatViewModel {
             messages = fetched.map { ChatMessageUIItem(message: $0) }
             if let maxSeq = fetched.compactMap(\.seq).max() {
                 updateLastSeq(maxSeq)
+                updateLastMessageSeq(maxSeq)
                 scheduleMarkConversationRead(lastReadSeq: maxSeq)
             }
             isLoading = false
@@ -317,10 +319,10 @@ public final class ChatViewModel {
             let senderType = (Self.extractString(msgObj, keys: ["role", "sender_type"]) ?? "").lowercased()
             guard senderType == "assistant" || senderType == "agent" else { return }
             guard let content = Self.extractString(msgObj, keys: ["content", "content_md"]) else { return }
-            let serverMsgID = Self.extractString(msgObj, keys: ["id"])
-            let msgSeq = Self.extractInt64(msgObj, keys: ["seq"]) ?? frame.seq
+            let serverMsgID = Self.extractIdentifier(msgObj, keys: ["id"])
+            let msgSeq = Self.extractInt64(msgObj, keys: ["seq"])
             if let msgSeq {
-                updateLastSeq(msgSeq)
+                updateLastMessageSeq(msgSeq)
             }
             updateOrCreateStreamingAssistant(runID: frameRunID) { item in
                 let trimmedExisting = item.message.content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -495,6 +497,11 @@ public final class ChatViewModel {
             }
 
         case "done", "run_completed", "run.completed", "message_end", "completed":
+            let completedMsgSeq = Self.extractInt64(dataObj, keys: ["seq"])
+                ?? Self.extractInt64(nestedPayload, keys: ["seq"])
+            if let completedMsgSeq {
+                updateLastMessageSeq(completedMsgSeq)
+            }
             finalizeStreamingAssistantMessage()
             sseTask?.cancel()
             sseTask = nil
@@ -503,8 +510,11 @@ public final class ChatViewModel {
                 conversationID: conversationID,
                 for: endpoint.serverID
             )
-            if let currentSeq = lastSeq {
-                scheduleMarkConversationRead(lastReadSeq: currentSeq)
+            // Prefer authoritative message seq over SSE event cursor so high SSE event
+            // sequence numbers never mask unread messages on live `fdbased`.
+            let readSeq = completedMsgSeq ?? lastMessageSeq ?? lastSeq
+            if let readSeq {
+                scheduleMarkConversationRead(lastReadSeq: readSeq)
             }
 
         case "error", "run_failed", "run.failed", "run.aborted":
@@ -543,6 +553,14 @@ public final class ChatViewModel {
             lastSeq = max(existing, seq)
         } else {
             lastSeq = seq
+        }
+    }
+
+    private func updateLastMessageSeq(_ seq: Int64) {
+        if let existing = lastMessageSeq {
+            lastMessageSeq = max(existing, seq)
+        } else {
+            lastMessageSeq = seq
         }
     }
 
@@ -650,6 +668,19 @@ public final class ChatViewModel {
         for key in keys {
             if let value = obj[key]?.stringValue, !value.isEmpty {
                 return value
+            }
+        }
+        return nil
+    }
+
+    private static func extractIdentifier(_ obj: [String: AnyJSONValue]?, keys: [String]) -> String? {
+        guard let obj else { return nil }
+        for key in keys {
+            if let str = obj[key]?.stringValue, !str.isEmpty {
+                return str
+            }
+            if let num = obj[key]?.intValue {
+                return String(num)
             }
         }
         return nil

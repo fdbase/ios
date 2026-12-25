@@ -10,13 +10,26 @@
 		FDB000010000000000000001 /* FDBaseApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDB000020000000000000001 /* FDBaseApp.swift */; };
 		FDB000010000000000000002 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = FDB000020000000000000003 /* PrivacyInfo.xcprivacy */; };
 		FDB000010000000000000003 /* FDBAppShell in Frameworks */ = {isa = PBXBuildFile; productRef = FDB000090000000000000002 /* FDBAppShell */; };
+		FDB000010000000000000010 /* FDBaseUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDB000020000000000000010 /* FDBaseUITests.swift */; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		FDB0000A0000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = FDB000070000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = FDB000050000000000000001;
+			remoteInfo = FDBase;
+		};
+/* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
 		FDB000020000000000000001 /* FDBaseApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FDBaseApp.swift; sourceTree = "<group>"; };
 		FDB000020000000000000002 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		FDB000020000000000000003 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		FDB000020000000000000004 /* FDBase.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FDBase.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		FDB000020000000000000010 /* FDBaseUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FDBaseUITests.swift; sourceTree = "<group>"; };
+		FDB000020000000000000011 /* FDBaseUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = FDBaseUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -28,6 +41,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		FDB000030000000000000010 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -35,6 +55,7 @@
 			isa = PBXGroup;
 			children = (
 				FDB000040000000000000002 /* App */,
+				FDB000040000000000000010 /* UITests */,
 				FDB000040000000000000004 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -61,8 +82,17 @@
 			isa = PBXGroup;
 			children = (
 				FDB000020000000000000004 /* FDBase.app */,
+				FDB000020000000000000011 /* FDBaseUITests.xctest */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		FDB000040000000000000010 /* UITests */ = {
+			isa = PBXGroup;
+			children = (
+				FDB000020000000000000010 /* FDBaseUITests.swift */,
+			);
+			path = UITests;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -88,6 +118,24 @@
 			productReference = FDB000020000000000000004 /* FDBase.app */;
 			productType = "com.apple.product-type.application";
 		};
+		FDB000050000000000000010 /* FDBaseUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = FDB000080000000000000003 /* Build configuration list for PBXNativeTarget "FDBaseUITests" */;
+			buildPhases = (
+				FDB000060000000000000010 /* Sources */,
+				FDB000030000000000000010 /* Frameworks */,
+				FDB000060000000000000011 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				FDB0000B0000000000000001 /* PBXTargetDependency */,
+			);
+			name = FDBaseUITests;
+			productName = FDBaseUITests;
+			productReference = FDB000020000000000000011 /* FDBaseUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -100,6 +148,10 @@
 				TargetAttributes = {
 					FDB000050000000000000001 = {
 						CreatedOnToolsVersion = 16.0;
+					};
+					FDB000050000000000000010 = {
+						CreatedOnToolsVersion = 16.0;
+						TestTargetID = FDB000050000000000000001;
 					};
 				};
 			};
@@ -121,6 +173,7 @@
 			projectRoot = "";
 			targets = (
 				FDB000050000000000000001 /* FDBase */,
+				FDB000050000000000000010 /* FDBaseUITests */,
 			);
 		};
 /* End PBXProject section */
@@ -131,6 +184,13 @@
 			buildActionMask = 2147483647;
 			files = (
 				FDB000010000000000000002 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FDB000060000000000000011 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -145,7 +205,23 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		FDB000060000000000000010 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FDB000010000000000000010 /* FDBaseUITests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		FDB0000B0000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = FDB000050000000000000001 /* FDBase */;
+			targetProxy = FDB0000A0000000000000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		FDB000080000000000000011 /* Debug */ = {
@@ -195,6 +271,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
+				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
@@ -221,6 +298,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
+				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
@@ -243,6 +321,62 @@
 			};
 			name = Release;
 		};
+		FDB000080000000000000031 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.fdbase.mobile.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_TREAT_WARNINGS_AS_ERRORS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = FDBase;
+			};
+			name = Debug;
+		};
+		FDB000080000000000000032 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.fdbase.mobile.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_TREAT_WARNINGS_AS_ERRORS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = FDBase;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -260,6 +394,15 @@
 			buildConfigurations = (
 				FDB000080000000000000021 /* Debug */,
 				FDB000080000000000000022 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		FDB000080000000000000003 /* Build configuration list for PBXNativeTarget "FDBaseUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				FDB000080000000000000031 /* Debug */,
+				FDB000080000000000000032 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

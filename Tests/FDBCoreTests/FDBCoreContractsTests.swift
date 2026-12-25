@@ -356,6 +356,47 @@ struct FDBCoreContractsTests {
         #expect(hit.resourceURI == "fdb://engineering/vfs/file/docs/arch.md")
     }
 
+    @Test("Rescues FDBase-iOS identity from generic Browser Unknown OS label and formats MIME / approval labels")
+    func rescuesNativeSessionIdentityAndHumanizesMetadata() throws {
+        let genericSessionJSON = """
+        {
+          "id": "sess_ios",
+          "client_label": "Browser · Unknown OS",
+          "client_kind": "browser",
+          "user_agent": "FDBase-iOS/0.1.0 (iOS; Apple)",
+          "current": true
+        }
+        """
+        let iosSession = try decoder.decode(SessionInfo.self, from: Data(genericSessionJSON.utf8))
+        #expect(iosSession.displayClientLabel == "FDBase-iOS")
+
+        let explicitSession = SessionInfo(id: "sess_mac", clientLabel: "MacBook Pro", userAgent: "FDBase-Desktop/0.3.0")
+        #expect(explicitSession.displayClientLabel == "MacBook Pro")
+
+        #expect(HumanFormat.mimeTypeLabel("text/markdown; charset=utf-8") == "Markdown")
+        #expect(HumanFormat.mimeTypeLabel("text/plain; charset=utf-8") == "纯文本")
+        #expect(HumanFormat.mimeTypeLabel("application/json") == "JSON")
+        #expect(HumanFormat.approvalParameterLabel("action") == "执行操作")
+
+        let duplicateContextJSON = """
+        {
+          "id": "apv_dup",
+          "title": "向团队公告发布移动端版本说明",
+          "context_summary": {
+            "title": "向团队公告发布移动端版本说明",
+            "summary": "向团队公告发布移动端版本说明",
+            "action": "publish_release_notes"
+          },
+          "payload": { "action": "publish_release_notes" },
+          "risk_level": "medium",
+          "status": "pending"
+        }
+        """
+        let apv = try decoder.decode(ApprovalItem.self, from: Data(duplicateContextJSON.utf8))
+        #expect(apv.contextSummary.isEmpty)
+        #expect(apv.parameters["action"] == "publish_release_notes")
+    }
+
     @Test("Redacts secrets in PairCodeRedeemResult and ServerCredentials descriptions")
     func redactsSecretsInDescriptions() {
         let redeem = PairCodeRedeemResult(

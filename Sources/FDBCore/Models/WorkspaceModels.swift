@@ -962,7 +962,7 @@ public struct ApprovalItem: Sendable, Codable, Equatable, Hashable, Identifiable
                 return description
             }
             let extras = dict.keys.sorted().compactMap { key -> String? in
-                guard key != "title", key != "summary" else { return nil }
+                guard key != "title", key != "summary", key != "action" else { return nil }
                 guard let val = dict[key] else { return nil }
                 switch val {
                 case .string, .int, .double, .bool:
@@ -975,7 +975,10 @@ public struct ApprovalItem: Sendable, Codable, Equatable, Hashable, Identifiable
             if !extras.isEmpty {
                 return HumanFormat.joinCalm(extras)
             }
-            return dict["summary"]?.stringValue ?? ""
+            if let summary = ResilientDecode.nonBlank(dict["summary"]?.stringValue), summary != title {
+                return summary
+            }
+            return ""
         default:
             return value.displayString
         }

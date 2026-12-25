@@ -152,7 +152,8 @@ private struct SpacesContentView: View {
         HStack(spacing: ToneTokens.Spacing.space2) {
             ToneTextField(
                 placeholder: viewModel.activeSpace == nil ? "搜索全部空间文档" : "搜索当前空间",
-                text: $viewModel.searchQuery
+                text: $viewModel.searchQuery,
+                accessibilityIdentifier: "spaces_search_input"
             )
             .onSubmit {
                 Task { await viewModel.submitSearch() }
@@ -162,7 +163,8 @@ private struct SpacesContentView: View {
                 "搜索",
                 variant: .secondary,
                 isLoading: viewModel.isSearching,
-                isDisabled: viewModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                isDisabled: viewModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                accessibilityIdentifier: "spaces_search_btn"
             ) {
                 Task { await viewModel.submitSearch() }
             }
@@ -327,8 +329,8 @@ private struct SpacesContentView: View {
                         Text(HumanFormat.byteSize(file.sizeBytes))
                             .toneFont(.xs, weight: .medium, monospacedDigits: true)
                             .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
-                        if let mime = file.mimeType, !mime.isEmpty {
-                            ToneBadge(mime, tone: .neutral)
+                        if let mimeLabel = HumanFormat.mimeTypeLabel(file.mimeType) {
+                            ToneBadge(mimeLabel, tone: .neutral)
                         }
                         Spacer()
                         ToneBadge("只读预览", tone: .neutral)
@@ -336,11 +338,21 @@ private struct SpacesContentView: View {
 
                     ToneDivider(subtle: true)
 
-                    Text(file.content.isEmpty ? "（空文档）" : file.content)
-                        .toneFont(.base, weight: .regular)
-                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if file.content.isEmpty {
+                        Text("（空文档）")
+                            .toneFont(.base, weight: .regular)
+                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else if isMarkdownFile(file) {
+                        SpaceMarkdownPreviewView(content: file.content)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Text(file.content)
+                            .toneFont(.base, weight: .regular)
+                            .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             }
         } else {
@@ -403,5 +415,64 @@ private struct SpacesContentView: View {
                 .buttonStyle(TonePressButtonStyle(pressedScale: ToneMotion.pressScaleCard))
             }
         }
+    }
+
+    private func isMarkdownFile(_ file: FileContent) -> Bool {
+        if let mime = file.mimeType?.lowercased(), mime.contains("markdown") {
+            return true
+        }
+        return file.path.lowercased().hasSuffix(".md")
+    }
+}
+
+private struct SpaceMarkdownPreviewView: View {
+    @Environment(\.toneTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    let content: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
+            ForEach(Array(content.components(separatedBy: .newlines).enumerated()), id: \.offset) { _, rawLine in
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty {
+                    Spacer().frame(height: ToneTokens.Spacing.space1)
+                } else if trimmed.hasPrefix("# ") {
+                    renderInline(String(trimmed.dropFirst(2)))
+                        .toneFont(.lg, weight: .semibold)
+                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                } else if trimmed.hasPrefix("## ") || trimmed.hasPrefix("### ") {
+                    let dropCount = trimmed.hasPrefix("### ") ? 4 : 3
+                    renderInline(String(trimmed.dropFirst(dropCount)))
+                        .toneFont(.base, weight: .semibold)
+                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                        .padding(.top, ToneTokens.Spacing.space1)
+                } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                    HStack(alignment: .firstTextBaseline, spacing: ToneTokens.Spacing.space2) {
+                        Text("•")
+                            .toneFont(.base, weight: .semibold)
+                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                        renderInline(String(trimmed.dropFirst(2)))
+                            .toneFont(.base, weight: .regular)
+                            .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                    }
+                } else {
+                    renderInline(rawLine)
+                        .toneFont(.base, weight: .regular)
+                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                }
+            }
+        }
+        .textSelection(.enabled)
+    }
+
+    private func renderInline(_ text: String) -> Text {
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        if let attributed = try? AttributedString(markdown: text, options: options) {
+            return Text(attributed)
+        }
+        return Text(text)
     }
 }

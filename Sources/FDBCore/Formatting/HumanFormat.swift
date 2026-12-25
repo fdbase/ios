@@ -118,4 +118,62 @@ public enum HumanFormat: Sendable {
             .filter { !$0.isEmpty }
         return clean.prefix(2).joined(separator: " · ")
     }
+
+    /// Formats a raw MIME content type (e.g. `text/markdown; charset=utf-8`) into a calm L0 badge label.
+    public static func mimeTypeLabel(_ rawMime: String?, locale: ErrorLocale = .zh) -> String? {
+        guard let trimmed = ResilientDecode.nonBlank(rawMime) else { return nil }
+        let base = trimmed
+            .split(separator: ";", maxSplits: 1)
+            .first
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+        guard !base.isEmpty else { return nil }
+        switch base {
+        case "text/markdown", "text/x-markdown":
+            return "Markdown"
+        case "text/plain":
+            return locale == .zh ? "纯文本" : "Plain Text"
+        case "application/json", "text/json":
+            return "JSON"
+        case "text/csv":
+            return "CSV"
+        case "application/pdf":
+            return "PDF"
+        case "text/html":
+            return "HTML"
+        case "application/yaml", "text/yaml", "application/x-yaml":
+            return "YAML"
+        default:
+            if base.hasPrefix("image/") {
+                return locale == .zh ? "图片" : "Image"
+            }
+            if base.hasPrefix("audio/") {
+                return locale == .zh ? "音频" : "Audio"
+            }
+            if base.hasPrefix("video/") {
+                return locale == .zh ? "视频" : "Video"
+            }
+            return base.split(separator: "/").last.map { String($0).uppercased() } ?? base
+        }
+    }
+
+    /// Maps common machine approval parameter keys to calm human labels.
+    public static func approvalParameterLabel(_ rawKey: String, locale: ErrorLocale = .zh) -> String {
+        let normalized = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "action":
+            return locale == .zh ? "执行操作" : "Action"
+        case "space_slug", "space":
+            return locale == .zh ? "所属空间" : "Space"
+        case "branch":
+            return locale == .zh ? "目标分支" : "Branch"
+        case "path", "file", "file_path":
+            return locale == .zh ? "文件路径" : "Path"
+        case "target":
+            return locale == .zh ? "目标对象" : "Target"
+        case "kind":
+            return locale == .zh ? "类型" : "Kind"
+        default:
+            return rawKey
+        }
+    }
 }

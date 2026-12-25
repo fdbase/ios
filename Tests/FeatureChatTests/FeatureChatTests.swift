@@ -281,4 +281,65 @@ struct FeatureChatTests {
         #expect(revokedCalled == true)
         #expect(vm.error?.recoveryAction == .signInAgain)
     }
+
+    @MainActor
+    @Test("Separates live fdbased SSE event seq from message seq on message.created and run.completed")
+    func separatesSSEEventSeqFromMessageSeqAndParsesIntegerID() async throws {
+        let api = MockChatAPIClient()
+        let cache = MockChatOfflineCache()
+        await api.setSendResult(
+            .success(
+                SendMessageResult(
+                    conversation: ConversationSummary(id: "conv_live", title: "新对话"),
+                    run: AgentRunSummary(id: "run_live_1", status: "running"),
+                    userMessage: ChatMessage(id: "1", conversationID: "conv_live", role: .user, content: "巡检", seq: 1),
+                    lastSeq: 1
+                )
+            )
+        )
+
+        let sseFrames: [SSEFrame] = [
+            SSEFrame(
+                id: "8",
+                event: "text_delta",
+                data: #"{"seq":8,"data":{"run_id":"run_live_1","delta":"工作区正常。"}}"#,
+                seq: 8
+            ),
+            SSEFrame(
+                id: "9",
+                event: "message.created",
+                data: #"{"seq":9,"data":{"id":2,"seq":2,"sender_type":"agent","run_id":"run_live_1","content_md":"工作区正常。"}}"#,
+                seq: 9
+            ),
+            SSEFrame(
+                id: "10",
+                event: "run.completed",
+                data: #"{"seq":10,"data":{"message_id":2,"run_id":"run_live_1","seq":2}}"#,
+                seq: 10
+            ),
+        ]
+
+        let vm = ChatViewModel(
+            endpoint: endpoint,
+            conversationID: "conv_live",
+            apiClient: api,
+            sseClient: MockChatSSEClient(frames: sseFrames),
+            offlineCacheStore: cache,
+            readReceiptDebounceNanoseconds: 0
+        )
+
+        vm.composerInput = "巡检"
+        await vm.sendMessage()
+        await vm.waitForStreamCompletion()
+        await vm.flushPendingReadReceipt()
+
+        let assistant = try #require(vm.messages.last?.message)
+        #expect(assistant.id == "2")
+        #expect(assistant.seq == 2)
+        #expect(vm.lastSeq == 10)
+        #expect(vm.lastMessageSeq == 2)
+        // Must send message seq (2), NOT inflated SSE event cursor (10)
+        #expect(await api.markedReadSeqs.last == 2)
+        #expect(vm.lastMarkedReadSeq == 2)
+    }
 }

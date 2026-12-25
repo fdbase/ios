@@ -272,7 +272,7 @@ private struct ApprovalsContentView: View {
                                     ForEach(approval.parameters.keys.sorted(), id: \.self) { key in
                                         if let value = approval.parameters[key] {
                                             HStack(alignment: .firstTextBaseline, spacing: ToneTokens.Spacing.space2) {
-                                                Text(key)
+                                                Text(HumanFormat.approvalParameterLabel(key))
                                                     .toneFont(.xs, weight: .medium)
                                                     .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
                                                 Spacer()

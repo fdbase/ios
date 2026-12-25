@@ -225,7 +225,7 @@ private struct SettingsContentView: View {
                             }
                             HStack(alignment: .center, spacing: ToneTokens.Spacing.space3) {
                                 VStack(alignment: .leading, spacing: ToneTokens.Spacing.space0_5) {
-                                    Text(session.clientLabel ?? session.clientKind ?? "已登录设备")
+                                    Text(session.displayClientLabel)
                                         .toneFont(.sm, weight: .semibold)
                                         .foregroundStyle(theme.colors.ink.color(for: colorScheme))
 

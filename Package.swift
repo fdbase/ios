@@ -141,7 +141,7 @@ let package = Package(
         ),
         .testTarget(
             name: "FDBNetworkingTests",
-            dependencies: ["FDBNetworking", "FDBCore", "FDBSecurity"],
+            dependencies: ["FDBNetworking", "FDBCore", "FDBSecurity", "FDBPersistence"],
             swiftSettings: swift6Settings
         ),
         .testTarget(

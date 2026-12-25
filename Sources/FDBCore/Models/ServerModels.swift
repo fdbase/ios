@@ -488,6 +488,35 @@ public struct SessionInfo: Sendable, Codable, Equatable, Hashable, Identifiable 
         try container.encodeIfPresent(expiresAt, forKey: .expiresAt)
         try container.encode(current, forKey: .current)
     }
+
+    /// Calm, human-readable device identity preferring explicit client labels while rescuing
+    /// unrecognized native `FDBase-iOS` / `FDBase-Android` / `FDBase-Desktop` User-Agent strings
+    /// from generic server fallbacks such as `Browser · Unknown OS`.
+    public var displayClientLabel: String {
+        let trimmedLabel = ResilientDecode.nonBlank(clientLabel)
+        let isGenericFallback = trimmedLabel.map { label in
+            let lower = label.lowercased()
+            return lower.contains("unknown os") || lower == "browser" || lower == "unknown"
+        } ?? true
+
+        if !isGenericFallback, let trimmedLabel {
+            return trimmedLabel
+        }
+
+        if let ua = ResilientDecode.nonBlank(userAgent) {
+            if ua.contains("FDBase-iOS") {
+                return "FDBase-iOS"
+            }
+            if ua.contains("FDBase-Android") {
+                return "FDBase-Android"
+            }
+            if ua.contains("FDBase-Desktop") {
+                return "FDBase-Desktop"
+            }
+        }
+
+        return trimmedLabel ?? ResilientDecode.nonBlank(clientKind) ?? "已登录设备"
+    }
 }
 
 public struct PairCodePreview: Sendable, Codable, Equatable, Hashable {
