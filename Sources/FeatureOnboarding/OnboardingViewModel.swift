@@ -72,6 +72,7 @@ public final class OnboardingViewModel {
     public var hasPendingOIDCSession: Bool = false
     public var pairConfirmation: PairConfirmationState?
     public var untrustedCertificate: UntrustedCertificatePrompt?
+    public var diagnosticsConsentEnabled: Bool = true
     public var error: HumanError?
 
     public var isHardBlocked: Bool {
@@ -88,6 +89,7 @@ public final class OnboardingViewModel {
     private let offlineCacheStore: any OfflineCacheStoreProtocol
     private let oidcLauncher: (any OIDCAuthLauncherProtocol)?
     private let spkiPinRegistrar: (any SPKIPinRegistrarProtocol)?
+    private let diagnosticsService: (any DiagnosticsServiceProtocol)?
     private let clientVersion: String
     private let allowLoopbackHTTP: Bool
     private let deviceName: String
@@ -108,6 +110,7 @@ public final class OnboardingViewModel {
         offlineCacheStore: any OfflineCacheStoreProtocol,
         oidcLauncher: (any OIDCAuthLauncherProtocol)? = nil,
         spkiPinRegistrar: (any SPKIPinRegistrarProtocol)? = nil,
+        diagnosticsService: (any DiagnosticsServiceProtocol)? = nil,
         clientVersion: String = OnboardingViewModel.defaultClientVersion,
         allowLoopbackHTTP: Bool = OnboardingViewModel.defaultAllowLoopbackHTTP,
         deviceName: String = OnboardingViewModel.defaultDeviceName,
@@ -120,6 +123,7 @@ public final class OnboardingViewModel {
         self.offlineCacheStore = offlineCacheStore
         self.oidcLauncher = oidcLauncher
         self.spkiPinRegistrar = spkiPinRegistrar
+        self.diagnosticsService = diagnosticsService
         self.clientVersion = clientVersion
         self.allowLoopbackHTTP = allowLoopbackHTTP
         self.deviceName = deviceName
@@ -134,6 +138,11 @@ public final class OnboardingViewModel {
 
     public func clearError() {
         error = nil
+    }
+
+    public func setDiagnosticsConsentEnabled(_ enabled: Bool) async {
+        diagnosticsConsentEnabled = enabled
+        _ = await diagnosticsService?.setOnboardingConsent(enabled: enabled)
     }
 
     public func probeServer() async {
@@ -553,6 +562,7 @@ public final class OnboardingViewModel {
         )
         try await offlineCacheStore.upsertServerProfile(profile)
         try await offlineCacheStore.setActiveServer(serverID: serverID)
+        _ = await diagnosticsService?.setOnboardingConsent(enabled: diagnosticsConsentEnabled)
         return profile
     }
 

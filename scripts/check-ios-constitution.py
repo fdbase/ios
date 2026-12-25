@@ -42,6 +42,7 @@ ALL_LOCAL_TARGETS = frozenset({
     "FDBSecurity",
     "FDBNetworking",
     "FDBPersistence",
+    "FDBDiagnostics",
     "FDBAppShell",
 }) | FEATURE_TARGETS
 
@@ -52,6 +53,7 @@ ALLOWED_LOCAL_DEPS: dict[str, frozenset[str]] = {
     "FDBSecurity": frozenset({"FDBCore"}),
     "FDBNetworking": frozenset({"FDBCore", "FDBSecurity"}),
     "FDBPersistence": frozenset({"FDBCore"}),
+    "FDBDiagnostics": frozenset({"FDBCore"}),
     "FeatureOnboarding": frozenset({"FDBCore", "ToneUI", "ToneIR"}),
     "FeatureHub": frozenset({"FDBCore", "ToneUI", "ToneIR"}),
     "FeatureChat": frozenset({"FDBCore", "ToneUI", "ToneIR"}),

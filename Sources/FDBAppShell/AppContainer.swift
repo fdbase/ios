@@ -1,4 +1,5 @@
 import FDBCore
+import FDBDiagnostics
 import FDBNetworking
 import FDBPersistence
 import FDBSecurity
@@ -65,6 +66,9 @@ public final class AppContainer {
     public let sseClient: any FDBSSEClientProtocol
     public let offlineCacheStore: any OfflineCacheStoreProtocol
     public let themePreferenceStore: any ThemePreferenceStoreProtocol
+    public let diagnosticsStore: DiagnosticsStore
+    public let crashObserver: MetricKitCrashObserver
+    public let diagnosticsService: any DiagnosticsServiceProtocol
     public let clientVersion: String
     public let allowLoopbackHTTP: Bool
     public let deviceName: String
@@ -80,6 +84,9 @@ public final class AppContainer {
         sseClient: any FDBSSEClientProtocol,
         offlineCacheStore: any OfflineCacheStoreProtocol,
         themePreferenceStore: any ThemePreferenceStoreProtocol,
+        diagnosticsStore: DiagnosticsStore? = nil,
+        crashObserver: MetricKitCrashObserver? = nil,
+        diagnosticsService: (any DiagnosticsServiceProtocol)? = nil,
         clientVersion: String = "0.1.0",
         allowLoopbackHTTP: Bool = AppContainer.defaultAllowLoopbackHTTP,
         deviceName: String? = nil
@@ -94,6 +101,16 @@ public final class AppContainer {
         self.sseClient = sseClient
         self.offlineCacheStore = offlineCacheStore
         self.themePreferenceStore = themePreferenceStore
+        let resolvedDiagnosticsStore = diagnosticsStore ?? DiagnosticsStore()
+        self.diagnosticsStore = resolvedDiagnosticsStore
+        self.crashObserver = crashObserver ?? MetricKitCrashObserver(
+            store: resolvedDiagnosticsStore,
+            appVersion: clientVersion
+        )
+        self.diagnosticsService = diagnosticsService ?? DiagnosticsClient(
+            store: resolvedDiagnosticsStore,
+            appVersion: clientVersion
+        )
         self.clientVersion = clientVersion
         self.allowLoopbackHTTP = allowLoopbackHTTP
         self.deviceName = deviceName ?? Self.resolvedDeviceName()
@@ -124,6 +141,10 @@ public final class AppContainer {
         )
         let cacheStore = SQLiteOfflineCacheStore(baseDirectory: SQLiteOfflineCacheStore.defaultBaseDirectory())
         let themeStore = UserDefaultsThemePreferenceStore()
+        let diagnosticsStore = DiagnosticsStore()
+        let crashObserver = MetricKitCrashObserver(store: diagnosticsStore, appVersion: clientVersion)
+        crashObserver.startObserving()
+        let diagnosticsService = DiagnosticsClient(store: diagnosticsStore, appVersion: clientVersion)
 
         return AppContainer(
             credentialVault: vault,
@@ -136,6 +157,9 @@ public final class AppContainer {
             sseClient: sseClient,
             offlineCacheStore: cacheStore,
             themePreferenceStore: themeStore,
+            diagnosticsStore: diagnosticsStore,
+            crashObserver: crashObserver,
+            diagnosticsService: diagnosticsService,
             clientVersion: clientVersion,
             allowLoopbackHTTP: allowLoopbackHTTP
         )

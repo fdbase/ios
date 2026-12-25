@@ -92,6 +92,8 @@ private struct OnboardingContentView: View {
                     if !viewModel.isHardBlocked {
                         pairCodeSection
                     }
+
+                    diagnosticsConsentSection
                 }
                 .padding(.horizontal, ToneTokens.Spacing.space4)
                 .padding(.vertical, ToneTokens.Spacing.space5)
@@ -289,6 +291,46 @@ private struct OnboardingContentView: View {
                     Task { await viewModel.previewPairCode() }
                 }
             }
+        }
+    }
+
+    private var diagnosticsConsentSection: some View {
+        ToneCard {
+            Button {
+                let nextValue = !viewModel.diagnosticsConsentEnabled
+                Task { await viewModel.setDiagnosticsConsentEnabled(nextValue) }
+            } label: {
+                HStack(alignment: .top, spacing: ToneTokens.Spacing.space3) {
+                    Image(systemName: viewModel.diagnosticsConsentEnabled ? "checkmark.square.fill" : "square")
+                        .font(.system(size: ToneTokens.TouchTargets.iconMd, weight: .medium))
+                        .foregroundStyle(
+                            viewModel.diagnosticsConsentEnabled
+                                ? theme.colors.primary.color(for: colorScheme)
+                                : theme.colors.borderControl.color(for: colorScheme)
+                        )
+                        .padding(.top, ToneTokens.Spacing.space0_5)
+
+                    VStack(alignment: .leading, spacing: ToneTokens.Spacing.space1) {
+                        Text("发送匿名崩溃报告与基础遥测（可随时在设置中关闭）")
+                            .toneFont(.sm, weight: .medium)
+                            .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                            .multilineTextAlignment(.leading)
+
+                        Text("仅包含脱敏后的稳定性诊断与匿名版本信息，不包含任何业务数据或账号凭据。")
+                            .toneFont(.xs, weight: .regular)
+                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .multilineTextAlignment(.leading)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: ToneTokens.TouchTargets.iosMinPt, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("发送匿名崩溃报告与基础遥测")
+            .accessibilityValue(viewModel.diagnosticsConsentEnabled ? "已勾选" : "未勾选")
+            .accessibilityIdentifier("onboarding_diagnostics_consent")
         }
     }
 }

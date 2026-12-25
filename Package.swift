@@ -20,6 +20,7 @@ let package = Package(
         .library(name: "FDBSecurity", targets: ["FDBSecurity"]),
         .library(name: "FDBNetworking", targets: ["FDBNetworking"]),
         .library(name: "FDBPersistence", targets: ["FDBPersistence"]),
+        .library(name: "FDBDiagnostics", targets: ["FDBDiagnostics"]),
         .library(name: "FeatureOnboarding", targets: ["FeatureOnboarding"]),
         .library(name: "FeatureHub", targets: ["FeatureHub"]),
         .library(name: "FeatureChat", targets: ["FeatureChat"]),
@@ -55,6 +56,11 @@ let package = Package(
         ),
         .target(
             name: "FDBPersistence",
+            dependencies: ["FDBCore"],
+            swiftSettings: swift6Settings
+        ),
+        .target(
+            name: "FDBDiagnostics",
             dependencies: ["FDBCore"],
             swiftSettings: swift6Settings
         ),
@@ -108,6 +114,7 @@ let package = Package(
                 "FDBSecurity",
                 "FDBNetworking",
                 "FDBPersistence",
+                "FDBDiagnostics",
                 "FeatureOnboarding",
                 "FeatureHub",
                 "FeatureChat",
@@ -147,6 +154,11 @@ let package = Package(
         .testTarget(
             name: "FDBPersistenceTests",
             dependencies: ["FDBPersistence", "FDBCore"],
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
+            name: "FDBDiagnosticsTests",
+            dependencies: ["FDBDiagnostics", "FDBCore"],
             swiftSettings: swift6Settings
         ),
         .testTarget(

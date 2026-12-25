@@ -18,11 +18,26 @@ public final class SettingsViewModel {
     public var feedbackMessage: String?
     public var error: HumanError?
 
+    // Diagnostics & Telemetry preferences (ADR-0009)
+    public var diagnosticsPreferences: DiagnosticsPreferencesSnapshot?
+    public var crashReportingEnabled: Bool = true
+    public var telemetryEnabled: Bool = true
+    public var installIDPreview: String = ""
+
+    // Help & Feedback form state (L0 <= 4 fields)
+    public var feedbackCategory: FeedbackCategory = .bug
+    public var feedbackDescription: String = ""
+    public var feedbackContact: String = ""
+    public var feedbackIncludeDiagnostics: Bool = true
+    public var isSubmittingFeedback: Bool = false
+    public var lastFeedbackTicketCode: String?
+
     private let endpoint: ServerEndpoint
     private let apiClient: any FDBAPIClientProtocol
     private let credentialVault: any CredentialVaultProtocol
     private let offlineCacheStore: any OfflineCacheStoreProtocol
     private let themePreferenceStore: any ThemePreferenceStoreProtocol
+    private let diagnosticsService: (any DiagnosticsServiceProtocol)?
     private let onThemeModeChanged: (@MainActor (ThemeMode) -> Void)?
     private let onServerSwitched: (@MainActor (ServerProfile) -> Void)?
     private let onAddServerRequested: (@MainActor () -> Void)?
@@ -35,6 +50,7 @@ public final class SettingsViewModel {
         credentialVault: any CredentialVaultProtocol,
         offlineCacheStore: any OfflineCacheStoreProtocol,
         themePreferenceStore: any ThemePreferenceStoreProtocol,
+        diagnosticsService: (any DiagnosticsServiceProtocol)? = nil,
         appVersion: String = "0.1.0",
         apiVersion: String = "v1",
         onThemeModeChanged: (@MainActor (ThemeMode) -> Void)? = nil,
@@ -48,6 +64,7 @@ public final class SettingsViewModel {
         self.credentialVault = credentialVault
         self.offlineCacheStore = offlineCacheStore
         self.themePreferenceStore = themePreferenceStore
+        self.diagnosticsService = diagnosticsService
         self.appVersion = appVersion
         self.apiVersion = apiVersion
         self.onThemeModeChanged = onThemeModeChanged
@@ -62,6 +79,9 @@ public final class SettingsViewModel {
         error = nil
 
         themeMode = await themePreferenceStore.loadThemeMode()
+        if let prefs = await diagnosticsService?.loadPreferences() {
+            applyDiagnosticsPreferences(prefs)
+        }
 
         let storedServers = (try? await offlineCacheStore.listServerProfiles()) ?? []
         let active = (try? await offlineCacheStore.getActiveServerProfile())
@@ -167,6 +187,80 @@ public final class SettingsViewModel {
 
     public func clearFeedback() {
         feedbackMessage = nil
+    }
+
+    public func setCrashReportingEnabled(_ enabled: Bool) async {
+        crashReportingEnabled = enabled
+        if let updated = await diagnosticsService?.setCrashReportingEnabled(enabled) {
+            applyDiagnosticsPreferences(updated)
+        }
+    }
+
+    public func setTelemetryEnabled(_ enabled: Bool) async {
+        telemetryEnabled = enabled
+        if let updated = await diagnosticsService?.setTelemetryEnabled(enabled) {
+            applyDiagnosticsPreferences(updated)
+        }
+    }
+
+    public func resetAnonymousInstallID() async {
+        guard let updated = await diagnosticsService?.resetInstallID() else { return }
+        applyDiagnosticsPreferences(updated)
+        feedbackMessage = "已重置匿名标识"
+    }
+
+    public func submitFeedback() async {
+        guard !isSubmittingFeedback else { return }
+        let trimmed = feedbackDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            error = HumanError(
+                title: "请填写问题描述",
+                message: "简要描述您遇到的问题或建议后再提交。",
+                recoveryAction: .fixInput,
+                diagnostic: "empty_feedback_description"
+            )
+            return
+        }
+        guard let diagnosticsService else {
+            error = HumanError(
+                title: "暂无法提交反馈",
+                message: "诊断服务尚未就绪，请稍后重试。",
+                recoveryAction: .retry,
+                diagnostic: "diagnostics_service_missing"
+            )
+            return
+        }
+
+        isSubmittingFeedback = true
+        error = nil
+        let submission = FeedbackSubmission(
+            category: feedbackCategory,
+            description: trimmed,
+            contact: feedbackContact.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? nil
+                : feedbackContact.trimmingCharacters(in: .whitespacesAndNewlines),
+            includeDiagnostics: feedbackIncludeDiagnostics,
+            diagnosticsSummary: feedbackIncludeDiagnostics ? diagnosticSummary : nil
+        )
+
+        do {
+            let receipt = try await diagnosticsService.submitFeedback(submission)
+            isSubmittingFeedback = false
+            lastFeedbackTicketCode = receipt.ticketCode
+            feedbackDescription = ""
+            feedbackMessage = "反馈已收到，工单编号：\(receipt.ticketCode)"
+            error = nil
+        } catch {
+            isSubmittingFeedback = false
+            self.error = HumanError.present(anyError: error)
+        }
+    }
+
+    private func applyDiagnosticsPreferences(_ prefs: DiagnosticsPreferencesSnapshot) {
+        diagnosticsPreferences = prefs
+        crashReportingEnabled = prefs.crashReportingEnabled
+        telemetryEnabled = prefs.telemetryEnabled
+        installIDPreview = String(prefs.installID.prefix(8))
     }
 
     private static func buildDiagnosticSummary(

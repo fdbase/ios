@@ -68,6 +68,8 @@ private struct SettingsContentView: View {
                     workspaceSection
                     appearanceSection
                     sessionsSection
+                    helpFeedbackSection
+                    telemetryControlsSection
                     diagnosticsSection
                     logoutSection
                 }
@@ -253,6 +255,163 @@ private struct SettingsContentView: View {
                 }
             }
         }
+    }
+
+
+    private var helpFeedbackSection: some View {
+        ToneCard {
+            VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
+                Text("帮助与反馈")
+                    .toneFont(.lg, weight: .semibold)
+                    .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+
+                if let ticketCode = viewModel.lastFeedbackTicketCode, !ticketCode.isEmpty {
+                    ToneInlineBanner(
+                        title: "已提交反馈（编号：\(ticketCode)）",
+                        message: "感谢您的反馈，我们会尽快跟进。",
+                        tone: .success
+                    )
+                }
+
+                ToneSegmentedControl(
+                    options: FeedbackCategory.allCases,
+                    selection: $viewModel.feedbackCategory,
+                    title: { $0.displayName }
+                )
+
+                ToneTextField(
+                    label: "问题描述",
+                    placeholder: "请描述您遇到的问题或改进建议",
+                    text: $viewModel.feedbackDescription,
+                    isMultiline: true,
+                    accessibilityIdentifier: "settings_feedback_description"
+                )
+
+                ToneTextField(
+                    label: "联系方式（可选）",
+                    placeholder: "邮箱或企业账号，方便我们回复",
+                    text: $viewModel.feedbackContact,
+                    accessibilityIdentifier: "settings_feedback_contact"
+                )
+
+                Button {
+                    viewModel.feedbackIncludeDiagnostics.toggle()
+                } label: {
+                    HStack(spacing: ToneTokens.Spacing.space2) {
+                        Image(systemName: viewModel.feedbackIncludeDiagnostics ? "checkmark.square.fill" : "square")
+                            .font(.system(size: ToneTokens.TouchTargets.iconMd, weight: .medium))
+                            .foregroundStyle(
+                                viewModel.feedbackIncludeDiagnostics
+                                    ? theme.colors.primary.color(for: colorScheme)
+                                    : theme.colors.borderControl.color(for: colorScheme)
+                            )
+                        Text("附带脱敏后的版本与诊断信息")
+                            .toneFont(.sm, weight: .regular)
+                            .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
+                        Spacer(minLength: 0)
+                    }
+                    .frame(minHeight: ToneTokens.TouchTargets.iosMinPt)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("附带脱敏后的版本与诊断信息")
+
+                ToneButton(
+                    "提交反馈",
+                    variant: .primary,
+                    isLoading: viewModel.isSubmittingFeedback,
+                    fullWidth: true,
+                    accessibilityIdentifier: "settings_feedback_submit_btn"
+                ) {
+                    Task { await viewModel.submitFeedback() }
+                }
+            }
+        }
+    }
+
+    private var telemetryControlsSection: some View {
+        ToneCard {
+            VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
+                Text("诊断与遥测")
+                    .toneFont(.lg, weight: .semibold)
+                    .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+
+                telemetryToggleRow(
+                    title: "崩溃报告",
+                    subtitle: "异常退出时在本地保存脱敏报告，供您确认后发送。",
+                    isOn: viewModel.crashReportingEnabled,
+                    identifier: "settings_crash_reporting_toggle"
+                ) { next in
+                    Task { await viewModel.setCrashReportingEnabled(next) }
+                }
+
+                ToneDivider(subtle: true)
+
+                telemetryToggleRow(
+                    title: "匿名遥测",
+                    subtitle: "每 24 小时最多发送一次匿名版本与系统信息，离线时自动跳过。",
+                    isOn: viewModel.telemetryEnabled,
+                    identifier: "settings_telemetry_toggle"
+                ) { next in
+                    Task { await viewModel.setTelemetryEnabled(next) }
+                }
+
+                ToneDivider(subtle: true)
+
+                HStack(spacing: ToneTokens.Spacing.space2) {
+                    VStack(alignment: .leading, spacing: ToneTokens.Spacing.space0_5) {
+                        Text("匿名标识")
+                            .toneFont(.sm, weight: .medium)
+                            .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                        if !viewModel.installIDPreview.isEmpty {
+                            Text("当前前缀：\(viewModel.installIDPreview)")
+                                .toneFont(.xs, weight: .regular, monospacedDigits: true)
+                                .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                        }
+                    }
+                    Spacer()
+                    ToneButton(
+                        "重置匿名 ID",
+                        variant: .secondary,
+                        accessibilityIdentifier: "settings_reset_install_id_btn"
+                    ) {
+                        Task { await viewModel.resetAnonymousInstallID() }
+                    }
+                }
+            }
+        }
+    }
+
+    private func telemetryToggleRow(
+        title: String,
+        subtitle: String,
+        isOn: Bool,
+        identifier: String,
+        onToggle: @escaping (Bool) -> Void
+    ) -> some View {
+        Button {
+            onToggle(!isOn)
+        } label: {
+            HStack(alignment: .center, spacing: ToneTokens.Spacing.space3) {
+                VStack(alignment: .leading, spacing: ToneTokens.Spacing.space0_5) {
+                    Text(title)
+                        .toneFont(.sm, weight: .semibold)
+                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                    Text(subtitle)
+                        .toneFont(.xs, weight: .regular)
+                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                        .multilineTextAlignment(.leading)
+                }
+                Spacer(minLength: ToneTokens.Spacing.space2)
+                ToneBadge(isOn ? "已开启" : "已关闭", tone: isOn ? .success : .neutral)
+            }
+            .frame(minHeight: ToneTokens.TouchTargets.iosMinPt)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(isOn ? "已开启" : "已关闭")
+        .accessibilityIdentifier(identifier)
     }
 
     private var diagnosticsSection: some View {

@@ -1,4 +1,5 @@
 import FDBCore
+import FDBDiagnostics
 import FDBNetworking
 import FDBPersistence
 import FDBSecurity
@@ -52,6 +53,9 @@ public final class FDBAppShellRouter {
     public var brandConfig: BrandConfig?
     public var themeMode: ThemeMode = .system
     public var pendingApprovalsCount: Int = 0
+    public var pendingCrashReport: PendingCrashReport?
+    public var isSendingCrashReport: Bool = false
+    public var crashRecoveryError: HumanError?
 
     public init(activeDeepLink: FDBDeepLink? = nil) {
         self.activeDeepLink = activeDeepLink
@@ -88,7 +92,39 @@ public final class FDBAppShellRouter {
             brandConfig = nil
         }
 
+        let pendingCrashes = await container.diagnosticsService.listPendingCrashes()
+        pendingCrashReport = pendingCrashes.first
         isRestoringSession = false
+
+        let diagnostics = container.diagnosticsService
+        let version = container.clientVersion
+        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        Task {
+            _ = await diagnostics.sendTelemetryIfDue(appVersion: version, osVersion: osVersion)
+        }
+    }
+
+    public func sendPendingCrash(userNote: String?, using container: AppContainer) async {
+        guard let report = pendingCrashReport, !isSendingCrashReport else { return }
+        isSendingCrashReport = true
+        crashRecoveryError = nil
+        do {
+            try await container.diagnosticsService.sendPendingCrash(id: report.id, userNote: userNote)
+            isSendingCrashReport = false
+            let remaining = await container.diagnosticsService.listPendingCrashes()
+            pendingCrashReport = remaining.first
+        } catch {
+            isSendingCrashReport = false
+            crashRecoveryError = HumanError.present(anyError: error)
+        }
+    }
+
+    public func discardPendingCrash(using container: AppContainer) async {
+        guard let report = pendingCrashReport else { return }
+        await container.diagnosticsService.discardPendingCrash(id: report.id)
+        crashRecoveryError = nil
+        let remaining = await container.diagnosticsService.listPendingCrashes()
+        pendingCrashReport = remaining.first
     }
 
     public func handleAuthenticated(_ profile: ServerProfile) {
@@ -332,6 +368,7 @@ public struct FDBAppRootView: View {
                 offlineCacheStore: resolvedContainer.offlineCacheStore,
                 oidcLauncher: resolvedContainer.oidcAuthenticator,
                 spkiPinRegistrar: resolvedContainer.spkiPinningDelegate,
+                diagnosticsService: resolvedContainer.diagnosticsService,
                 clientVersion: resolvedContainer.clientVersion,
                 allowLoopbackHTTP: resolvedContainer.allowLoopbackHTTP,
                 deviceName: resolvedContainer.deviceName,
@@ -366,6 +403,29 @@ public struct FDBAppRootView: View {
                 Task {
                     await router.handleScenePhase(isActive: newPhase == .active, using: container)
                 }
+            }
+            .sheet(
+                item: Binding(
+                    get: { router.pendingCrashReport },
+                    set: { next in
+                        if next == nil {
+                            Task { await router.discardPendingCrash(using: container) }
+                        }
+                    }
+                )
+            ) { report in
+                CrashRecoverySheet(
+                    report: report,
+                    isSending: router.isSendingCrashReport,
+                    error: router.crashRecoveryError,
+                    onSend: { note in
+                        Task { await router.sendPendingCrash(userNote: note, using: container) }
+                    },
+                    onDiscard: {
+                        Task { await router.discardPendingCrash(using: container) }
+                    }
+                )
+                .presentationDetents([.medium, .large])
             }
     }
 
@@ -513,6 +573,7 @@ private struct AuthenticatedShellView: View {
                 credentialVault: container.credentialVault,
                 offlineCacheStore: container.offlineCacheStore,
                 themePreferenceStore: container.themePreferenceStore,
+                diagnosticsService: container.diagnosticsService,
                 appVersion: container.clientVersion,
                 onThemeModeChanged: { mode in
                     router.themeMode = mode
@@ -634,5 +695,77 @@ private struct ChatHostView: View {
             viewModel: viewModel,
             onNavigateBack: onNavigateBack
         )
+    }
+}
+
+
+private struct CrashRecoverySheet: View {
+    @Environment(\.toneTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    let report: PendingCrashReport
+    let isSending: Bool
+    let error: HumanError?
+    let onSend: (String?) -> Void
+    let onDiscard: () -> Void
+
+    @State private var userNote: String = ""
+
+    var body: some View {
+        ToneSheet(title: "上次意外退出，帮我们修复它", onClose: onDiscard) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
+                    Text("应用已自动移除所有凭据、令牌与个人路径信息。您可以补充当时正在执行的操作，或展开预览完整脱敏报告。")
+                        .toneFont(.caption, weight: .regular)
+                        .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
+
+                    if let error {
+                        ToneHumanErrorView(error: error)
+                    }
+
+                    ToneTextField(
+                        label: "补充说明（可选）",
+                        placeholder: "例如：打开审批详情时意外退出",
+                        text: $userNote,
+                        isMultiline: true,
+                        accessibilityIdentifier: "crash_recovery_note"
+                    )
+
+                    ToneL2Disclosure(
+                        title: "预览脱敏诊断报告",
+                        copyPayload: report.redactedPayloadJSON,
+                        copyLabel: "复制脱敏报告"
+                    ) {
+                        Text(report.redactedPayloadJSON)
+                            .toneFont(.code, weight: .regular)
+                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    VStack(spacing: ToneTokens.Spacing.space2) {
+                        ToneButton(
+                            "发送报告",
+                            variant: .primary,
+                            isLoading: isSending,
+                            fullWidth: true,
+                            accessibilityIdentifier: "crash_recovery_send_btn"
+                        ) {
+                            onSend(userNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : userNote)
+                        }
+
+                        ToneButton(
+                            "忽略",
+                            variant: .secondary,
+                            isDisabled: isSending,
+                            fullWidth: true,
+                            accessibilityIdentifier: "crash_recovery_discard_btn"
+                        ) {
+                            onDiscard()
+                        }
+                    }
+                }
+            }
+        }
     }
 }
