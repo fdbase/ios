@@ -359,6 +359,7 @@ public struct OntologyActionExecuteResponse: Sendable, Codable, Equatable, Hasha
 /// Calm L0 execution outcome surfaced after dispatching a Tone IR action or form submission.
 public enum ToneIRActionOutcome: Sendable, Equatable, Hashable {
     case succeeded(message: String)
+    case loadedDocument(document: ToneIRDocument, message: String)
     case pendingApproval(approvalID: String?, message: String)
     case failed(error: HumanError)
 }

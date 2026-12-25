@@ -228,15 +228,41 @@ public struct ToneIRActionDispatcher: Sendable {
             )
         }
 
+        let lowerSubpath = validatedRoute.subpath.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let explicitMethod = params["method"]?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let isMobileReadOnly = lowerSubpath == "mobile" || lowerSubpath.hasPrefix("mobile/")
+        let useGET = isMobileReadOnly || explicitMethod == "GET"
+
+        var queryItems = validatedRoute.queryParams.map { URLQueryItem(name: $0.name, value: $0.value) }
         let bodyData: Data?
-        if params.isEmpty {
-            bodyData = Data("{}".utf8)
+        let idempotencyKey: String?
+
+        if useGET {
+            for key in params.keys.sorted() {
+                if key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "method" {
+                    continue
+                }
+                guard let rawValue = params[key] else { continue }
+                let trimmedVal = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedVal.isEmpty else { continue }
+                queryItems.append(URLQueryItem(name: key, value: trimmedVal))
+            }
+            bodyData = nil
+            idempotencyKey = nil
         } else {
             var jsonBody: [String: AnyJSONValue] = [:]
             for (k, v) in params {
+                if k.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "method" {
+                    continue
+                }
                 jsonBody[k] = .string(v)
             }
-            bodyData = try? JSONEncoder().encode(jsonBody)
+            if jsonBody.isEmpty {
+                bodyData = Data("{}".utf8)
+            } else {
+                bodyData = try? JSONEncoder().encode(jsonBody)
+            }
+            idempotencyKey = UUID().uuidString
         }
 
         do {
@@ -244,14 +270,34 @@ public struct ToneIRActionDispatcher: Sendable {
                 endpoint: endpoint,
                 slug: validatedRoute.slug,
                 path: validatedRoute.subpath,
-                method: "POST",
-                queryItems: validatedRoute.queryParams.map { URLQueryItem(name: $0.name, value: $0.value) },
+                method: useGET ? "GET" : "POST",
+                queryItems: queryItems,
                 bodyData: bodyData,
-                idempotencyKey: UUID().uuidString,
+                idempotencyKey: idempotencyKey,
                 extraHeaders: [:]
             )
 
             if let responseObj = Self.decodeJSONObject(data) {
+                if useGET && Self.isToneIRDocumentPayload(responseObj) {
+                    switch DefaultToneIRValidator.shared.parseAndValidate(data) {
+                    case let .valid(doc, _, _):
+                        let message = locale == .zh ? "视图已更新。" : "View updated."
+                        return .loadedDocument(document: doc, message: message)
+                    case let .invalid(issues):
+                        let diag = issues.map { "\($0.code) @ \($0.path)" }.joined(separator: "; ")
+                        return .failed(
+                            error: HumanError(
+                                title: locale == .zh ? "视图内容未通过安全校验" : "View failed security validation",
+                                message: locale == .zh
+                                    ? "返回的扩展视图存在不安全内容，已自动拦截。"
+                                    : "The returned extension view did not pass mobile security checks.",
+                                recoveryAction: .dismiss,
+                                diagnostic: diag.isEmpty ? "tone_ir_validation_failed" : diag
+                            )
+                        )
+                    }
+                }
+
                 let status = responseObj["status"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
                 let requiresApproval = responseObj["requires_approval"]?.boolValue ?? false
                 let approvalID = responseObj["approval_id"]?.displayString
@@ -272,6 +318,14 @@ public struct ToneIRActionDispatcher: Sendable {
         } catch {
             return .failed(error: HumanError.present(anyError: error, locale: locale))
         }
+    }
+
+    private static func isToneIRDocumentPayload(_ object: [String: AnyJSONValue]) -> Bool {
+        if let schemaVersion = object["schema_version"]?.stringValue,
+           !schemaVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return object["root"] != nil || object["blocks"] != nil
     }
 
     private static func resolveSpaceSlug(params: [String: String], defaultSpaceSlug: String?) -> String {
@@ -331,6 +385,7 @@ public final class ToneIRActionSession {
         defaultSpaceSlug: String? = nil,
         expectedExtensionID: String? = nil,
         onOpenDeepLink: (@MainActor (String) -> Void)? = nil,
+        onDocumentUpdated: (@MainActor (ToneIRDocument) -> Void)? = nil,
         onActionSucceeded: (@MainActor () async -> Void)? = nil,
         onPendingApprovalCreated: (@MainActor (String?) -> Void)? = nil,
         onSessionExpired: (@MainActor () -> Void)? = nil
@@ -353,6 +408,7 @@ public final class ToneIRActionSession {
         )
         await finish(
             result: result,
+            onDocumentUpdated: onDocumentUpdated,
             onActionSucceeded: onActionSucceeded,
             onPendingApprovalCreated: onPendingApprovalCreated,
             onSessionExpired: onSessionExpired
@@ -367,6 +423,7 @@ public final class ToneIRActionSession {
         values: [String: String],
         defaultSpaceSlug: String? = nil,
         expectedExtensionID: String? = nil,
+        onDocumentUpdated: (@MainActor (ToneIRDocument) -> Void)? = nil,
         onActionSucceeded: (@MainActor () async -> Void)? = nil,
         onPendingApprovalCreated: (@MainActor (String?) -> Void)? = nil,
         onSessionExpired: (@MainActor () -> Void)? = nil
@@ -384,6 +441,7 @@ public final class ToneIRActionSession {
         )
         await finish(
             result: result,
+            onDocumentUpdated: onDocumentUpdated,
             onActionSucceeded: onActionSucceeded,
             onPendingApprovalCreated: onPendingApprovalCreated,
             onSessionExpired: onSessionExpired
@@ -399,6 +457,7 @@ public final class ToneIRActionSession {
         note: String?,
         defaultSpaceSlug: String? = nil,
         expectedExtensionID: String? = nil,
+        onDocumentUpdated: (@MainActor (ToneIRDocument) -> Void)? = nil,
         onActionSucceeded: (@MainActor () async -> Void)? = nil,
         onPendingApprovalCreated: (@MainActor (String?) -> Void)? = nil,
         onSessionExpired: (@MainActor () -> Void)? = nil
@@ -417,6 +476,7 @@ public final class ToneIRActionSession {
         )
         await finish(
             result: result,
+            onDocumentUpdated: onDocumentUpdated,
             onActionSucceeded: onActionSucceeded,
             onPendingApprovalCreated: onPendingApprovalCreated,
             onSessionExpired: onSessionExpired
@@ -432,6 +492,7 @@ public final class ToneIRActionSession {
         onFilterChange: (@MainActor (_ blockID: String, _ activeFilters: [String: String]) -> Void)? = nil,
         onOpenDeepLink: (@MainActor (String) -> Void)? = nil,
         onOpenExternalURL: (@MainActor (String) -> Void)? = nil,
+        onDocumentUpdated: (@MainActor (ToneIRDocument) -> Void)? = nil,
         onActionSucceeded: (@MainActor () async -> Void)? = nil,
         onPendingApprovalCreated: (@MainActor (String?) -> Void)? = nil,
         onSessionExpired: (@MainActor () -> Void)? = nil
@@ -446,6 +507,7 @@ public final class ToneIRActionSession {
                         defaultSpaceSlug: defaultSpaceSlug(),
                         expectedExtensionID: expectedExtensionID,
                         onOpenDeepLink: onOpenDeepLink,
+                        onDocumentUpdated: onDocumentUpdated,
                         onActionSucceeded: onActionSucceeded,
                         onPendingApprovalCreated: onPendingApprovalCreated,
                         onSessionExpired: onSessionExpired
@@ -462,6 +524,7 @@ public final class ToneIRActionSession {
                         note: note,
                         defaultSpaceSlug: defaultSpaceSlug(),
                         expectedExtensionID: expectedExtensionID,
+                        onDocumentUpdated: onDocumentUpdated,
                         onActionSucceeded: onActionSucceeded,
                         onPendingApprovalCreated: onPendingApprovalCreated,
                         onSessionExpired: onSessionExpired
@@ -478,6 +541,7 @@ public final class ToneIRActionSession {
                         note: note,
                         defaultSpaceSlug: defaultSpaceSlug(),
                         expectedExtensionID: expectedExtensionID,
+                        onDocumentUpdated: onDocumentUpdated,
                         onActionSucceeded: onActionSucceeded,
                         onPendingApprovalCreated: onPendingApprovalCreated,
                         onSessionExpired: onSessionExpired
@@ -501,6 +565,7 @@ public final class ToneIRActionSession {
                         values: values,
                         defaultSpaceSlug: defaultSpaceSlug(),
                         expectedExtensionID: expectedExtensionID,
+                        onDocumentUpdated: onDocumentUpdated,
                         onActionSucceeded: onActionSucceeded,
                         onPendingApprovalCreated: onPendingApprovalCreated,
                         onSessionExpired: onSessionExpired
@@ -527,6 +592,7 @@ public final class ToneIRActionSession {
 
     private func finish(
         result: ToneIRActionOutcome,
+        onDocumentUpdated: (@MainActor (ToneIRDocument) -> Void)?,
         onActionSucceeded: (@MainActor () async -> Void)?,
         onPendingApprovalCreated: (@MainActor (String?) -> Void)?,
         onSessionExpired: (@MainActor () -> Void)?
@@ -536,6 +602,8 @@ public final class ToneIRActionSession {
         switch result {
         case .succeeded:
             await onActionSucceeded?()
+        case let .loadedDocument(document, _):
+            onDocumentUpdated?(document)
         case let .pendingApproval(approvalID, _):
             onPendingApprovalCreated?(approvalID)
         case let .failed(error):
@@ -584,6 +652,15 @@ public struct ToneIRActionFeedbackBanner: View {
             case let .succeeded(message):
                 ToneInlineBanner(
                     title: "操作已完成",
+                    message: message,
+                    tone: .success,
+                    actionTitle: onDismiss == nil ? nil : "知道了",
+                    action: onDismiss
+                )
+
+            case let .loadedDocument(_, message):
+                ToneInlineBanner(
+                    title: "视图已更新",
                     message: message,
                     tone: .success,
                     actionTitle: onDismiss == nil ? nil : "知道了",

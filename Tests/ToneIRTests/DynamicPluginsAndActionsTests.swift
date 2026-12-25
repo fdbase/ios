@@ -13,7 +13,7 @@ private actor MockToneIRAPIClient: FDBAPIClientProtocol {
     var ontologyCalls: [(spaceSlug: String, namespace: String, actionType: String, request: OntologyActionExecuteRequest)] = []
 
     var extensionRouteResponse: Result<Data, any Error> = .success(Data(#"{"status":"ok"}"#.utf8))
-    var extensionRouteCalls: [(slug: String, path: String, method: String, body: Data?, idempotencyKey: String?)] = []
+    var extensionRouteCalls: [(slug: String, path: String, method: String, queryItems: [URLQueryItem], body: Data?, idempotencyKey: String?)] = []
 
     var decidedApprovals: [(approvalID: String, decision: ApprovalDecision)] = []
 
@@ -114,7 +114,7 @@ private actor MockToneIRAPIClient: FDBAPIClientProtocol {
         idempotencyKey: String?,
         extraHeaders: [String: String]
     ) async throws -> Data {
-        extensionRouteCalls.append((slug, path, method, bodyData, idempotencyKey))
+        extensionRouteCalls.append((slug, path, method, queryItems, bodyData, idempotencyKey))
         return try extensionRouteResponse.get()
     }
 }
@@ -407,11 +407,11 @@ struct DynamicPluginsAndActionsTests {
         #expect(ontologyCalls[0].actionType == "reschedule_work_item_cycle")
         #expect(ontologyCalls[0].request.parameters["cycle_id"] == .string("sprint-12"))
 
-        // 2. Controlled relative extension route /api/v1/ext/routes/<slug>/...
+        // 2. Non-mobile write route /api/v1/ext/routes/<slug>/boards/sync keeps POST + JSON body + Idempotency-Key
         await api.setExtensionRouteResponse(.success(Data(#"{"status":"ok","message":"已同步最新项目状态"}"#.utf8)))
         let routeOutcome = await session.submitForm(
             blockID: "form_sync",
-            actionURI: "/api/v1/ext/routes/ext-pm/mobile/sync",
+            actionURI: "/api/v1/ext/routes/ext-pm/boards/sync",
             values: ["fld_project": "apollo"],
             expectedExtensionID: "ext-pm"
         )
@@ -419,8 +419,9 @@ struct DynamicPluginsAndActionsTests {
         let routeCalls = await api.extensionRouteCalls
         #expect(routeCalls.count == 1)
         #expect(routeCalls[0].slug == "ext-pm")
-        #expect(routeCalls[0].path == "mobile/sync")
+        #expect(routeCalls[0].path == "boards/sync")
         #expect(routeCalls[0].method == "POST")
+        #expect(routeCalls[0].body != nil)
         #expect(routeCalls[0].idempotencyKey != nil)
 
         // 3. Cross-plugin action route MUST be blocked without issuing HTTP call
@@ -452,5 +453,123 @@ struct DynamicPluginsAndActionsTests {
         #expect(approvals[0].approvalID == "apv_direct_9")
         #expect(approvals[0].decision.decision == .approve)
         #expect(approvals[0].decision.note == "确认无误")
+    }
+
+    @MainActor
+    @Test("Read-only /mobile/* routes and explicit method=GET use GET + Query and update DynamicToneIRSlotController in-place without stale overwrite")
+    func mobileReadOnlyRoutesUseGETAndUpdateDynamicSlotInPlace() async {
+        let api = MockToneIRAPIClient()
+        let summaryPath = "/api/v1/ext/routes/ext-pm/mobile/summary"
+        let summaryJSON = """
+        {
+          "schema_version": "tone.blocks/v1",
+          "title": "项目概览",
+          "blocks": [
+            { "id": "m_sum", "type": "MetricStrip", "items": [{ "label": "活跃项目", "value": "4" }] }
+          ]
+        }
+        """
+        await api.setToneIRResponse(.success(Data(summaryJSON.utf8)), for: summaryPath)
+
+        let slot = UIManifestSlot(
+            id: "pm-workspace",
+            slot: "nav.workspace",
+            extensionID: "ext-pm",
+            title: "PM",
+            titleZh: "项目管理",
+            renderTier: "l2_iframe",
+            entryURL: "/apps/ext-pm/index.html",
+            meta: UIManifestSlotMeta(
+                platforms: ["web", "desktop"],
+                mobileFallback: MobileFallbackPolicy(mode: .summaryCard),
+                toneIREndpoint: summaryPath
+            )
+        )
+        let controller = DynamicToneIRSlotController(
+            slot: slot,
+            endpointPath: summaryPath,
+            endpoint: endpoint,
+            apiClient: api
+        )
+
+        // Initial load fetches /mobile/summary
+        await controller.load()
+        #expect(controller.state.loadedDocument?.title == "项目概览")
+        #expect(await api.requestedToneIRPaths == [summaryPath])
+
+        // 1. Triggering /mobile/milestones button MUST send GET with merged query items (no body, no Idempotency-Key)
+        //    and replace the loaded document in-place without re-fetching /mobile/summary.
+        let milestonesJSON = """
+        {
+          "schema_version": "tone.blocks/v1",
+          "title": "里程碑时间轴",
+          "root": {
+            "id": "ext_pm_mobile_milestones",
+            "type": "AppPage",
+            "title": "里程碑时间轴",
+            "children": [
+              { "id": "ms_kpi", "type": "MetricStrip", "items": [{ "label": "里程碑总数", "value": "3" }] }
+            ]
+          }
+        }
+        """
+        await api.setExtensionRouteResponse(.success(Data(milestonesJSON.utf8)))
+
+        let milestonesOutcome = await controller.triggerAction(
+            actionURI: "/api/v1/ext/routes/ext-pm/mobile/milestones?board_id=b-1",
+            params: ["space_slug": "engineering", "empty": "   ", "method": "POST"]
+        )
+        if case let .loadedDocument(doc, _) = milestonesOutcome {
+            #expect(doc.title == "里程碑时间轴")
+        } else {
+            Issue.record("Expected .loadedDocument for GET /mobile/milestones, got \(String(describing: milestonesOutcome))")
+        }
+
+        // Loaded document is updated in-place and /mobile/summary was NOT re-fetched
+        #expect(controller.state.loadedDocument?.title == "里程碑时间轴")
+        #expect(await api.requestedToneIRPaths == [summaryPath])
+
+        let calls = await api.extensionRouteCalls
+        #expect(calls.count == 1)
+        #expect(calls[0].slug == "ext-pm")
+        #expect(calls[0].path == "mobile/milestones")
+        #expect(calls[0].method == "GET")
+        #expect(calls[0].body == nil)
+        #expect(calls[0].idempotencyKey == nil)
+        #expect(calls[0].queryItems == [
+            URLQueryItem(name: "board_id", value: "b-1"),
+            URLQueryItem(name: "space_slug", value: "engineering"),
+        ])
+
+        // 2. GET returning XSS-tainted tone.blocks/v1 MUST fail-closed and preserve existing valid document
+        let badDocJSON = """
+        {
+          "schema_version": "tone.blocks/v1",
+          "title": "<script>evil()</script>",
+          "blocks": [{ "id": "bad", "type": "MetricStrip" }]
+        }
+        """
+        await api.setExtensionRouteResponse(.success(Data(badDocJSON.utf8)))
+        let xssOutcome = await controller.triggerAction(
+            actionURI: "/api/v1/ext/routes/ext-pm/mobile/summary"
+        )
+        if case .failed = xssOutcome {
+            // Expected fail-closed rejection
+        } else {
+            Issue.record("Expected XSS GET response to fail-closed, got \(String(describing: xssOutcome))")
+        }
+        #expect(controller.state.loadedDocument?.title == "里程碑时间轴")
+
+        // 3. Explicit params["method"] == "GET" on non-mobile route also uses GET without body
+        await api.setExtensionRouteResponse(.success(Data(#"{"status":"ok","message":"已刷新"}"#.utf8)))
+        let explicitGetOutcome = await controller.triggerAction(
+            actionURI: "/api/v1/ext/routes/ext-pm/boards/overview",
+            params: ["method": "GET", "filter": "active"]
+        )
+        #expect(explicitGetOutcome == .succeeded(message: "已刷新"))
+        let allCalls = await api.extensionRouteCalls
+        #expect(allCalls.last?.method == "GET")
+        #expect(allCalls.last?.body == nil)
+        #expect(allCalls.last?.queryItems == [URLQueryItem(name: "filter", value: "active")])
     }
 }

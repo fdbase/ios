@@ -186,6 +186,33 @@ public final class DynamicToneIRSlotController {
             },
             onOpenDeepLink: onOpenDeepLink,
             onOpenExternalURL: onOpenExternalURL,
+            onDocumentUpdated: { [weak self] updatedDocument in
+                self?.state = .loaded(document: updatedDocument, isRefreshing: false)
+            },
+            onActionSucceeded: { [weak self] in
+                await self?.load()
+            },
+            onPendingApprovalCreated: onPendingApprovalCreated,
+            onSessionExpired: onSessionExpired
+        )
+    }
+
+    /// Directly dispatches an interactive action on this dynamic slot (used by UI callbacks and tests),
+    /// applying validated `tone.blocks/v1` GET documents in-place without re-fetching stale summaries.
+    @discardableResult
+    public func triggerAction(
+        actionURI: String,
+        params: [String: String] = [:]
+    ) async -> ToneIRActionOutcome? {
+        await actionSession.runAction(
+            actionURI: actionURI,
+            params: params,
+            defaultSpaceSlug: defaultSpaceSlugProvider(),
+            expectedExtensionID: slot.extensionID,
+            onOpenDeepLink: onOpenDeepLink,
+            onDocumentUpdated: { [weak self] updatedDocument in
+                self?.state = .loaded(document: updatedDocument, isRefreshing: false)
+            },
             onActionSucceeded: { [weak self] in
                 await self?.load()
             },
