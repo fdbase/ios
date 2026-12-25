@@ -91,6 +91,9 @@ public actor VoiceCaptureEngine {
 
     private var stateMachine = CaptureSessionStateMachine()
     private var vad: LightweightVAD
+    /// Monotonic generation token incremented on every new capture start or abort,
+    /// eliminating actor-reentrancy races across `await` suspension points.
+    private var captureGeneration: UInt64 = 0
 
     private var activeEndpoint: ServerEndpoint?
     private var activeSpaceID: String?
@@ -164,14 +167,25 @@ public actor VoiceCaptureEngine {
 
         let nowMs = nowEpochMs()
         let audioConfig = AudioSessionConfiguration.from(config)
+        captureGeneration &+= 1
+        let startGeneration = captureGeneration
 
         do {
             let route = try await sessionConfigurator.configureAndActivate(audioConfig)
+            guard captureGeneration == startGeneration else {
+                try? await sessionConfigurator.deactivate()
+                return await snapshot()
+            }
             let caps = try await audioInput.startCapture(
                 sampleRate: config.sampleRate,
                 enableVoiceProcessing: config.enableVoiceProcessingIO,
                 mode: config.sessionMode
             )
+            guard captureGeneration == startGeneration else {
+                await audioInput.stopCapture()
+                try? await sessionConfigurator.deactivate()
+                return await snapshot()
+            }
 
             if stateMachine.state == .error {
                 try stateMachine.transition(to: .idle, reason: "reset_before_start", timestampMs: nowMs)
@@ -209,6 +223,7 @@ public actor VoiceCaptureEngine {
             if let endpoint {
                 let createReq = makeCreateSessionRequest(startedAtISO: startedISO)
                 if let remote = try? await syncClient.createCaptureSession(endpoint: endpoint, request: createReq),
+                   captureGeneration == startGeneration,
                    !remote.id.isEmpty {
                     remoteSessionID = remote.id
                 }
@@ -216,6 +231,9 @@ public actor VoiceCaptureEngine {
 
             return await snapshot()
         } catch {
+            guard captureGeneration == startGeneration else {
+                return await snapshot()
+            }
             let human = HumanError.present(anyError: error)
             lastError = human
             _ = try? stateMachine.transition(to: .error, reason: "start_failed", timestampMs: nowMs)
@@ -409,13 +427,34 @@ public actor VoiceCaptureEngine {
         }
 
         let nowMs = nowEpochMs()
+        let finalizeGeneration = captureGeneration
         try stateMachine.transition(to: .finalizing, reason: "user_finalized", timestampMs: nowMs)
 
         await audioInput.stopCapture()
+        guard captureGeneration == finalizeGeneration else {
+            return VoiceCaptureFinalizeResult(
+                localSessionID: "cap-aborted",
+                remoteSession: nil,
+                sealedSegments: [],
+                sessionAudioFingerprint: AudioFingerprint.zeroFingerprint,
+                queueFlushSummary: nil,
+                remainingPendingUploads: await uploadQueue.pendingCount()
+            )
+        }
         isVoiceDetected = false
 
         // Seal final tail buffer if non-empty.
         _ = try await sealCurrentSegment(reason: "session_finalizing")
+        guard captureGeneration == finalizeGeneration else {
+            return VoiceCaptureFinalizeResult(
+                localSessionID: "cap-aborted",
+                remoteSession: nil,
+                sealedSegments: [],
+                sessionAudioFingerprint: AudioFingerprint.zeroFingerprint,
+                queueFlushSummary: nil,
+                remainingPendingUploads: await uploadQueue.pendingCount()
+            )
+        }
 
         let finishedLocalID = localSessionID ?? "cap-unknown"
         let sessionFingerprint = computeSessionFingerprint()
@@ -447,7 +486,9 @@ public actor VoiceCaptureEngine {
         }
 
         try? await sessionConfigurator.deactivate()
-        try stateMachine.transition(to: .idle, reason: "finalized", timestampMs: nowEpochMs())
+        if captureGeneration == finalizeGeneration {
+            try stateMachine.transition(to: .idle, reason: "finalized", timestampMs: nowEpochMs())
+        }
 
         let resultSegments = sealedSegments
         let remainingPending = await uploadQueue.pendingCount()
@@ -469,6 +510,50 @@ public actor VoiceCaptureEngine {
         request: PromoteMeetingRequest
     ) async throws -> PromotedMeetingDTO {
         try await syncClient.promoteMeeting(endpoint: endpoint, meetingID: meetingID, request: request)
+    }
+
+    /// Returns the `serverID` currently associated with an active capture session, if any.
+    public func activeServerID() -> String? {
+        activeEndpoint?.serverID
+    }
+
+    /// Immediately aborts any active capture session, invalidates any suspended actor operations
+    /// via `captureGeneration` BEFORE awaiting hardware teardown, resets to `.idle`, discards
+    /// buffered tail audio without sealing or writing to disk, and stops microphone input.
+    public func abortCapture(reason: String = "aborted") async {
+        _ = reason
+        captureGeneration &+= 1
+        stateMachine.reset()
+        activeSamplesBuffer = []
+        activeSegmentStartMs = 0
+        activeSegmentSpeechFrames = 0
+        activeSegmentTotalFrames = 0
+        totalCapturedSamples = 0
+        nextSeqNo = 1
+        sealedSegments = []
+        sessionEnergyEnvelopeSamples = []
+        activeEndpoint = nil
+        activeSpaceID = nil
+        activeSpaceSlug = nil
+        activeTitle = nil
+        localSessionID = nil
+        remoteSessionID = nil
+        sessionStartedAtISO = nil
+        isVoiceDetected = false
+        lastError = nil
+        vad.reset()
+
+        await audioInput.stopCapture()
+        try? await sessionConfigurator.deactivate()
+    }
+
+    /// Aborts any active capture first (invalidating generation & resetting to `.idle` before
+    /// any suspension point so reentrant `sealCurrentSegment`/`startSession` cannot recreate files)
+    /// and then physically wipes queued manifests and WAV files.
+    public func abortAndPurgeStorage(reason: String = "logout") async {
+        await abortCapture(reason: reason)
+        await uploadQueue.purgeAllAndRemoveManifest()
+        await segmentStore.purgeAllFiles()
     }
 
     // MARK: - Observability & Snapshots
@@ -507,6 +592,8 @@ public actor VoiceCaptureEngine {
             return nil
         }
 
+        let sealGeneration = captureGeneration
+        let targetRemoteID = remoteSessionID
         let samplesToSeal = activeSamplesBuffer
         activeSamplesBuffer = []
 
@@ -533,8 +620,23 @@ public actor VoiceCaptureEngine {
             route: currentRoute,
             speechRatio: speechRatio
         )
+        guard captureGeneration == sealGeneration else {
+            await segmentStore.removeSegmentFile(for: persisted)
+            if stateMachine.state == .idle {
+                await segmentStore.purgeAllFiles()
+            }
+            return nil
+        }
+        try await uploadQueue.enqueue(persisted, remoteSessionID: targetRemoteID)
+        guard captureGeneration == sealGeneration else {
+            await uploadQueue.purgeAllAndRemoveManifest()
+            await segmentStore.removeSegmentFile(for: persisted)
+            if stateMachine.state == .idle {
+                await segmentStore.purgeAllFiles()
+            }
+            return nil
+        }
         sealedSegments.append(persisted)
-        try await uploadQueue.enqueue(persisted, remoteSessionID: remoteSessionID)
         return persisted
     }
 

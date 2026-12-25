@@ -72,6 +72,8 @@ public final class AppContainer {
     public let diagnosticsService: any DiagnosticsServiceProtocol
     public let captureSyncClient: any CaptureSessionSyncClientProtocol
     public let voiceCaptureEngine: VoiceCaptureEngine
+    public let voiceCaptureBaseDirectory: URL
+    private var voiceCaptureEnginesByServer: [String: VoiceCaptureEngine] = [:]
     public let clientVersion: String
     public let allowLoopbackHTTP: Bool
     public let deviceName: String
@@ -92,6 +94,7 @@ public final class AppContainer {
         diagnosticsService: (any DiagnosticsServiceProtocol)? = nil,
         captureSyncClient: (any CaptureSessionSyncClientProtocol)? = nil,
         voiceCaptureEngine: VoiceCaptureEngine? = nil,
+        voiceCaptureBaseDirectory: URL = AtomicSegmentStore.defaultBaseDirectory(),
         clientVersion: String = "0.1.0",
         allowLoopbackHTTP: Bool = AppContainer.defaultAllowLoopbackHTTP,
         deviceName: String? = nil
@@ -117,11 +120,15 @@ public final class AppContainer {
             appVersion: clientVersion
         )
         let resolvedCaptureSyncClient = captureSyncClient ?? CaptureSessionSyncClient(
-            credentialVault: credentialVault
+            credentialVault: credentialVault,
+            urlSessionDelegate: spkiPinningDelegate
         )
         self.captureSyncClient = resolvedCaptureSyncClient
+        self.voiceCaptureBaseDirectory = voiceCaptureBaseDirectory
         self.voiceCaptureEngine = voiceCaptureEngine ?? VoiceCaptureEngine(
             config: .production(),
+            segmentStore: AtomicSegmentStore(baseDirectory: voiceCaptureBaseDirectory),
+            uploadQueue: OfflineSegmentUploadQueue(directory: voiceCaptureBaseDirectory),
             syncClient: resolvedCaptureSyncClient
         )
         self.clientVersion = clientVersion
@@ -187,6 +194,59 @@ public final class AppContainer {
 
     public func evictSPKIPins(for serverID: String) async {
         try? await spkiPinningDelegate.clearPins(for: serverID)
+    }
+
+    /// Returns a per-server physically isolated ``VoiceCaptureEngine`` backed by
+    /// `AtomicSegmentStore.serverDirectory(for:rootDirectory:)`.
+    public func voiceCaptureEngine(for serverID: String) -> VoiceCaptureEngine {
+        if let existing = voiceCaptureEnginesByServer[serverID] {
+            return existing
+        }
+        let serverDir = AtomicSegmentStore.serverDirectory(
+            for: serverID,
+            rootDirectory: voiceCaptureBaseDirectory
+        )
+        let engine = VoiceCaptureEngine(
+            config: .production(),
+            segmentStore: AtomicSegmentStore(baseDirectory: serverDir),
+            uploadQueue: OfflineSegmentUploadQueue(
+                directory: serverDir,
+                baseRetryDelaySeconds: VoiceCaptureConfig.production().baseRetryDelaySeconds,
+                maxRetryDelaySeconds: VoiceCaptureConfig.production().maxRetryDelaySeconds,
+                maxAttempts: VoiceCaptureConfig.production().maxUploadAttempts
+            ),
+            syncClient: captureSyncClient
+        )
+        voiceCaptureEnginesByServer[serverID] = engine
+        return engine
+    }
+
+    /// Registers a custom/test ``VoiceCaptureEngine`` under `serverID` for lifecycle management.
+    public func registerVoiceCaptureEngine(_ engine: VoiceCaptureEngine, for serverID: String) {
+        voiceCaptureEnginesByServer[serverID] = engine
+    }
+
+    /// Aborts any active recording bound to `serverID` without deleting isolated offline storage
+    /// (used when switching between still-authenticated servers).
+    public func abortActiveVoiceCapture(for serverID: String, reason: String = "server_switched") async {
+        if let scopedEngine = voiceCaptureEnginesByServer[serverID] {
+            await scopedEngine.abortCapture(reason: reason)
+        }
+        if await voiceCaptureEngine.activeServerID() == serverID {
+            await voiceCaptureEngine.abortCapture(reason: reason)
+        }
+    }
+
+    /// Aborts active microphone capture for `serverID` first and then physically wipes the
+    /// server's isolated WAV segments and offline upload queue on logout / session invalidation.
+    public func abortAndPurgeVoiceCapture(for serverID: String, reason: String = "logout") async {
+        if let scopedEngine = voiceCaptureEnginesByServer.removeValue(forKey: serverID) {
+            await scopedEngine.abortAndPurgeStorage(reason: reason)
+        }
+        if await voiceCaptureEngine.activeServerID() == serverID {
+            await voiceCaptureEngine.abortCapture(reason: reason)
+        }
+        AtomicSegmentStore.purgeServerDirectory(for: serverID, rootDirectory: voiceCaptureBaseDirectory)
     }
 
     private static func resolvedDeviceName() -> String {
