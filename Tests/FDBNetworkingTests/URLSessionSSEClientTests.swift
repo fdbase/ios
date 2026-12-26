@@ -358,38 +358,52 @@ struct URLSessionSSEClientTests {
         let host = "sse-eof-\(UUID().uuidString.lowercased()).fdbase.test"
         let endpoint = ServerEndpoint(serverID: "srv-\(host)", baseURL: "https://\(host)")
         let requests = OSAllocatedUnfairLock<[CapturedHTTPRequest]>(initialState: [])
+        let dropTrigger = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
 
-        StubURLProtocol.register(host: host) { req in
+        SynchronizedMidFrameDropURLProtocol.register(host: host) { req, protocolInstance in
             let attempt = requests.withLock { list -> Int in
                 list.append(req)
                 return list.count
             }
-            if attempt == 1 {
-                return StubHTTPResponse(
-                    statusCode: 200,
-                    headers: ["Content-Type": "text/event-stream"],
-                    dataChunks: [
-                        Data("id: 7\nevent: text_delta\ndata: complete_seven\n\n".utf8),
-                        // Truncated mid-frame without trailing empty line before socket drop!
-                        Data("id: 8\nevent: text_delta\ndata: truncated_half_json_{\"x\":".utf8),
-                    ],
-                    trailingError: URLError(.networkConnectionLost)
-                )
-            }
-            return StubHTTPResponse(
+            guard let response = HTTPURLResponse(
+                url: req.url,
                 statusCode: 200,
-                headers: ["Content-Type": "text/event-stream"],
-                chunks: [
-                    "id: 8\nevent: text_delta\ndata: replayed_full_eight\n\n",
-                    "id: 9\nevent: shutdown\ndata: {}\n\n",
-                ]
-            )
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/event-stream"]
+            ) else {
+                protocolInstance.emitFailure(URLError(.badServerResponse))
+                return
+            }
+
+            protocolInstance.emitResponse(response)
+            if attempt == 1 {
+                // Deliver complete frame 7 + truncated mid-frame 8 in one TCP chunk so observing
+                // frame 7 guarantees partial frame 8 is buffered in the parser before TCP RST fires
+                // (zero wall-clock sleep / CFNetwork handshake race under loaded CI).
+                let combinedChunk = Data(
+                    (
+                        "id: 7\nevent: text_delta\ndata: complete_seven\n\n" +
+                        "id: 8\nevent: text_delta\ndata: truncated_half_json_{\"x\":"
+                    ).utf8
+                )
+                protocolInstance.emitChunk(combinedChunk)
+                dropTrigger.withLock { trigger in
+                    trigger = { [weak protocolInstance] in
+                        protocolInstance?.emitFailure(URLError(.networkConnectionLost))
+                    }
+                }
+                return
+            }
+
+            protocolInstance.emitChunk(Data("id: 8\nevent: text_delta\ndata: replayed_full_eight\n\n".utf8))
+            protocolInstance.emitChunk(Data("id: 9\nevent: shutdown\ndata: {}\n\n".utf8))
+            protocolInstance.emitFinish()
         }
-        defer { StubURLProtocol.unregister(host: host) }
+        defer { SynchronizedMidFrameDropURLProtocol.unregister(host: host) }
 
         let vault = KeychainStore(backend: InMemoryKeychainBackend())
         let sseClient = URLSessionSSEClient(
-            session: StubURLProtocol.makeSession(),
+            session: SynchronizedMidFrameDropURLProtocol.makeSession(),
             credentialVault: vault,
             sleep: { _ in }
         )
@@ -402,6 +416,14 @@ struct URLSessionSSEClientTests {
             runID: nil
         ) {
             frames.append(frame)
+            if frame.data == "complete_seven" {
+                let fireDrop = dropTrigger.withLock { trigger -> (@Sendable () -> Void)? in
+                    let pending = trigger
+                    trigger = nil
+                    return pending
+                }
+                fireDrop?()
+            }
         }
 
         #expect(frames.map(\.data) == ["complete_seven", "replayed_full_eight", "{}"])
@@ -649,5 +671,81 @@ struct URLSessionSSEClientTests {
         #expect(backoffEntries.withLock { $0 } == 1)
         #expect(elapsed < .seconds(5))
         #expect(frames.first?.data == "switched_to_5g")
+    }
+}
+
+/// Deterministic `URLProtocol` for mid-frame TCP drop tests: emits chunks synchronously and lets
+/// the test trigger `didFailWithError` only after the consumer observes the preceding complete frame.
+// safety-audit: URLProtocol subclass synchronized via OSAllocatedUnfairLock for isolated per-host test runs.
+private final class SynchronizedMidFrameDropURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (CapturedHTTPRequest, SynchronizedMidFrameDropURLProtocol) -> Void
+
+    private static let handlers = OSAllocatedUnfairLock<[String: Handler]>(initialState: [:])
+    private let stopped = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+    static func register(host: String, handler: @escaping Handler) {
+        handlers.withLock { $0[host.lowercased()] = handler }
+    }
+
+    static func unregister(host: String) {
+        _ = handlers.withLock { $0.removeValue(forKey: host.lowercased()) }
+    }
+
+    static func makeSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SynchronizedMidFrameDropURLProtocol.self]
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        return URLSession(configuration: config, delegate: nil, delegateQueue: nil)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url, let host = url.host?.lowercased() else {
+            emitFailure(URLError(.badURL))
+            return
+        }
+        guard let handler = Self.handlers.withLock({ $0[host] }) else {
+            emitFailure(URLError(.cannotFindHost))
+            return
+        }
+        let captured = CapturedHTTPRequest(
+            method: request.httpMethod ?? "GET",
+            url: url,
+            headers: request.allHTTPHeaderFields ?? [:],
+            body: request.httpBody ?? Data()
+        )
+        handler(captured, self)
+    }
+
+    override func stopLoading() {
+        stopped.withLock { $0 = true }
+    }
+
+    func emitResponse(_ response: HTTPURLResponse) {
+        guard !stopped.withLock({ $0 }) else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    }
+
+    func emitChunk(_ data: Data) {
+        guard !stopped.withLock({ $0 }) else { return }
+        client?.urlProtocol(self, didLoad: data)
+    }
+
+    func emitFinish() {
+        guard !stopped.withLock({ $0 }) else { return }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    func emitFailure(_ error: any Error) {
+        guard !stopped.withLock({ $0 }) else { return }
+        client?.urlProtocol(self, didFailWithError: error)
     }
 }

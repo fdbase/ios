@@ -409,11 +409,17 @@ private enum SSEDataStreamEvent: Sendable {
     case completed((any Error)?)
 }
 
-// safety-audit: NSObject URLSessionDataDelegate forwarding immutable Data chunks into thread-safe AsyncStream.Continuation.
+// safety-audit: NSObject URLSessionDataDelegate serializing response, chunk, and completion events into an unbounded FIFO AsyncStream.
 private final class SSETaskStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct DeliveryState: Sendable {
+        var didYieldResponse = false
+        var didFinish = false
+    }
+
     private let continuation: AsyncStream<SSEDataStreamEvent>.Continuation
     private let pinningDelegate: SPKIPinningDelegate?
     private let activityTimestampNs: OSAllocatedUnfairLock<UInt64>
+    private let deliveryState = OSAllocatedUnfairLock<DeliveryState>(initialState: DeliveryState())
 
     init(
         continuation: AsyncStream<SSEDataStreamEvent>.Continuation,
@@ -446,23 +452,41 @@ private final class SSETaskStreamDelegate: NSObject, URLSessionDataDelegate, @un
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         bumpActivity()
-        if let http = response as? HTTPURLResponse {
-            continuation.yield(.response(http))
+        deliveryState.withLock { state in
+            guard !state.didFinish else { return }
+            if !state.didYieldResponse, let http = response as? HTTPURLResponse {
+                state.didYieldResponse = true
+                continuation.yield(.response(http))
+            }
         }
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         bumpActivity()
-        if !data.isEmpty {
+        guard !data.isEmpty else { return }
+        deliveryState.withLock { state in
+            guard !state.didFinish else { return }
+            if !state.didYieldResponse, let http = dataTask.response as? HTTPURLResponse {
+                state.didYieldResponse = true
+                continuation.yield(.response(http))
+            }
             continuation.yield(.chunk(data))
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
         bumpActivity()
-        continuation.yield(.completed(error))
-        continuation.finish()
+        deliveryState.withLock { state in
+            guard !state.didFinish else { return }
+            state.didFinish = true
+            if !state.didYieldResponse, let http = task.response as? HTTPURLResponse {
+                state.didYieldResponse = true
+                continuation.yield(.response(http))
+            }
+            continuation.yield(.completed(error))
+            continuation.finish()
+        }
     }
 
     private func bumpActivity() {
@@ -934,7 +958,7 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
         let activityNs = OSAllocatedUnfairLock<UInt64>(initialState: DispatchTime.now().uptimeNanoseconds)
         let timedOutByWatchdog = OSAllocatedUnfairLock<Bool>(initialState: false)
 
-        let (eventStream, eventContinuation) = AsyncStream<SSEDataStreamEvent>.makeStream()
+        let (eventStream, eventContinuation) = AsyncStream<SSEDataStreamEvent>.makeStream(bufferingPolicy: .unbounded)
         let taskDelegate = SSETaskStreamDelegate(
             continuation: eventContinuation,
             pinningDelegate: pinningDelegate,
