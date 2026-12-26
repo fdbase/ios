@@ -3,6 +3,7 @@ import FDBCore
 import FDBNetworking
 import FDBPersistence
 import FDBSecurity
+import FDBSystemIntegrations
 import FeatureOnboarding
 import Foundation
 import Testing
@@ -40,7 +41,9 @@ private func makeTestContainer(
         offlineCacheStore: cacheStore,
         themePreferenceStore: themeStore,
         diagnosticsService: diagnosticsService,
-        voiceCaptureBaseDirectory: tempDir.appendingPathComponent("voice", isDirectory: true)
+        voiceCaptureBaseDirectory: tempDir.appendingPathComponent("voice", isDirectory: true),
+        spotlightIndexer: InMemorySpotlightIndexer(),
+        liveActivityController: MockLiveActivityController()
     )
     return (container, vault, pinning, cacheStore, themeStore)
 }
@@ -509,6 +512,7 @@ struct FDBAppShellTests {
         )
         let (container, vault, _, cache, _) = makeTestContainer(
             tempDirName: "auth_sse_revoke",
+            apiClient: OutboxSpyAPIClient(),
             sseClient: authRevokeSSE
         )
         defer { Task { await cache.closeAll() } }
@@ -523,7 +527,16 @@ struct FDBAppShellTests {
 
         let router = FDBAppShellRouter()
         await router.restoreSession(using: container)
-        try? await Task.sleep(for: .milliseconds(80))
+
+        // Deterministically poll up to 5.0s so parallel CI runner contention never flakes.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            let currentCreds = try? await vault.readCredentials(for: server.id)
+            if router.activeServer == nil && currentCreds?.bearerToken == nil {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
 
         // Session revocation SSE event must have wiped auth secret while keeping SPKI pin and returning to Onboarding
         #expect(router.activeServer == nil)

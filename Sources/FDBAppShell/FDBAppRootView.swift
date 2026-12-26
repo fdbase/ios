@@ -119,6 +119,7 @@ public final class FDBAppShellRouter {
     private var authEventsTask: Task<Void, Never>?
     private var workspaceBootstrapTask: Task<Void, Never>?
     private var workspaceGeneration: UInt64 = 0
+    private var endingServerID: String?
     private var pathMonitor: NWPathMonitor?
     private var wasNetworkSatisfied: Bool = true
 
@@ -444,15 +445,18 @@ public final class FDBAppShellRouter {
     /// Clears revoked auth secrets (preserving SPKI pins if present) BEFORE selecting any
     /// remaining valid server or falling back cleanly to Onboarding.
     public func handleSessionExpired(using container: AppContainer) async {
-        guard let endedServer = activeServer else { return }
+        guard let endedServer = activeServer, endingServerID != endedServer.id else { return }
+        endingServerID = endedServer.id
+        defer {
+            if endingServerID == endedServer.id {
+                endingServerID = nil
+            }
+        }
         workspaceGeneration &+= 1
         workspaceBootstrapTask?.cancel()
         workspaceBootstrapTask = nil
 
-        await container.abortAndPurgeVoiceCapture(for: endedServer.id, reason: "session_expired")
-        try? await container.spotlightIndexer.purgeServer(serverID: endedServer.id)
-        await container.liveActivityController.endAllActivities(forServerID: endedServer.id)
-
+        // Wipe revoked auth secrets immediately (preserving SPKI pins) before slower system cleanups.
         if let keychain = container.credentialVault as? KeychainStore {
             try? await keychain.clearServer(endedServer.id)
         } else if let existing = try? await container.credentialVault.readCredentials(for: endedServer.id),
@@ -472,6 +476,10 @@ public final class FDBAppShellRouter {
             try? await container.credentialVault.clearServer(endedServer.id)
         }
 
+        await container.abortAndPurgeVoiceCapture(for: endedServer.id, reason: "session_expired")
+        try? await container.spotlightIndexer.purgeServer(serverID: endedServer.id)
+        await container.liveActivityController.endAllActivities(forServerID: endedServer.id)
+
         await transitionAfterServerEnded(endedServer, clearInMemorySPKIPins: false, using: container)
     }
 
@@ -479,7 +487,13 @@ public final class FDBAppShellRouter {
     /// SQLite cache & ServerProfile (idempotent when invoked after `SettingsViewModel.logout()`, and
     /// self-sufficient when invoked directly from `VersionHardBlockView`), and transitions to Onboarding.
     public func handleLoggedOut(using container: AppContainer) async {
-        guard let endedServer = activeServer else { return }
+        guard let endedServer = activeServer, endingServerID != endedServer.id else { return }
+        endingServerID = endedServer.id
+        defer {
+            if endingServerID == endedServer.id {
+                endingServerID = nil
+            }
+        }
         workspaceGeneration &+= 1
         workspaceBootstrapTask?.cancel()
         workspaceBootstrapTask = nil
@@ -1067,11 +1081,23 @@ public final class FDBAppShellRouter {
         lastAuthEventID = nil
         let endpoint = ServerEndpoint(serverID: server.id, baseURL: server.baseURL)
         let targetServerID = server.id
+        let expectedGeneration = workspaceGeneration
 
         authEventsTask = Task { [weak self] in
+            defer {
+                if let self,
+                   self.authEventStreamServerID == targetServerID,
+                   self.workspaceGeneration == expectedGeneration {
+                    self.authEventsTask = nil
+                    self.authEventStreamServerID = nil
+                }
+            }
             var backoffMs: UInt64 = 1_000
             while !Task.isCancelled {
-                guard let self, self.isSceneActive, self.activeServer?.id == targetServerID else {
+                guard let self,
+                      self.isSceneActive,
+                      self.workspaceGeneration == expectedGeneration,
+                      self.activeServer?.id == targetServerID else {
                     break
                 }
                 let resumeID = self.lastAuthEventID
@@ -1084,6 +1110,10 @@ public final class FDBAppShellRouter {
                         }
                         backoffMs = 1_000
                         if Self.isSessionRevocationAuthEvent(frame) {
+                            // Detach task handle before handleSessionExpired -> transitionAfterServerEnded
+                            // calls stopAuthEventStream(), preventing self-cancellation mid-teardown.
+                            self.authEventsTask = nil
+                            self.authEventStreamServerID = nil
                             await self.handleSessionExpired(using: container)
                             return
                         }
@@ -1092,6 +1122,8 @@ public final class FDBAppShellRouter {
                     if Task.isCancelled { break }
                     let presented = HumanError.present(anyError: error)
                     if presented.recoveryAction == .signInAgain, self.activeServer?.id == targetServerID {
+                        self.authEventsTask = nil
+                        self.authEventStreamServerID = nil
                         await self.handleSessionExpired(using: container)
                         return
                     }
