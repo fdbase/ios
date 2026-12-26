@@ -220,5 +220,11 @@ let package = Package(
             dependencies: ["FDBAppShell", "FDBCore", "FDBSecurity", "FDBNetworking", "FDBPersistence", "FDBSystemIntegrations", "FeatureOnboarding"],
             swiftSettings: swift6Settings
         ),
+        .testTarget(
+            name: "ToneSnapshotTests",
+            dependencies: ["ToneUI", "ToneIR", "FDBCore"],
+            exclude: ["__Snapshots__"],
+            swiftSettings: swift6Settings
+        ),
     ]
 )
