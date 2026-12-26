@@ -78,64 +78,6 @@ public struct PendingMarkReadMutation: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-/// Entity category indexed in `offline_search_fts`.
-public enum OfflineSearchEntityKind: String, Sendable, Codable, Equatable, Hashable, CaseIterable {
-    case space
-    case conversation
-    case message
-    case approval
-}
-
-/// Sub-millisecond local FTS5 search hit across cached spaces, conversations, messages, and approvals.
-public struct OfflineSearchHit: Sendable, Codable, Equatable, Hashable, Identifiable {
-    public var id: String { "\(entityKind.rawValue):\(entityID)" }
-    public let entityKind: OfflineSearchEntityKind
-    public let entityID: String
-    public let spaceSlug: String?
-    public let title: String
-    public let snippet: String
-    public let score: Double
-
-    public init(
-        entityKind: OfflineSearchEntityKind,
-        entityID: String,
-        spaceSlug: String? = nil,
-        title: String,
-        snippet: String,
-        score: Double
-    ) {
-        self.entityKind = entityKind
-        self.entityID = entityID
-        self.spaceSlug = spaceSlug
-        self.title = title
-        self.snippet = snippet
-        self.score = score
-    }
-}
-
-/// Summary returned by ``SQLiteOfflineCacheStore/enforceDiskQuota(for:maxBytes:)``.
-public struct DiskQuotaReport: Sendable, Equatable, Hashable {
-    public let bytesBefore: Int64
-    public let bytesAfter: Int64
-    public let evictedMessages: Int
-    public let evictedConversations: Int
-    public let evictedApprovals: Int
-
-    public init(
-        bytesBefore: Int64,
-        bytesAfter: Int64,
-        evictedMessages: Int = 0,
-        evictedConversations: Int = 0,
-        evictedApprovals: Int = 0
-    ) {
-        self.bytesBefore = bytesBefore
-        self.bytesAfter = bytesAfter
-        self.evictedMessages = evictedMessages
-        self.evictedConversations = evictedConversations
-        self.evictedApprovals = evictedApprovals
-    }
-}
-
 /// CJK-aware tokenizer & FTS5 query sanitizer enabling sub-millisecond SQLite FTS5 `unicode61`
 /// searches across both English/Latin prefix tokens and contiguous CJK (Chinese/Japanese/Korean) substrings.
 enum OfflineFTS5Tokenizer {

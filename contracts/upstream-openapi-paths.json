@@ -1,0 +1,1135 @@
+{
+  "schema_version": "fdbase.ios.openapi.paths/v1",
+  "upstream_repo": "fdbase/fdbase",
+  "upstream_commit": "43db6b4c8482e7a6ecb923fb9ced7c398d4d79d7",
+  "allowed_plugin_proxy_prefixes": [
+    "/api/v1/ext/routes/",
+    "/api/v1/ext/trusted-esm/",
+    "/api/v1/ext/vfs-stream/"
+  ],
+  "banned_removed_prefixes": [
+    "/api/v1/meetings/",
+    "/api/v1/conversations"
+  ],
+  "raw_streaming_paths": {
+    "/api/v1/spaces/{slug}/download": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/uploads/{upload_id}/parts/{part}": [
+      "PUT"
+    ]
+  },
+  "paths": {
+    "/api/v1/agent/runs": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/agent/runs/{run_id}": [
+      "GET"
+    ],
+    "/api/v1/agent/runs/{run_id}/cancel": [
+      "POST"
+    ],
+    "/api/v1/agent/runs/{run_id}/sync": [
+      "POST"
+    ],
+    "/api/v1/approvals": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/approvals/batch-decide": [
+      "POST"
+    ],
+    "/api/v1/approvals/count": [
+      "GET"
+    ],
+    "/api/v1/approvals/inbox-summary": [
+      "GET"
+    ],
+    "/api/v1/approvals/{id}": [
+      "GET"
+    ],
+    "/api/v1/approvals/{id}/cancel": [
+      "POST"
+    ],
+    "/api/v1/approvals/{id}/decide": [
+      "POST"
+    ],
+    "/api/v1/approvals/{id}/timeline": [
+      "GET"
+    ],
+    "/api/v1/apps": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/apps/{id}": [
+      "DELETE"
+    ],
+    "/api/v1/apps/{id}/publish": [
+      "POST"
+    ],
+    "/api/v1/apps/{id}/releases": [
+      "GET"
+    ],
+    "/api/v1/apps/{id}/rollback": [
+      "POST"
+    ],
+    "/api/v1/audit/impact-summary": [
+      "GET"
+    ],
+    "/api/v1/auth/api-tokens": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/auth/api-tokens/scopes": [
+      "GET"
+    ],
+    "/api/v1/auth/api-tokens/{id}": [
+      "DELETE"
+    ],
+    "/api/v1/auth/api-tokens/{id}/rotate": [
+      "POST"
+    ],
+    "/api/v1/auth/desktop/exchange": [
+      "POST"
+    ],
+    "/api/v1/auth/events": [
+      "GET"
+    ],
+    "/api/v1/auth/login": [
+      "POST"
+    ],
+    "/api/v1/auth/logout": [
+      "POST"
+    ],
+    "/api/v1/auth/me": [
+      "GET",
+      "PATCH"
+    ],
+    "/api/v1/auth/oidc/providers": [
+      "GET",
+      "POST",
+      "PUT"
+    ],
+    "/api/v1/auth/oidc/providers/test": [
+      "POST"
+    ],
+    "/api/v1/auth/oidc/providers/{slug}": [
+      "DELETE"
+    ],
+    "/api/v1/auth/oidc/{slug}/callback": [
+      "GET"
+    ],
+    "/api/v1/auth/oidc/{slug}/login": [
+      "GET"
+    ],
+    "/api/v1/auth/organization": [
+      "PATCH"
+    ],
+    "/api/v1/auth/pair-codes": [
+      "POST"
+    ],
+    "/api/v1/auth/pair-codes/preview": [
+      "POST"
+    ],
+    "/api/v1/auth/pair-codes/redeem": [
+      "POST"
+    ],
+    "/api/v1/auth/password": [
+      "POST"
+    ],
+    "/api/v1/auth/sessions": [
+      "GET"
+    ],
+    "/api/v1/auth/sessions/revoke-others": [
+      "POST"
+    ],
+    "/api/v1/auth/sessions/{id}": [
+      "DELETE"
+    ],
+    "/api/v1/auth/tokens": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/auth/tokens/current": [
+      "DELETE"
+    ],
+    "/api/v1/auth/tokens/scopes": [
+      "GET"
+    ],
+    "/api/v1/auth/tokens/{id}": [
+      "DELETE"
+    ],
+    "/api/v1/auth/tokens/{id}/rotate": [
+      "POST"
+    ],
+    "/api/v1/auth/web-ticket": [
+      "POST"
+    ],
+    "/api/v1/auth/web-ticket/exchange": [
+      "POST"
+    ],
+    "/api/v1/brand": [
+      "GET"
+    ],
+    "/api/v1/brand/reload": [
+      "POST"
+    ],
+    "/api/v1/capabilities": [
+      "GET"
+    ],
+    "/api/v1/channels": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/channels/{id}": [
+      "DELETE",
+      "PATCH"
+    ],
+    "/api/v1/channels/{id}/test": [
+      "POST"
+    ],
+    "/api/v1/collab/mentions": [
+      "GET"
+    ],
+    "/api/v1/comments/{id}": [
+      "DELETE",
+      "PATCH"
+    ],
+    "/api/v1/comments/{id}/resolve": [
+      "POST"
+    ],
+    "/api/v1/compute-nodes": [
+      "GET"
+    ],
+    "/api/v1/compute-nodes/enroll": [
+      "POST"
+    ],
+    "/api/v1/compute-nodes/heartbeat": [
+      "POST"
+    ],
+    "/api/v1/compute-nodes/{slug}": [
+      "DELETE"
+    ],
+    "/api/v1/connectors/conflicts/{id}/resolve": [
+      "POST"
+    ],
+    "/api/v1/connectors/projections": [
+      "GET"
+    ],
+    "/api/v1/connectors/sources": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/connectors/sources/{id}": [
+      "DELETE",
+      "GET",
+      "PATCH"
+    ],
+    "/api/v1/connectors/sources/{id}/conflicts": [
+      "GET"
+    ],
+    "/api/v1/connectors/sources/{id}/projections": [
+      "GET"
+    ],
+    "/api/v1/connectors/sources/{id}/resume": [
+      "POST"
+    ],
+    "/api/v1/connectors/sources/{id}/runs": [
+      "GET"
+    ],
+    "/api/v1/connectors/sources/{id}/sync": [
+      "POST"
+    ],
+    "/api/v1/connectors/sources/{id}/webhook/rotate": [
+      "POST"
+    ],
+    "/api/v1/connectors/writebacks": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/connectors/writebacks/{id}/retry": [
+      "POST"
+    ],
+    "/api/v1/dashboard/audit-events": [
+      "GET"
+    ],
+    "/api/v1/dashboard/brief": [
+      "GET"
+    ],
+    "/api/v1/dashboard/dual-ledger": [
+      "GET"
+    ],
+    "/api/v1/dashboard/governance-health": [
+      "GET"
+    ],
+    "/api/v1/dashboard/overview": [
+      "GET"
+    ],
+    "/api/v1/dashboard/widgets": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/dashboard/widgets/{id}": [
+      "DELETE"
+    ],
+    "/api/v1/desktop/releases/{filename}": [
+      "GET"
+    ],
+    "/api/v1/devstudio/webhook-deliveries": [
+      "GET"
+    ],
+    "/api/v1/devstudio/webhook-deliveries/{id}/replay": [
+      "POST"
+    ],
+    "/api/v1/devstudio/webhooks": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/devstudio/webhooks/{id}": [
+      "DELETE",
+      "PATCH"
+    ],
+    "/api/v1/devstudio/webhooks/{id}/rotate-secret": [
+      "POST"
+    ],
+    "/api/v1/devstudio/webhooks/{id}/test": [
+      "POST"
+    ],
+    "/api/v1/ext/cas/{org_id}/{sha256}": [
+      "DELETE",
+      "GET",
+      "HEAD",
+      "PUT"
+    ],
+    "/api/v1/ext/collab-channel/{ticket}": [
+      "GET"
+    ],
+    "/api/v1/ext/preview-stream/{ticket}": [
+      "PUT"
+    ],
+    "/api/v1/ext/trusted-esm/{plugin_id}/{sha256}/{asset}": [
+      "GET"
+    ],
+    "/api/v1/ext/vfs-stream/{ticket}": [
+      "GET",
+      "PUT"
+    ],
+    "/api/v1/ext/wire/stream": [
+      "POST"
+    ],
+    "/api/v1/ext/wire/ws": [
+      "GET"
+    ],
+    "/api/v1/extensions": [
+      "GET"
+    ],
+    "/api/v1/extensions/builtin": [
+      "GET"
+    ],
+    "/api/v1/extensions/builtin/snapshot": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/extensions/builtin/{slug}/disable": [
+      "POST"
+    ],
+    "/api/v1/extensions/builtin/{slug}/enable": [
+      "POST"
+    ],
+    "/api/v1/extensions/catalog": [
+      "GET"
+    ],
+    "/api/v1/extensions/events": [
+      "GET"
+    ],
+    "/api/v1/extensions/fitouts": [
+      "GET"
+    ],
+    "/api/v1/extensions/fitouts/import": [
+      "POST"
+    ],
+    "/api/v1/extensions/fitouts/{slug}": [
+      "DELETE",
+      "PUT"
+    ],
+    "/api/v1/extensions/fitouts/{slug}/effective": [
+      "GET"
+    ],
+    "/api/v1/extensions/fitouts/{slug}/overlay": [
+      "DELETE",
+      "PATCH",
+      "PUT"
+    ],
+    "/api/v1/extensions/fitouts/{slug}/plan": [
+      "POST"
+    ],
+    "/api/v1/extensions/fitouts/{slug}/releases": [
+      "GET"
+    ],
+    "/api/v1/extensions/fitouts/{slug}/rollback": [
+      "POST"
+    ],
+    "/api/v1/extensions/fitouts/{slug}/schema-credentials/rotate": [
+      "POST"
+    ],
+    "/api/v1/extensions/openapi.json": [
+      "GET"
+    ],
+    "/api/v1/extensions/presets": [
+      "GET"
+    ],
+    "/api/v1/extensions/presets/apply": [
+      "POST"
+    ],
+    "/api/v1/extensions/registry/install": [
+      "POST"
+    ],
+    "/api/v1/extensions/registry/uninstall": [
+      "POST"
+    ],
+    "/api/v1/extensions/runtime/packages/install": [
+      "POST"
+    ],
+    "/api/v1/extensions/runtime/plugins": [
+      "GET"
+    ],
+    "/api/v1/extensions/runtime/plugins/{slug}": [
+      "DELETE",
+      "GET"
+    ],
+    "/api/v1/extensions/runtime/plugins/{slug}/rotate-token": [
+      "POST"
+    ],
+    "/api/v1/extensions/runtime/plugins/{slug}/schema-credentials/revoke": [
+      "POST"
+    ],
+    "/api/v1/extensions/runtime/plugins/{slug}/schema-credentials/rotate": [
+      "POST"
+    ],
+    "/api/v1/extensions/runtime/plugins/{slug}/start": [
+      "POST"
+    ],
+    "/api/v1/extensions/runtime/plugins/{slug}/stop": [
+      "POST"
+    ],
+    "/api/v1/extensions/scaffold": [
+      "POST"
+    ],
+    "/api/v1/extensions/trusted-esm/install": [
+      "POST"
+    ],
+    "/api/v1/extensions/trusted-esm/{plugin_id}": [
+      "DELETE"
+    ],
+    "/api/v1/extensions/ui-manifest": [
+      "GET"
+    ],
+    "/api/v1/extensions/validate-manifest": [
+      "POST"
+    ],
+    "/api/v1/gateway/aliases": [
+      "GET",
+      "PUT"
+    ],
+    "/api/v1/gateway/aliases/{alias}": [
+      "DELETE"
+    ],
+    "/api/v1/gateway/aliases/{alias}/probe": [
+      "POST"
+    ],
+    "/api/v1/gateway/catalog": [
+      "GET"
+    ],
+    "/api/v1/gateway/presets": [
+      "GET"
+    ],
+    "/api/v1/gateway/providers": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/gateway/providers/discover": [
+      "POST"
+    ],
+    "/api/v1/gateway/providers/parse-paste": [
+      "POST"
+    ],
+    "/api/v1/gateway/providers/probe": [
+      "POST"
+    ],
+    "/api/v1/gateway/providers/{id}": [
+      "DELETE",
+      "PATCH"
+    ],
+    "/api/v1/gateway/providers/{id}/discover": [
+      "POST"
+    ],
+    "/api/v1/gateway/providers/{id}/probe": [
+      "POST"
+    ],
+    "/api/v1/gateway/providers/{id}/test": [
+      "POST"
+    ],
+    "/api/v1/gateway/runtokens": [
+      "POST"
+    ],
+    "/api/v1/gateway/usage/summary": [
+      "GET"
+    ],
+    "/api/v1/gdpr/dsar/erase": [
+      "POST"
+    ],
+    "/api/v1/gdpr/dsar/export": [
+      "POST"
+    ],
+    "/api/v1/git-repos/{id}/blob": [
+      "GET"
+    ],
+    "/api/v1/git-repos/{id}/sync-runs": [
+      "GET"
+    ],
+    "/api/v1/git/repositories/{id}": [
+      "DELETE"
+    ],
+    "/api/v1/git/repositories/{id}/blob": [
+      "GET"
+    ],
+    "/api/v1/git/repositories/{id}/issues": [
+      "GET"
+    ],
+    "/api/v1/git/repositories/{id}/sync": [
+      "POST"
+    ],
+    "/api/v1/git/repositories/{id}/sync-runs": [
+      "GET"
+    ],
+    "/api/v1/git/repositories/{id}/tree": [
+      "GET"
+    ],
+    "/api/v1/health": [
+      "GET"
+    ],
+    "/api/v1/holidays/check": [
+      "GET"
+    ],
+    "/api/v1/holidays/import": [
+      "POST"
+    ],
+    "/api/v1/kb/external/dify/retrieval": [
+      "POST"
+    ],
+    "/api/v1/kb/search": [
+      "GET"
+    ],
+    "/api/v1/mcp-servers": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/mcp-servers/{id}": [
+      "DELETE",
+      "PATCH"
+    ],
+    "/api/v1/mcp-servers/{id}/probe": [
+      "POST"
+    ],
+    "/api/v1/mcp-servers/{id}/tools/call": [
+      "POST"
+    ],
+    "/api/v1/mcp/catalog": [
+      "GET"
+    ],
+    "/api/v1/ontology/batch-query": [
+      "POST"
+    ],
+    "/api/v1/ontology/spaces/{slug}/actions/executions": [
+      "GET"
+    ],
+    "/api/v1/ontology/spaces/{slug}/actions/executions/{executionId}": [
+      "GET"
+    ],
+    "/api/v1/ontology/spaces/{slug}/actions/executions/{executionId}/rollback": [
+      "POST"
+    ],
+    "/api/v1/ontology/spaces/{slug}/namespaces/{namespace}/actions/{actionType}/execute": [
+      "POST"
+    ],
+    "/api/v1/ontology/spaces/{slug}/namespaces/{namespace}/graph-query": [
+      "POST"
+    ],
+    "/api/v1/ontology/spaces/{slug}/namespaces/{namespace}/links/{linkType}": [
+      "DELETE",
+      "POST"
+    ],
+    "/api/v1/ontology/spaces/{slug}/namespaces/{namespace}/links/{linkType}/traverse": [
+      "POST"
+    ],
+    "/api/v1/ontology/spaces/{slug}/namespaces/{namespace}/objects/{objectType}/query": [
+      "POST"
+    ],
+    "/api/v1/ontology/spaces/{slug}/namespaces/{namespace}/objects/{objectType}/{objectId}": [
+      "GET"
+    ],
+    "/api/v1/ontology/spaces/{slug}/namespaces/{namespace}/scenarios/simulate": [
+      "POST"
+    ],
+    "/api/v1/ontology/spaces/{slug}/schemas": [
+      "GET",
+      "POST",
+      "PUT"
+    ],
+    "/api/v1/ontology/spaces/{slug}/schemas/plan": [
+      "POST"
+    ],
+    "/api/v1/ontology/spaces/{slug}/schemas/{namespace}": [
+      "DELETE",
+      "GET"
+    ],
+    "/api/v1/ontology/spaces/{slug}/schemas/{namespace}/deployments": [
+      "GET"
+    ],
+    "/api/v1/ontology/spaces/{slug}/schemas/{namespace}/overlay": [
+      "PUT"
+    ],
+    "/api/v1/ontology/spaces/{slug}/schemas/{namespace}/rollback": [
+      "POST"
+    ],
+    "/api/v1/ops/audit-logs": [
+      "GET"
+    ],
+    "/api/v1/ops/audit-logs/export": [
+      "GET"
+    ],
+    "/api/v1/ops/backups": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/ops/backups/{id}": [
+      "DELETE"
+    ],
+    "/api/v1/ops/backups/{id}/dry-run-restore": [
+      "POST"
+    ],
+    "/api/v1/ops/backups/{id}/verify": [
+      "POST"
+    ],
+    "/api/v1/ops/crashes": [
+      "POST"
+    ],
+    "/api/v1/ops/diagnostics-snapshot": [
+      "GET"
+    ],
+    "/api/v1/ops/diagnostics/crashes": [
+      "GET"
+    ],
+    "/api/v1/ops/diagnostics/preferences": [
+      "GET",
+      "PATCH"
+    ],
+    "/api/v1/ops/diagnostics/reset-id": [
+      "POST"
+    ],
+    "/api/v1/ops/diagnostics/telemetry-preview": [
+      "GET"
+    ],
+    "/api/v1/ops/feedback": [
+      "POST"
+    ],
+    "/api/v1/ops/health-overview": [
+      "GET"
+    ],
+    "/api/v1/ops/jobs": [
+      "GET"
+    ],
+    "/api/v1/ops/jobs/{id}/retry": [
+      "POST"
+    ],
+    "/api/v1/ops/migrations/adopt-external": [
+      "POST"
+    ],
+    "/api/v1/ops/sessions": [
+      "GET"
+    ],
+    "/api/v1/public/portal/doc": [
+      "GET"
+    ],
+    "/api/v1/public/portal/meta": [
+      "GET"
+    ],
+    "/api/v1/public/portal/tree": [
+      "GET"
+    ],
+    "/api/v1/public/portal/unlock": [
+      "POST"
+    ],
+    "/api/v1/resources/resolve": [
+      "GET"
+    ],
+    "/api/v1/runtimes": [
+      "GET"
+    ],
+    "/api/v1/search": [
+      "GET"
+    ],
+    "/api/v1/setup/bootstrap": [
+      "POST"
+    ],
+    "/api/v1/setup/status": [
+      "GET"
+    ],
+    "/api/v1/shell/bootstrap": [
+      "GET"
+    ],
+    "/api/v1/skills": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/skills/scan": [
+      "POST"
+    ],
+    "/api/v1/skills/{id}": [
+      "DELETE",
+      "PATCH"
+    ],
+    "/api/v1/spaces": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}": [
+      "DELETE",
+      "GET",
+      "PATCH"
+    ],
+    "/api/v1/spaces/{slug}/backlinks": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/backlinks/{id}": [
+      "DELETE"
+    ],
+    "/api/v1/spaces/{slug}/comments": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/entries/batch": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/entries/move": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/entries/pin": [
+      "PATCH"
+    ],
+    "/api/v1/spaces/{slug}/file": [
+      "DELETE",
+      "GET",
+      "PUT"
+    ],
+    "/api/v1/spaces/{slug}/files": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/files/collab-ticket": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/files/deprecate": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/files/governance": [
+      "GET",
+      "PATCH"
+    ],
+    "/api/v1/spaces/{slug}/files/move": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/files/preview-stream/{ticket}": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/files/publish": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/files/refined": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/files/reindex": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/files/restore": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/files/scoped-ticket": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/files/trash": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/files/verify": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/files/versions": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/folders": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/folders/meta": [
+      "PATCH"
+    ],
+    "/api/v1/spaces/{slug}/folders/storefront": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/git/repositories": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/grants": [
+      "DELETE",
+      "GET",
+      "PUT"
+    ],
+    "/api/v1/spaces/{slug}/kb/acl": [
+      "DELETE",
+      "GET",
+      "PUT"
+    ],
+    "/api/v1/spaces/{slug}/kb/capture": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/kb/connectors": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/kb/connectors/{id}": [
+      "DELETE",
+      "PATCH"
+    ],
+    "/api/v1/spaces/{slug}/kb/connectors/{id}/probe": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/kb/connectors/{id}/runs": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/kb/connectors/{id}/sync": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/kb/gaps": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/kb/gaps/{id}": [
+      "PATCH"
+    ],
+    "/api/v1/spaces/{slug}/kb/gardener/scan": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/kb/governance": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/kb/health": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/kb/portals": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/kb/portals/{id}": [
+      "DELETE",
+      "PATCH"
+    ],
+    "/api/v1/spaces/{slug}/kb/proposals": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/kb/proposals/batch-decide": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/kb/proposals/{id}": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/kb/proposals/{id}/decide": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/kb/search": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/kb/taxonomy": [
+      "DELETE",
+      "GET",
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/kb/wash/commit": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/kb/wash/preview": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/mentionable-users": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/preview/sheet": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/refinery/status": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/tables": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/tree": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/tree/batch": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/uploads/init": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/uploads/{upload_id}/complete": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/workflow-credentials": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/workflows": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/workflows/dry-run": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/workflows/import/dify": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/workflows/import/n8n": [
+      "POST"
+    ],
+    "/api/v1/spaces/{slug}/workflows/node-catalog": [
+      "GET"
+    ],
+    "/api/v1/spaces/{slug}/workflows/openapi/preview": [
+      "POST"
+    ],
+    "/api/v1/system/cluster": [
+      "GET"
+    ],
+    "/api/v1/system/info": [
+      "GET"
+    ],
+    "/api/v1/system/update": [
+      "GET"
+    ],
+    "/api/v1/system/update/apply": [
+      "POST"
+    ],
+    "/api/v1/system/update/channel": [
+      "PUT"
+    ],
+    "/api/v1/system/update/check": [
+      "POST"
+    ],
+    "/api/v1/system/update/dismiss": [
+      "POST"
+    ],
+    "/api/v1/system/update/events": [
+      "GET"
+    ],
+    "/api/v1/system/update/import": [
+      "POST"
+    ],
+    "/api/v1/system/update/plan": [
+      "GET"
+    ],
+    "/api/v1/system/update/rollback": [
+      "POST"
+    ],
+    "/api/v1/system/update/snooze": [
+      "POST"
+    ],
+    "/api/v1/tables": [
+      "GET"
+    ],
+    "/api/v1/tables/takeover/discover": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}": [
+      "DELETE",
+      "GET",
+      "PATCH"
+    ],
+    "/api/v1/tables/{id}/aggregate": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/tables/{id}/ai-extract": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/ai/fill": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/batches": [
+      "GET"
+    ],
+    "/api/v1/tables/{id}/batches/commit": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/batches/propose": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/batches/{batch_id}": [
+      "DELETE"
+    ],
+    "/api/v1/tables/{id}/batches/{batch_id}/undo": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/fields": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/fields/preview-formula": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/fields/reorder": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/fields/{field_id}": [
+      "DELETE",
+      "PATCH"
+    ],
+    "/api/v1/tables/{id}/fields/{field_id}/impact": [
+      "GET"
+    ],
+    "/api/v1/tables/{id}/fields/{field_id}/index": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/import/csv": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/link-candidates": [
+      "GET"
+    ],
+    "/api/v1/tables/{id}/presence": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/promote-physical": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/public-forms": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/tables/{id}/public-forms/{form_id}": [
+      "DELETE",
+      "PATCH"
+    ],
+    "/api/v1/tables/{id}/records": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/tables/{id}/records/bulk": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/records/query": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/records/{record_id}": [
+      "DELETE",
+      "GET",
+      "PATCH"
+    ],
+    "/api/v1/tables/{id}/records/{record_id}/cells": [
+      "PATCH"
+    ],
+    "/api/v1/tables/{id}/records/{record_id}/duplicate": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/records/{record_id}/provenance": [
+      "GET"
+    ],
+    "/api/v1/tables/{id}/records:mget": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/records:search": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/revisions": [
+      "GET"
+    ],
+    "/api/v1/tables/{id}/takeover/cutover": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/takeover/reconcile": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/views": [
+      "POST"
+    ],
+    "/api/v1/tables/{id}/views/{view_id}": [
+      "DELETE",
+      "PATCH"
+    ],
+    "/api/v1/users": [
+      "GET",
+      "POST"
+    ],
+    "/api/v1/users/{id}/disable": [
+      "POST"
+    ],
+    "/api/v1/users/{id}/enable": [
+      "POST"
+    ],
+    "/api/v1/users/{id}/password": [
+      "POST"
+    ],
+    "/api/v1/users/{id}/role": [
+      "PATCH"
+    ],
+    "/api/v1/users/{id}/sessions": [
+      "GET"
+    ],
+    "/api/v1/users/{id}/sessions/revoke-all": [
+      "POST"
+    ],
+    "/api/v1/webhooks/workflows/{token}": [
+      "POST"
+    ],
+    "/api/v1/workflow-credentials/{id}": [
+      "DELETE"
+    ],
+    "/api/v1/workflow-runs/{run_id}": [
+      "GET"
+    ],
+    "/api/v1/workflow-runs/{run_id}/retry": [
+      "POST"
+    ],
+    "/api/v1/workflows/events/catalog": [
+      "GET"
+    ],
+    "/api/v1/workflows/schedule/preview": [
+      "POST"
+    ],
+    "/api/v1/workflows/templates": [
+      "GET"
+    ],
+    "/api/v1/workflows/{id}": [
+      "DELETE",
+      "PATCH",
+      "PUT"
+    ],
+    "/api/v1/workflows/{id}/dry-run": [
+      "POST"
+    ],
+    "/api/v1/workflows/{id}/partial-run": [
+      "POST"
+    ],
+    "/api/v1/workflows/{id}/runs": [
+      "GET"
+    ],
+    "/api/v1/workflows/{id}/toggle": [
+      "PATCH"
+    ],
+    "/api/v1/workflows/{id}/trigger": [
+      "POST"
+    ],
+    "/api/v1/workflows/{id}/webhook/rotate": [
+      "POST"
+    ]
+  }
+}

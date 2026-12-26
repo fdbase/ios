@@ -10,7 +10,10 @@ import Foundation
 /// - Built-in SQLite FTS5 `<1ms` local search (English prefix + CJK phrase indexing)
 /// - Single-DB atomic outbox (zero cross-DB `outbox_index` dependency), retry scheduling, 409 conflict & dead-letter transition, and coalesced offline `mark_read` queue
 /// - Explicit WAL checkpointing & 64 MB disk quota LRU eviction
-public actor SQLiteOfflineCacheStore: OfflineCacheStoreProtocol {
+public actor SQLiteOfflineCacheStore:
+    OfflineCacheStoreProtocol,
+    OfflineSearchStoreProtocol,
+    OfflineMaintenanceStoreProtocol {
     public typealias ClockEpochMs = @Sendable () -> Int64
 
     public static let defaultMaxOutboxAttempts: Int = 8
@@ -123,6 +126,13 @@ public actor SQLiteOfflineCacheStore: OfflineCacheStoreProtocol {
         }
         let conn = try serverDatabase(for: clean)
         _ = try conn.checkpointWAL(truncate: truncate)
+    }
+
+    public func checkpointWAL(
+        serverID: String,
+        truncate: Bool = true
+    ) async throws {
+        try await checkpointWAL(for: serverID, truncate: truncate)
     }
 
     /// Enforces a per-server physical disk budget (default `64 MiB`), evicting oldest cached
@@ -246,6 +256,14 @@ public actor SQLiteOfflineCacheStore: OfflineCacheStoreProtocol {
             evictedConversations: evictedConversations,
             evictedApprovals: evictedApprovals
         )
+    }
+
+    @discardableResult
+    public func enforceDiskQuota(
+        serverID: String,
+        maxBytes: Int64 = SQLiteOfflineCacheStore.defaultMaxServerDiskBytes
+    ) async throws -> DiskQuotaReport {
+        try await enforceDiskQuota(for: serverID, maxBytes: maxBytes)
     }
 
     // MARK: - Wipe / Clear
@@ -717,6 +735,14 @@ public actor SQLiteOfflineCacheStore: OfflineCacheStoreProtocol {
     // MARK: - Sub-Millisecond Offline FTS5 Search
 
     /// Queries the per-server SQLite FTS5 inverted index on the concurrent read-only WAL pool.
+    public func searchOffline(
+        serverID: String,
+        query: String,
+        limit: Int = 20
+    ) async throws -> [OfflineSearchHit] {
+        try await searchOffline(for: serverID, query: query, spaceSlug: nil, limit: limit)
+    }
+
     public func searchOffline(
         for serverID: String,
         query: String,
