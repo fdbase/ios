@@ -8,10 +8,24 @@ import Network
 /// so SSE and retry backoffs wake up in `<100ms` instead of sleeping through stale timers.
 public protocol NetworkPathObserving: Sendable {
     var isOnline: Bool { get }
+    /// Monotonically increasing counter incremented whenever connectivity returns or active interface switches.
+    var pathGeneration: UInt64 { get }
     /// Suspends until the network becomes satisfied or switches active primary interface
     /// (e.g. Wi-Fi to 5G handover), or completes immediately on task cancellation.
     func waitForPathWakeup() async
+    /// Race-free wakeup returning immediately if `isOnline && pathGeneration != generation`,
+    /// preventing lost wakeups when an interface handover occurs just before backoff registration.
+    func waitForPathChange(since generation: UInt64) async
     func stop()
+}
+
+public extension NetworkPathObserving {
+    var pathGeneration: UInt64 { 0 }
+
+    func waitForPathChange(since generation: UInt64) async {
+        _ = generation
+        await waitForPathWakeup()
+    }
 }
 
 #if canImport(Network)
@@ -19,6 +33,7 @@ public protocol NetworkPathObserving: Sendable {
 public final class SystemNetworkPathObserver: NetworkPathObserving, @unchecked Sendable {
     private struct State {
         var online: Bool = true
+        var generation: UInt64 = 0
         var interfaceSignature: String = ""
         var hasInitialSnapshot: Bool = false
         var stopped: Bool = false
@@ -46,12 +61,21 @@ public final class SystemNetworkPathObserver: NetworkPathObserving, @unchecked S
         state.withLock { $0.online }
     }
 
+    public var pathGeneration: UInt64 {
+        state.withLock { $0.generation }
+    }
+
     public func waitForPathWakeup() async {
+        let snap = pathGeneration
+        await waitForPathChange(since: snap)
+    }
+
+    public func waitForPathChange(since generation: UInt64) async {
         let id = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 let resumeNow = state.withLock { s -> Bool in
-                    if s.stopped {
+                    if s.stopped || (s.online && s.generation != generation) {
                         return true
                     }
                     s.waiters[id] = continuation
@@ -103,6 +127,7 @@ public final class SystemNetworkPathObserver: NetworkPathObserving, @unchecked S
             guard becameOnline || interfaceSwitched else {
                 return []
             }
+            s.generation &+= 1
             let waiters = Array(s.waiters.values)
             s.waiters.removeAll()
             return waiters
@@ -129,6 +154,8 @@ public final class SystemNetworkPathObserver: NetworkPathObserving, Sendable {
 public final class ManualNetworkPathObserver: NetworkPathObserving, Sendable {
     private struct State: Sendable {
         var online: Bool
+        var generation: UInt64 = 0
+        var stopped: Bool = false
         var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     }
 
@@ -142,10 +169,15 @@ public final class ManualNetworkPathObserver: NetworkPathObserving, Sendable {
         state.withLock { $0.online }
     }
 
+    public var pathGeneration: UInt64 {
+        state.withLock { $0.generation }
+    }
+
     public func setOnline(_ online: Bool, triggerWakeup: Bool = true) {
         let toWake: [CheckedContinuation<Void, Never>] = state.withLock { s in
             s.online = online
             guard online && triggerWakeup else { return [] }
+            s.generation &+= 1
             let list = Array(s.waiters.values)
             s.waiters.removeAll()
             return list
@@ -158,6 +190,7 @@ public final class ManualNetworkPathObserver: NetworkPathObserving, Sendable {
     public func simulateInterfaceSwitch() {
         let toWake: [CheckedContinuation<Void, Never>] = state.withLock { s in
             s.online = true
+            s.generation &+= 1
             let list = Array(s.waiters.values)
             s.waiters.removeAll()
             return list
@@ -168,11 +201,23 @@ public final class ManualNetworkPathObserver: NetworkPathObserving, Sendable {
     }
 
     public func waitForPathWakeup() async {
+        let snap = pathGeneration
+        await waitForPathChange(since: snap)
+    }
+
+    public func waitForPathChange(since generation: UInt64) async {
         let id = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                state.withLock { s in
+                let resumeNow = state.withLock { s -> Bool in
+                    if s.stopped || (s.online && s.generation != generation) {
+                        return true
+                    }
                     s.waiters[id] = continuation
+                    return false
+                }
+                if resumeNow {
+                    continuation.resume()
                 }
             }
         } onCancel: {
@@ -183,6 +228,7 @@ public final class ManualNetworkPathObserver: NetworkPathObserving, Sendable {
 
     public func stop() {
         let toWake: [CheckedContinuation<Void, Never>] = state.withLock { s in
+            s.stopped = true
             let list = Array(s.waiters.values)
             s.waiters.removeAll()
             return list

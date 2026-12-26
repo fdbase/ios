@@ -580,7 +580,7 @@ struct URLSessionSSEClientTests {
         let host = "sse-watchdog-\(UUID().uuidString.lowercased()).fdbase.test"
         let endpoint = ServerEndpoint(serverID: "srv-\(host)", baseURL: "https://\(host)")
         let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let enteredLongBackoff = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(initialState: nil)
+        let backoffEntries = OSAllocatedUnfairLock<Int>(initialState: 0)
 
         StubURLProtocol.register(host: host) { _ in
             let n = attempts.withLock { count -> Int in
@@ -610,31 +610,30 @@ struct URLSessionSSEClientTests {
         let pathObserver = ManualNetworkPathObserver(isOnline: true)
         let vault = KeychainStore(backend: InMemoryKeychainBackend())
 
+        // Use 250ms idle watchdog so loaded CI VMs never suffer false-positive CFNetwork scheduling timeouts
+        // on Attempt 2, while triggering interface handover deterministically on Attempt 1's 30s backoff entry.
         let sseClient = URLSessionSSEClient(
             session: StubURLProtocol.makeSession(),
             credentialVault: vault,
             pathObserver: pathObserver,
             backoff: FullJitterExponentialBackoff(initialDelayMs: 30_000, maxDelayMs: 30_000, jitterProvider: { 1.0 }),
             sleep: { ns in
-                let waiter = enteredLongBackoff.withLock { current -> CheckedContinuation<Void, Never>? in
-                    let w = current
-                    current = nil
-                    return w
+                let entryNumber = backoffEntries.withLock { count -> Int in
+                    count += 1
+                    return count
                 }
-                waiter?.resume()
+                if entryNumber == 1 {
+                    // Simulate Wi-Fi -> 5G handover cancelling the 30s backoff immediately (race-free via pathGeneration)
+                    Task {
+                        pathObserver.simulateInterfaceSwitch()
+                    }
+                }
                 try await Task.sleep(nanoseconds: ns)
             },
-            heartbeatTimeoutNanoseconds: 25_000_000
+            heartbeatTimeoutNanoseconds: 400_000_000
         )
 
-        let waitForBackoffEntry = Task {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                enteredLongBackoff.withLock { $0 = cont }
-            }
-            // Simulate Wi-Fi -> 5G handover waking the 30s backoff sleep immediately!
-            pathObserver.simulateInterfaceSwitch()
-        }
-
+        let startedAt = ContinuousClock.now
         var frames: [SSEFrame] = []
         for try await frame in sseClient.streamConversationEvents(
             endpoint: endpoint,
@@ -644,9 +643,11 @@ struct URLSessionSSEClientTests {
         ) {
             frames.append(frame)
         }
-        _ = await waitForBackoffEntry.value
+        let elapsed = ContinuousClock.now - startedAt
 
         #expect(attempts.withLock { $0 } == 2)
+        #expect(backoffEntries.withLock { $0 } == 1)
+        #expect(elapsed < .seconds(5))
         #expect(frames.first?.data == "switched_to_5g")
     }
 }

@@ -717,6 +717,7 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
                 retryAttempt = 0
             }
 
+            let pathGenBeforeAttempt = pathObserver?.pathGeneration ?? 0
             let outcome = await connectOnceWithLifecycle(
                 endpoint: endpoint,
                 pathSegments: pathSegments,
@@ -807,7 +808,10 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
                     waitNs = backoff.nextDelayNanoseconds(attempt: retryAttempt)
                 }
                 retryAttempt += 1
-                let sleptOrWoken = await waitBackoffOrNetworkWakeup(waitNs: waitNs)
+                let sleptOrWoken = await waitBackoffOrNetworkWakeup(
+                    waitNs: waitNs,
+                    sincePathGeneration: pathGenBeforeAttempt
+                )
                 if !sleptOrWoken {
                     break
                 }
@@ -817,8 +821,10 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
         continuation.finish()
     }
 
-    /// Races backoff sleep against `NWPathMonitor` network restoration / Wi-Fi<->5G interface handover.
-    private func waitBackoffOrNetworkWakeup(waitNs: UInt64) async -> Bool {
+    /// Races backoff sleep against `NWPathMonitor` network restoration / Wi-Fi<->5G interface handover,
+    /// checking `sincePathGeneration` atomically so handovers occurring during disconnect or before
+    /// continuation registration are never missed.
+    private func waitBackoffOrNetworkWakeup(waitNs: UInt64, sincePathGeneration: UInt64) async -> Bool {
         guard let pathObserver else {
             do {
                 try await sleep(waitNs)
@@ -828,7 +834,15 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
             }
         }
 
+        if pathObserver.isOnline && pathObserver.pathGeneration != sincePathGeneration {
+            return !Task.isCancelled
+        }
+
         return await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await pathObserver.waitForPathChange(since: sincePathGeneration)
+                return !Task.isCancelled
+            }
             group.addTask {
                 do {
                     try await self.sleep(waitNs)
@@ -836,10 +850,6 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
                 } catch {
                     return false
                 }
-            }
-            group.addTask {
-                await pathObserver.waitForPathWakeup()
-                return !Task.isCancelled
             }
             let first = await group.next() ?? false
             group.cancelAll()
@@ -933,7 +943,11 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
         let dataTask = session.dataTask(with: request)
         dataTask.delegate = taskDelegate
 
-        let watchdogIntervalNs = max(UInt64(5_000_000), min(heartbeatTimeoutNanoseconds / 3, 5_000_000_000))
+        let resumeTimeNs = DispatchTime.now().uptimeNanoseconds
+        activityNs.withLock { $0 = resumeTimeNs }
+        dataTask.resume()
+
+        let watchdogIntervalNs = max(UInt64(10_000_000), min(heartbeatTimeoutNanoseconds / 3, 5_000_000_000))
         let heartbeatLimitNs = heartbeatTimeoutNanoseconds
         let watchdogTask = Task {
             while !Task.isCancelled && heartbeatLimitNs > 0 {
@@ -957,8 +971,6 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
             watchdogTask.cancel()
             dataTask.cancel()
         }
-
-        dataTask.resume()
 
         var httpResponse: HTTPURLResponse?
         var errorBodyData = Data()
