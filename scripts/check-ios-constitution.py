@@ -29,6 +29,10 @@ FEATURE_TARGETS = frozenset({
     "FeatureChat",
     "FeatureApprovals",
     "FeatureSpaces",
+    "FeatureKB",
+    "FeatureTables",
+    "FeatureCalendar",
+    "FeatureOntology",
     "FeatureSettings",
 })
 
@@ -64,6 +68,10 @@ ALLOWED_LOCAL_DEPS: dict[str, frozenset[str]] = {
     "FeatureChat": frozenset({"FDBCore", "ToneUI", "ToneIR"}),
     "FeatureApprovals": frozenset({"FDBCore", "ToneUI", "ToneIR"}),
     "FeatureSpaces": frozenset({"FDBCore", "ToneUI", "ToneIR"}),
+    "FeatureKB": frozenset({"FDBCore", "ToneUI", "ToneIR"}),
+    "FeatureTables": frozenset({"FDBCore", "ToneUI", "ToneIR"}),
+    "FeatureCalendar": frozenset({"FDBCore", "ToneUI", "ToneIR"}),
+    "FeatureOntology": frozenset({"FDBCore", "ToneUI", "ToneIR"}),
     "FeatureSettings": frozenset({"FDBCore", "ToneUI", "ToneIR"}),
     "FDBAppShell": ALL_LOCAL_TARGETS - {"FDBAppShell"},
 }

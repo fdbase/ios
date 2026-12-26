@@ -508,12 +508,18 @@ public struct SessionInfo: Sendable, Codable, Equatable, Hashable, Identifiable 
 
     /// Calm, human-readable device identity preferring explicit client labels while rescuing
     /// unrecognized native `FDBase-iOS` / `FDBase-Android` / `FDBase-Desktop` User-Agent strings
-    /// from generic server fallbacks such as `Browser · Unknown OS`.
+    /// from generic server fallbacks such as `Browser · Unknown OS` or `Mobile · iOS`.
     public var displayClientLabel: String {
         let trimmedLabel = ResilientDecode.nonBlank(clientLabel)
         let isGenericFallback = trimmedLabel.map { label in
             let lower = label.lowercased()
-            return lower.contains("unknown os") || lower == "browser" || lower == "unknown"
+            return lower.contains("unknown os")
+                || lower == "browser"
+                || lower == "unknown"
+                || lower == "unknown client"
+                || lower == "mobile · ios"
+                || lower == "mobile · android"
+                || lower == "mobile · unknown os"
         } ?? true
 
         if !isGenericFallback, let trimmedLabel {
@@ -521,18 +527,38 @@ public struct SessionInfo: Sendable, Codable, Equatable, Hashable, Identifiable 
         }
 
         if let ua = ResilientDecode.nonBlank(userAgent) {
-            if ua.contains("FDBase-iOS") {
+            if ua.range(of: "FDBase-iOS", options: .caseInsensitive) != nil {
                 return "FDBase-iOS"
             }
-            if ua.contains("FDBase-Android") {
+            if ua.range(of: "FDBase-Android", options: .caseInsensitive) != nil {
                 return "FDBase-Android"
             }
-            if ua.contains("FDBase-Desktop") {
+            if ua.range(of: "FDBase-Desktop", options: .caseInsensitive) != nil
+                || ua.range(of: "FDBaseDesktop", options: .caseInsensitive) != nil {
                 return "FDBase-Desktop"
             }
         }
 
         return trimmedLabel ?? ResilientDecode.nonBlank(clientKind) ?? "已登录设备"
+    }
+}
+
+/// Canonical Mobile `User-Agent` builder ensuring parity with both current and upgraded
+/// upstream `fdbased` `/api/v1/auth/sessions` User-Agent parsers:
+/// - Prefix `FDBase-iOS/<version>` matches native upstream `FDBase-iOS/...` parsing.
+/// - Platform tokens `(iPhone; iOS; Mobile; Apple)` ensure legacy `fdbased` builds classify
+///   the session as `mobile` (`Mobile · iOS`) instead of `browser` (`Browser · Unknown OS`).
+public enum FDBClientUserAgent: Sendable {
+    public static let defaultVersion = "0.1.0"
+
+    public static var defaultIOS: String {
+        iOS(version: defaultVersion)
+    }
+
+    public static func iOS(version: String = defaultVersion, deviceFamily: String = "iPhone") -> String {
+        let cleanVersion = ResilientDecode.nonBlank(version) ?? defaultVersion
+        let cleanFamily = ResilientDecode.nonBlank(deviceFamily) ?? "iPhone"
+        return "FDBase-iOS/\(cleanVersion) (\(cleanFamily); iOS; Mobile; Apple)"
     }
 }
 

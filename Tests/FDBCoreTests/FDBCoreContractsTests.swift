@@ -761,4 +761,61 @@ struct FDBCoreContractsTests {
         #expect(xssKeyCase != nil)
         #expect(xssKeyCase?.doc.blocks.first?.unknownFields.keys.contains("<script>evil()</script>") == true)
     }
+
+    @Test("Mobile User-Agent parity and SessionInfo.displayClientLabel handle legacy and native upstream fdbased labels")
+    func mobileUserAgentParityAndSessionLabels() {
+        let ua = FDBClientUserAgent.iOS(version: "0.2.0")
+        #expect(ua.hasPrefix("FDBase-iOS/0.2.0"))
+        #expect(ua.contains("iPhone"))
+        #expect(ua.contains("iOS"))
+        #expect(ua.contains("Mobile"))
+
+        let legacyMobileFallback = SessionInfo(
+            id: "s1",
+            clientLabel: "Mobile · iOS",
+            clientKind: "mobile",
+            userAgent: ua
+        )
+        #expect(legacyMobileFallback.displayClientLabel == "FDBase-iOS")
+
+        let legacyAndroidFallback = SessionInfo(
+            id: "s2",
+            clientLabel: "Mobile · Android",
+            clientKind: "mobile",
+            userAgent: "FDBase-Android/0.2.0 (Android; Mobile)"
+        )
+        #expect(legacyAndroidFallback.displayClientLabel == "FDBase-Android")
+
+        let nativeUpstreamLabel = SessionInfo(
+            id: "s3",
+            clientLabel: "FDBase iOS",
+            clientKind: "mobile",
+            userAgent: ua
+        )
+        #expect(nativeUpstreamLabel.displayClientLabel == "FDBase iOS")
+    }
+
+    @Test("Parses expanded M2 workspace deep links (kb, tables, calendar, ontology & canonical resource URIs)")
+    func parsesExpandedWorkspaceDeepLinks() {
+        #expect(
+            FDBDeepLinkParser.parse("fdb://kb/engineering/docs/arch.md")
+                == .kb(spaceSlug: "engineering", path: "docs/arch.md")
+        )
+        #expect(
+            FDBDeepLinkParser.parse("fdb://tables/tbl_deals?space=sales")
+                == .tables(spaceSlug: "sales", tableID: "tbl_deals")
+        )
+        #expect(
+            FDBDeepLinkParser.parse("fdb://calendar/ev_42")
+                == .calendar(eventID: "ev_42")
+        )
+        #expect(
+            FDBDeepLinkParser.parse("fdb://eng/workspace-calendar/event/ev_99")
+                == .calendar(eventID: "ev_99")
+        )
+        #expect(
+            FDBDeepLinkParser.parse("fdb://supply/ontology/purchase_order/procurement:po_101")
+                == .ontology(spaceSlug: "supply", namespace: "procurement", objectType: "purchase_order", objectID: "po_101")
+        )
+    }
 }

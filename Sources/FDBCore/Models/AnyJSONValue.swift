@@ -135,8 +135,8 @@ public enum AnyJSONValue: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-/// Internal decoding helper for resilient wire DTOs (e.g. string-or-integer identifiers).
-enum ResilientDecode {
+/// Shared decoding & string-normalization helper for resilient wire DTOs and features.
+public enum ResilientDecode: Sendable {
     static func stringOrInt<K: CodingKey>(
         from container: KeyedDecodingContainer<K>,
         forKey key: K
@@ -150,7 +150,7 @@ enum ResilientDecode {
         return nil
     }
 
-    static func nonBlank(_ value: String?) -> String? {
+    public static func nonBlank(_ value: String?) -> String? {
         guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
             return nil

@@ -202,7 +202,7 @@ public final class AppContainer {
             credentialVault: credentialVault,
             urlSessionDelegate: spkiPinningDelegate,
             tlsErrorResolver: Self.makeTLSErrorResolver(pinningDelegate: spkiPinningDelegate),
-            userAgent: FDBVersion.userAgent(version: clientVersion)
+            userAgent: FDBClientUserAgent.iOS(version: clientVersion)
         )
         self.captureSyncClient = resolvedCaptureSyncClient
         self.voiceCaptureBaseDirectory = voiceCaptureBaseDirectory
@@ -259,10 +259,12 @@ public final class AppContainer {
         #endif
         let oidc = OIDCAuthenticator(allowDebugLoopbackHTTP: allowLoopbackHTTP)
         let biometric = BiometricAuthHelper()
+        let userAgent = FDBClientUserAgent.iOS(version: clientVersion)
         let apiClient = URLSessionFDBAPIClient(
             credentialVault: vault,
             pinningDelegate: pinningDelegate,
             unauthorizedCoordinator: unauthorizedCoordinator,
+            userAgent: userAgent,
             clientVersion: clientVersion,
             logger: logger
         )
@@ -272,6 +274,7 @@ public final class AppContainer {
             unauthorizedCoordinator: unauthorizedCoordinator,
             lifecycleController: lifecycleController,
             pathObserver: pathObserver,
+            userAgent: userAgent,
             clientVersion: clientVersion,
             logger: logger
         )

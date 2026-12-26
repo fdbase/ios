@@ -96,6 +96,8 @@ private struct HubContentView: View {
                         pendingApprovalsCard
                     }
 
+                    workspaceModulesSection
+
                     if !viewModel.extensionApps.isEmpty {
                         extensionAppsSection
                     }
@@ -180,6 +182,91 @@ private struct HubContentView: View {
         }
         .buttonStyle(TonePressButtonStyle(pressedScale: ToneMotion.pressScaleCard))
         .accessibilityLabel("待处理审批 \(viewModel.pendingApprovalsCount) 项")
+    }
+
+    private var workspaceModulesSection: some View {
+        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
+            Text("工作区模块")
+                .toneFont(.lg, weight: .semibold)
+                .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: ToneTokens.Spacing.space3),
+                    GridItem(.flexible(), spacing: ToneTokens.Spacing.space3),
+                ],
+                spacing: ToneTokens.Spacing.space3
+            ) {
+                workspaceModuleTile(
+                    title: "资料库",
+                    subtitle: "目录与文档",
+                    systemImage: "books.vertical",
+                    deepLink: "fdb://kb",
+                    accessibilityID: "hub_module_kb"
+                )
+                workspaceModuleTile(
+                    title: "多维表",
+                    subtitle: "卡片与表格",
+                    systemImage: "tablecells",
+                    deepLink: "fdb://tables",
+                    accessibilityID: "hub_module_tables"
+                )
+                workspaceModuleTile(
+                    title: "日程",
+                    subtitle: "活动与忙闲",
+                    systemImage: "calendar",
+                    deepLink: "fdb://calendar",
+                    accessibilityID: "hub_module_calendar"
+                )
+                workspaceModuleTile(
+                    title: "关联内容",
+                    subtitle: "实体与操作",
+                    systemImage: "point.3.connected.trianglepath.dotted",
+                    deepLink: "fdb://ontology",
+                    accessibilityID: "hub_module_ontology"
+                )
+            }
+        }
+    }
+
+    private func workspaceModuleTile(
+        title: String,
+        subtitle: String,
+        systemImage: String,
+        deepLink: String,
+        accessibilityID: String
+    ) -> some View {
+        Button {
+            viewModel.openDeepLink(deepLink)
+        } label: {
+            ToneCard(padding: ToneTokens.Spacing.space3) {
+                HStack(spacing: ToneTokens.Spacing.space2) {
+                    Image(systemName: systemImage)
+                        .font(.system(size: ToneTokens.TouchTargets.iconMd, weight: .medium))
+                        .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
+                        .frame(width: ToneTokens.TouchTargets.iconXl, height: ToneTokens.TouchTargets.iconXl)
+                        .background(theme.colors.bgSubtle.color(for: colorScheme))
+                        .toneClipped(.md)
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: ToneTokens.Spacing.space0_5) {
+                        Text(title)
+                            .toneFont(.sm, weight: .semibold)
+                            .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                            .lineLimit(1)
+                        Text(subtitle)
+                            .toneFont(.xs, weight: .regular)
+                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: ToneTokens.TouchTargets.iosMinPt)
+            }
+        }
+        .buttonStyle(TonePressButtonStyle(pressedScale: ToneMotion.pressScaleCard))
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(accessibilityID)
     }
 
     private var extensionAppsSection: some View {

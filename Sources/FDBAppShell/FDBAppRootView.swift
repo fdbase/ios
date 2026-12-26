@@ -5,11 +5,15 @@ import FDBPersistence
 import FDBSecurity
 import FDBSystemIntegrations
 import FeatureApprovals
+import FeatureCalendar
 import FeatureChat
 import FeatureHub
+import FeatureKB
 import FeatureOnboarding
+import FeatureOntology
 import FeatureSettings
 import FeatureSpaces
+import FeatureTables
 import Network
 import SwiftUI
 import ToneIR
@@ -75,6 +79,27 @@ private struct OutboxChatDraftPayload: Codable, Sendable {
     }
 }
 
+/// Active M2 expanded workspace module destination routed via canonical `fdb://` deep links.
+public enum FDBWorkspaceModuleDestination: Sendable, Equatable, Hashable, Identifiable {
+    case kb(spaceSlug: String? = nil, path: String? = nil)
+    case tables(spaceSlug: String? = nil, tableID: String? = nil)
+    case calendar(eventID: String? = nil)
+    case ontology(spaceSlug: String? = nil, namespace: String? = nil, objectType: String? = nil, objectID: String? = nil)
+
+    public var id: String {
+        switch self {
+        case let .kb(spaceSlug, path):
+            return "kb::\(spaceSlug ?? "")::\(path ?? "")"
+        case let .tables(spaceSlug, tableID):
+            return "tables::\(spaceSlug ?? "")::\(tableID ?? "")"
+        case let .calendar(eventID):
+            return "calendar::\(eventID ?? "")"
+        case let .ontology(spaceSlug, namespace, objectType, objectID):
+            return "ontology::\(spaceSlug ?? "")::\(namespace ?? "")::\(objectType ?? "")::\(objectID ?? "")"
+        }
+    }
+}
+
 /// Composition root router & lifecycle coordinator for `FDBAppShell`.
 @Observable
 @MainActor
@@ -86,6 +111,7 @@ public final class FDBAppShellRouter {
     public var isAddingServer: Bool = false
     public var selectedTab: FDBMainTab = .hub
     public var activeChatConversationID: String?
+    public var activeWorkspaceModule: FDBWorkspaceModuleDestination?
     public var deepLinkedApprovalID: String?
     public var deepLinkedSpaceSlug: String?
     public var deepLinkedSpaceFile: DeepLinkedSpaceFileTarget?
@@ -381,6 +407,7 @@ public final class FDBAppShellRouter {
         workspaceMeetingsAvailable = false
         isAddingServer = false
         activeChatConversationID = nil
+        activeWorkspaceModule = nil
         deepLinkedApprovalID = nil
         deepLinkedSpaceSlug = nil
         deepLinkedSpaceFile = nil
@@ -433,6 +460,7 @@ public final class FDBAppShellRouter {
         mustChangePasswordRequired = false
         workspaceMeetingsAvailable = false
         activeChatConversationID = nil
+        activeWorkspaceModule = nil
         deepLinkedApprovalID = nil
         deepLinkedSpaceSlug = nil
         deepLinkedSpaceFile = nil
@@ -535,6 +563,7 @@ public final class FDBAppShellRouter {
             }
             isAddingServer = false
             activeChatConversationID = nil
+            activeWorkspaceModule = nil
             deepLinkedApprovalID = nil
             deepLinkedSpaceSlug = nil
             deepLinkedSpaceFile = nil
@@ -546,6 +575,7 @@ public final class FDBAppShellRouter {
                 return
             }
             isAddingServer = false
+            activeWorkspaceModule = nil
             if let validConvID = Self.nonBlank(conversationID) {
                 activeChatConversationID = validConvID
             } else {
@@ -561,6 +591,7 @@ public final class FDBAppShellRouter {
             }
             isAddingServer = false
             activeChatConversationID = nil
+            activeWorkspaceModule = nil
             deepLinkedApprovalID = nil
             selectedTab = .approvals
 
@@ -571,6 +602,7 @@ public final class FDBAppShellRouter {
             }
             isAddingServer = false
             activeChatConversationID = nil
+            activeWorkspaceModule = nil
             deepLinkedApprovalID = approvalID
             if !shouldShowApprovalsTab {
                 pendingApprovalsCount = max(1, pendingApprovalsCount)
@@ -584,6 +616,7 @@ public final class FDBAppShellRouter {
             }
             isAddingServer = false
             activeChatConversationID = nil
+            activeWorkspaceModule = nil
             deepLinkedSpaceSlug = nil
             deepLinkedSpaceFile = nil
             selectedTab = .spaces
@@ -595,6 +628,7 @@ public final class FDBAppShellRouter {
             }
             isAddingServer = false
             activeChatConversationID = nil
+            activeWorkspaceModule = nil
             deepLinkedSpaceFile = nil
             deepLinkedSpaceSlug = slug
             selectedTab = .spaces
@@ -606,6 +640,7 @@ public final class FDBAppShellRouter {
             }
             isAddingServer = false
             activeChatConversationID = nil
+            activeWorkspaceModule = nil
             deepLinkedSpaceSlug = slug
             deepLinkedSpaceFile = DeepLinkedSpaceFileTarget(slug: slug, path: path)
             selectedTab = .spaces
@@ -617,6 +652,7 @@ public final class FDBAppShellRouter {
             }
             isAddingServer = false
             activeChatConversationID = nil
+            activeWorkspaceModule = nil
             deepLinkedSpaceSlug = slug
             if let cleanPath = Self.nonBlank(path), Self.looksLikePreviewableFilePath(cleanPath) {
                 deepLinkedSpaceFile = DeepLinkedSpaceFileTarget(slug: slug, path: cleanPath)
@@ -632,9 +668,39 @@ public final class FDBAppShellRouter {
             }
             isAddingServer = false
             activeChatConversationID = nil
+            activeWorkspaceModule = nil
             deepLinkedSpaceFile = nil
             deepLinkedSpaceSlug = slug
             selectedTab = .spaces
+
+        case let .kb(spaceSlug, path):
+            guard activeServer != nil else { return }
+            isAddingServer = false
+            activeChatConversationID = nil
+            activeWorkspaceModule = .kb(spaceSlug: spaceSlug, path: path)
+
+        case let .tables(spaceSlug, tableID):
+            guard activeServer != nil else { return }
+            isAddingServer = false
+            activeChatConversationID = nil
+            activeWorkspaceModule = .tables(spaceSlug: spaceSlug, tableID: tableID)
+
+        case let .calendar(eventID):
+            guard activeServer != nil else { return }
+            isAddingServer = false
+            activeChatConversationID = nil
+            activeWorkspaceModule = .calendar(eventID: eventID)
+
+        case let .ontology(spaceSlug, namespace, objectType, objectID):
+            guard activeServer != nil else { return }
+            isAddingServer = false
+            activeChatConversationID = nil
+            activeWorkspaceModule = .ontology(
+                spaceSlug: spaceSlug,
+                namespace: namespace,
+                objectType: objectType,
+                objectID: objectID
+            )
 
         case .settings:
             guard activeServer != nil else {
@@ -643,6 +709,7 @@ public final class FDBAppShellRouter {
             }
             isAddingServer = false
             activeChatConversationID = nil
+            activeWorkspaceModule = nil
             selectedTab = .settings
         }
     }
@@ -1230,6 +1297,7 @@ public final class FDBAppShellRouter {
         workspaceMeetingsAvailable = false
         isAddingServer = false
         activeChatConversationID = nil
+        activeWorkspaceModule = nil
         deepLinkedApprovalID = nil
         deepLinkedSpaceSlug = nil
         deepLinkedSpaceFile = nil
@@ -1639,6 +1707,21 @@ private struct AuthenticatedShellView: View {
                         Task { await router.handleLoggedOut(using: container) }
                     }
                 )
+            } else if let moduleDestination = router.activeWorkspaceModule {
+                WorkspaceModuleHostView(
+                    endpoint: ServerEndpoint(serverID: server.id, baseURL: server.baseURL),
+                    destination: moduleDestination,
+                    container: container,
+                    onNavigateBack: {
+                        router.activeWorkspaceModule = nil
+                    },
+                    onSessionExpired: {
+                        Task { await router.handleSessionExpired(using: container) }
+                    },
+                    onOpenDeepLink: onOpenDeepLinkURI,
+                    onOpenExternalURL: onOpenExternalCandidate
+                )
+                .id("\(server.id)::\(moduleDestination.id)")
             } else {
                 NavigationStack(path: chatNavigationBinding) {
                     adaptiveWorkspaceLayout(tabs: tabs)
@@ -2353,6 +2436,219 @@ private extension View {
         #else
         self
         #endif
+    }
+}
+
+private struct WorkspaceModuleHostView: View {
+    let endpoint: ServerEndpoint
+    let destination: FDBWorkspaceModuleDestination
+    let container: AppContainer
+    let onNavigateBack: () -> Void
+    let onSessionExpired: @MainActor () -> Void
+    let onOpenDeepLink: @MainActor (String) -> Void
+    let onOpenExternalURL: @MainActor (String) -> Void
+
+    var body: some View {
+        switch destination {
+        case let .kb(spaceSlug, path):
+            KBHostView(
+                endpoint: endpoint,
+                spaceSlug: spaceSlug,
+                path: path,
+                container: container,
+                onNavigateBack: onNavigateBack,
+                onSessionExpired: onSessionExpired,
+                onOpenDeepLink: onOpenDeepLink
+            )
+        case let .tables(spaceSlug, tableID):
+            TablesHostView(
+                endpoint: endpoint,
+                spaceSlug: spaceSlug,
+                tableID: tableID,
+                container: container,
+                onNavigateBack: onNavigateBack,
+                onSessionExpired: onSessionExpired
+            )
+        case let .calendar(eventID):
+            CalendarHostView(
+                endpoint: endpoint,
+                eventID: eventID,
+                container: container,
+                onNavigateBack: onNavigateBack,
+                onOpenDeepLink: onOpenDeepLink,
+                onOpenExternalURL: onOpenExternalURL,
+                onSessionExpired: onSessionExpired
+            )
+        case let .ontology(spaceSlug, namespace, objectType, objectID):
+            OntologyHostView(
+                endpoint: endpoint,
+                spaceSlug: spaceSlug,
+                namespace: namespace,
+                objectType: objectType,
+                objectID: objectID,
+                container: container,
+                onNavigateBack: onNavigateBack,
+                onOpenDeepLink: onOpenDeepLink,
+                onSessionExpired: onSessionExpired
+            )
+        }
+    }
+}
+
+private struct KBHostView: View {
+    @State private var viewModel: KBViewModel
+    let spaceSlug: String?
+    let path: String?
+    let onNavigateBack: () -> Void
+
+    init(
+        endpoint: ServerEndpoint,
+        spaceSlug: String?,
+        path: String?,
+        container: AppContainer,
+        onNavigateBack: @escaping () -> Void,
+        onSessionExpired: @escaping @MainActor () -> Void,
+        onOpenDeepLink: @escaping @MainActor (String) -> Void
+    ) {
+        self.spaceSlug = spaceSlug
+        self.path = path
+        self.onNavigateBack = onNavigateBack
+        self._viewModel = State(
+            initialValue: KBViewModel(
+                endpoint: endpoint,
+                apiClient: container.apiClient,
+                offlineCacheStore: container.offlineCacheStore,
+                onSessionExpired: onSessionExpired,
+                onOpenDeepLink: onOpenDeepLink
+            )
+        )
+    }
+
+    var body: some View {
+        KBRootView(
+            viewModel: viewModel,
+            initialSpaceSlug: spaceSlug,
+            initialPath: path,
+            onNavigateBack: onNavigateBack
+        )
+    }
+}
+
+private struct TablesHostView: View {
+    @State private var viewModel: TablesViewModel
+    let spaceSlug: String?
+    let tableID: String?
+    let onNavigateBack: () -> Void
+
+    init(
+        endpoint: ServerEndpoint,
+        spaceSlug: String?,
+        tableID: String?,
+        container: AppContainer,
+        onNavigateBack: @escaping () -> Void,
+        onSessionExpired: @escaping @MainActor () -> Void
+    ) {
+        self.spaceSlug = spaceSlug
+        self.tableID = tableID
+        self.onNavigateBack = onNavigateBack
+        self._viewModel = State(
+            initialValue: TablesViewModel(
+                endpoint: endpoint,
+                apiClient: container.apiClient,
+                onSessionExpired: onSessionExpired
+            )
+        )
+    }
+
+    var body: some View {
+        TablesRootView(
+            viewModel: viewModel,
+            initialSpaceSlug: spaceSlug,
+            initialTableID: tableID,
+            onNavigateBack: onNavigateBack
+        )
+    }
+}
+
+private struct CalendarHostView: View {
+    @State private var viewModel: CalendarViewModel
+    let eventID: String?
+    let onNavigateBack: () -> Void
+
+    init(
+        endpoint: ServerEndpoint,
+        eventID: String?,
+        container: AppContainer,
+        onNavigateBack: @escaping () -> Void,
+        onOpenDeepLink: @escaping @MainActor (String) -> Void,
+        onOpenExternalURL: @escaping @MainActor (String) -> Void,
+        onSessionExpired: @escaping @MainActor () -> Void
+    ) {
+        self.eventID = eventID
+        self.onNavigateBack = onNavigateBack
+        self._viewModel = State(
+            initialValue: CalendarViewModel(
+                endpoint: endpoint,
+                apiClient: container.apiClient,
+                onOpenDeepLink: onOpenDeepLink,
+                onOpenExternalURL: onOpenExternalURL,
+                onSessionExpired: onSessionExpired
+            )
+        )
+    }
+
+    var body: some View {
+        CalendarRootView(
+            viewModel: viewModel,
+            initialEventID: eventID,
+            onNavigateBack: onNavigateBack
+        )
+    }
+}
+
+private struct OntologyHostView: View {
+    @State private var viewModel: OntologyViewModel
+    let spaceSlug: String?
+    let namespace: String?
+    let objectType: String?
+    let objectID: String?
+    let onNavigateBack: () -> Void
+
+    init(
+        endpoint: ServerEndpoint,
+        spaceSlug: String?,
+        namespace: String?,
+        objectType: String?,
+        objectID: String?,
+        container: AppContainer,
+        onNavigateBack: @escaping () -> Void,
+        onOpenDeepLink: @escaping @MainActor (String) -> Void,
+        onSessionExpired: @escaping @MainActor () -> Void
+    ) {
+        self.spaceSlug = spaceSlug
+        self.namespace = namespace
+        self.objectType = objectType
+        self.objectID = objectID
+        self.onNavigateBack = onNavigateBack
+        self._viewModel = State(
+            initialValue: OntologyViewModel(
+                endpoint: endpoint,
+                apiClient: container.apiClient,
+                onOpenDeepLink: onOpenDeepLink,
+                onSessionExpired: onSessionExpired
+            )
+        )
+    }
+
+    var body: some View {
+        OntologyRootView(
+            viewModel: viewModel,
+            initialSpaceSlug: spaceSlug,
+            initialNamespace: namespace,
+            initialObjectType: objectType,
+            initialObjectID: objectID,
+            onNavigateBack: onNavigateBack
+        )
     }
 }
 

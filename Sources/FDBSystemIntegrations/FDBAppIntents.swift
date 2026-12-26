@@ -51,6 +51,39 @@ public enum FDBSystemRoute: Sendable, Equatable, Hashable {
                     return "fdb://\(slug)/ontology/\(subpath)"
                 }
                 return "fdb://\(slug)/ontology"
+            case let .kb(spaceSlug, path):
+                if let spaceSlug, !spaceSlug.isEmpty {
+                    if let path, !path.isEmpty {
+                        return "fdb://kb/\(spaceSlug)/\(path)"
+                    }
+                    return "fdb://kb/\(spaceSlug)"
+                }
+                return "fdb://kb"
+            case let .tables(spaceSlug, tableID):
+                var base = "fdb://tables"
+                if let tableID, !tableID.isEmpty {
+                    base += "/\(tableID)"
+                }
+                if let spaceSlug, !spaceSlug.isEmpty {
+                    base += "?space=\(spaceSlug)"
+                }
+                return base
+            case let .calendar(eventID):
+                if let eventID, !eventID.isEmpty {
+                    return "fdb://calendar/\(eventID)"
+                }
+                return "fdb://calendar"
+            case let .ontology(spaceSlug, namespace, objectType, objectID):
+                if let spaceSlug, !spaceSlug.isEmpty,
+                   let namespace, !namespace.isEmpty,
+                   let objectType, !objectType.isEmpty,
+                   let objectID, !objectID.isEmpty {
+                    return "fdb://\(spaceSlug)/ontology/\(objectType)/\(namespace):\(objectID)"
+                }
+                if let spaceSlug, !spaceSlug.isEmpty {
+                    return "fdb://ontology/\(spaceSlug)"
+                }
+                return "fdb://ontology"
             case .pair, .authCallback:
                 return FDBSystemDeepLinkBridge.hubURI
             }

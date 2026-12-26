@@ -15,6 +15,10 @@ public enum FDBDeepLink: Sendable, Codable, Equatable, Hashable, CustomStringCon
     case spaceKB(slug: String, path: String? = nil)
     case spaceTable(slug: String, tableID: String? = nil)
     case spaceOntology(slug: String, subpath: String? = nil)
+    case kb(spaceSlug: String? = nil, path: String? = nil)
+    case tables(spaceSlug: String? = nil, tableID: String? = nil)
+    case calendar(eventID: String? = nil)
+    case ontology(spaceSlug: String? = nil, namespace: String? = nil, objectType: String? = nil, objectID: String? = nil)
     case settings
 
     public var description: String {
@@ -46,6 +50,14 @@ public enum FDBDeepLink: Sendable, Codable, Equatable, Hashable, CustomStringCon
             return "FDBDeepLink.spaceTable(slug=\(slug), tableID=\(tableID ?? "nil"))"
         case let .spaceOntology(slug, subpath):
             return "FDBDeepLink.spaceOntology(slug=\(slug), subpath=\(subpath ?? "nil"))"
+        case let .kb(spaceSlug, path):
+            return "FDBDeepLink.kb(spaceSlug=\(spaceSlug ?? "nil"), path=\(path ?? "nil"))"
+        case let .tables(spaceSlug, tableID):
+            return "FDBDeepLink.tables(spaceSlug=\(spaceSlug ?? "nil"), tableID=\(tableID ?? "nil"))"
+        case let .calendar(eventID):
+            return "FDBDeepLink.calendar(eventID=\(eventID ?? "nil"))"
+        case let .ontology(spaceSlug, namespace, objectType, objectID):
+            return "FDBDeepLink.ontology(spaceSlug=\(spaceSlug ?? "nil"), namespace=\(namespace ?? "nil"), objectType=\(objectType ?? "nil"), objectID=\(objectID ?? "nil"))"
         case .settings:
             return "FDBDeepLink.settings"
         }
@@ -157,6 +169,28 @@ public enum FDBDeepLinkParser: Sendable {
             }
             return .spaces
 
+        case "kb":
+            let slug = segments.first ?? ResilientDecode.nonBlank(query["space"])
+            let pathFromSegments: String? = segments.count > 1 ? segments.dropFirst().joined(separator: "/") : nil
+            let filePath = ResilientDecode.nonBlank(query["path"] ?? query["file"]) ?? pathFromSegments
+            return .kb(spaceSlug: slug, path: filePath)
+
+        case "tables":
+            let spaceSlug = ResilientDecode.nonBlank(query["space"] ?? query["space_slug"])
+            let tableID = segments.first ?? ResilientDecode.nonBlank(query["table"] ?? query["table_id"])
+            return .tables(spaceSlug: spaceSlug, tableID: tableID)
+
+        case "calendar":
+            let eventID = segments.first ?? ResilientDecode.nonBlank(query["event"] ?? query["event_id"])
+            return .calendar(eventID: eventID)
+
+        case "ontology":
+            let spaceSlug = segments.first ?? ResilientDecode.nonBlank(query["space"] ?? query["space_slug"])
+            let namespace = (segments.count >= 2 ? segments[1] : nil) ?? ResilientDecode.nonBlank(query["namespace"])
+            let objectType = (segments.count >= 3 ? segments[2] : nil) ?? ResilientDecode.nonBlank(query["object_type"])
+            let objectID = (segments.count >= 4 ? segments[3] : nil) ?? ResilientDecode.nonBlank(query["object_id"])
+            return .ontology(spaceSlug: spaceSlug, namespace: namespace, objectType: objectType, objectID: objectID)
+
         case "settings":
             return segments.isEmpty ? .settings : nil
 
@@ -199,8 +233,32 @@ public enum FDBDeepLinkParser: Sendable {
             return .spaceTable(slug: spaceSlug, tableID: tableID)
 
         case "ontology":
+            // Support canonical Ontology object URIs:
+            // fdb://<space>/ontology/<objectType>/<namespace>:<objectID>
+            if segments.count >= 3,
+               !segments[1].isEmpty,
+               !segments[2].isEmpty {
+                let objectType = segments[1]
+                let resourceParts = segments[2].split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                if resourceParts.count == 2, !resourceParts[0].isEmpty, !resourceParts[1].isEmpty {
+                    return .ontology(
+                        spaceSlug: spaceSlug,
+                        namespace: String(resourceParts[0]),
+                        objectType: objectType,
+                        objectID: String(resourceParts[1])
+                    )
+                }
+            }
             let subpath = segments.count > 1 ? segments.dropFirst().joined(separator: "/") : nil
             return .spaceOntology(slug: spaceSlug, subpath: subpath)
+
+        case "workspace-calendar":
+            if segments.count >= 3,
+               segments[1].lowercased() == "event",
+               !segments[2].isEmpty {
+                return .calendar(eventID: segments[2])
+            }
+            return nil
 
         case "approvals":
             if segments.count == 3, segments[1].lowercased() == "approval", !segments[2].isEmpty {

@@ -10,6 +10,10 @@ public enum FDBExtensionSlugs {
     public static let workspaceMeetings = "workspace-meetings"
     public static let workspaceMeetingsExtensionID = "fdbase.workspace-meetings"
     public static let workspaceMeetingsCapability = "cap.workspace.meetings/v1"
+
+    public static let workspaceCalendar = "workspace-calendar"
+    public static let workspaceCalendarExtensionID = "fdbase.workspace-calendar"
+    public static let workspaceCalendarCapability = "cap.workspace.calendar/v1"
 }
 
 public enum MobileFallbackMode: String, Sendable, Codable, Equatable, Hashable {
@@ -645,6 +649,16 @@ public struct UIManifest: Sendable, Codable, Equatable, Hashable {
             slug: FDBExtensionSlugs.workspaceMeetings,
             extensionID: FDBExtensionSlugs.workspaceMeetingsExtensionID,
             capability: FDBExtensionSlugs.workspaceMeetingsCapability,
+            additionalCapabilities: additionalCapabilities
+        )
+    }
+
+    /// Returns `true` when the optional `workspace-calendar` plugin is installed and active.
+    public func isWorkspaceCalendarAvailable(additionalCapabilities: [String: Bool] = [:]) -> Bool {
+        hasExtension(
+            slug: FDBExtensionSlugs.workspaceCalendar,
+            extensionID: FDBExtensionSlugs.workspaceCalendarExtensionID,
+            capability: FDBExtensionSlugs.workspaceCalendarCapability,
             additionalCapabilities: additionalCapabilities
         )
     }
