@@ -22,7 +22,7 @@ Harden `FDBSecurity` with physical Keychain slot separation, full Apple `SecTrus
 
 1. **Physical Keychain Slot Separation (`fdbase.session.<id>` vs `fdbase.trust.<id>`)**:
    - **`fdbase.session.<serverID>`**: Stores exclusively short-lived authentication credentials (`bearerToken`, `sessionCookie`, `refreshHint`, `sessionID`, `tokenExpiresAt`). Cleared immediately on logout, `auth_revoked`, or corrupted-payload recovery.
-   - **`fdbase.trust.<serverID>`**: Stores exclusively long-lived TLS SPKI trust anchors (`spkiPins`), completely decoupled from session lifecycle. Preserved across logout and session corruption recovery; deleted **only** when the user explicitly removes the server profile or resets trust (`deleteTrustPins`).
+   - **`fdbase.trust.<serverID>`**: Stores exclusively long-lived TLS SPKI trust anchors (`spkiPins`), completely decoupled from session lifecycle. Preserved across `KeychainStore.clearServer(_:)`, transient session expiry (`FDBAppShellRouter.handleSessionExpired`), and session corruption recovery; evicted **only** when the user explicitly signs out/removes the workspace (`FDBAppShellRouter.handleLoggedOut`, which calls `AppContainer.evictSPKIPins(for:)` → `spkiPinningDelegate.clearPins(for:)`) or resets trust via `KeychainStore.clearTrustPins(for:)` / `KeychainStore.deleteServerCompletely(_:)`.
    - Both slots enforce `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (never synced via iCloud Keychain) and transparently migrate legacy combined Keychain entries on read.
 2. **Real `SecTrust` Evaluation, Private-CA Anchoring & Canonical `(host, port)` Indexing**:
    - `SPKIPinningDelegate` indexes pins by canonicalized `(host, port)` with RFC 3986 IPv6 bracket normalization (`[addr]`) and maintains a bounded FIFO TLS error queue for accurate `HumanError` reporting.
@@ -48,8 +48,8 @@ Harden `FDBSecurity` with physical Keychain slot separation, full Apple `SecTrus
 ## 4. Consequences
 
 - **Positive**:
-  - Logout, remote session revocation (`GET /api/v1/auth/events`), and corrupted session recovery never weaken TLS pinning for a paired server.
+  - `KeychainStore.clearServer(_:)`, transient session expiry / remote session revocation (`GET /api/v1/auth/events` → `FDBAppShellRouter.handleSessionExpired`), and corrupted session recovery never weaken TLS pinning for a paired server.
   - Private-CA enterprise deployments get true Apple `SecTrust` signature + SAN verification without disabling ATS or requiring MDM root profile installation for initial pairing.
   - IPv6 literals and custom ports resolve deterministically without pin collisions.
 - **Trade-offs**:
-  - Removing a server profile requires calling both session wipe and explicit `deleteTrustPins(for:)` in `AppContainer`; covered by contract and E2E tests in `Tests/FDBSecurityTests/KeychainStoreTests.swift`, `SPKIPinningTests.swift`, `SafeLoggerAndBiometricTests.swift`, and `Tests/FDBNetworkingTests/OIDCAndSPKIEndToEndTests.swift`.
+  - Explicit full workspace sign-out/removal (`FDBAppShellRouter.handleLoggedOut`) requires wiping the session slot (`KeychainStore.clearServer(_:)`) and explicitly evicting trust pins via `AppContainer.evictSPKIPins(for:)` (calling `spkiPinningDelegate.clearPins(for:)`) or `KeychainStore.clearTrustPins(for:)` / `KeychainStore.deleteServerCompletely(_:)` in `Sources/FDBSecurity/KeychainStore.swift` & `Sources/FDBAppShell/AppContainer.swift`; covered by contract and E2E tests in `Tests/FDBSecurityTests/KeychainStoreTests.swift`, `SPKIPinningTests.swift`, `SafeLoggerAndBiometricTests.swift`, and `Tests/FDBAppShellTests/OIDCAndSPKIEndToEndTests.swift`.

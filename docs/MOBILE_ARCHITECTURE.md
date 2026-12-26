@@ -146,7 +146,7 @@ FDBase 服务端核心实时推送均基于标准 HTTP SSE（`text/event-stream`
    - 客户端永不内嵌 PG17 / Docker / S3；
    - 严禁下载并执行任何远程 JS/DEX/Mach-O 补丁；云端插件在移动端仅通过 **L1 声明式 Tone IR（JSON）** 原生渲染，且每份载荷必须经过与 `pkg/extsdk/tone_ir.go` 等价的强校验器（白名单 14 积木 + 9 图表 + `fld_*` + `ontology://`/`action://` + `depth ≤ 16` + `count ≤ 200` + `size ≤ 512 KiB` + 零 XSS 键值扫描）。
 2. **硬件级凭据隔离与物理分槽（Keychain / Keystore · [ADR-0002](adr/ADR-0002-keychain-trust-session-split-and-private-ca-pinning.md)）**：
-   - **iOS 物理双槽隔离**：将短期认证凭据（`fdbase.session.<serverID>`）与长期 TLS SPKI 信任锚点（`fdbase.trust.<serverID>`）物理拆分为独立 Keychain 槽位，均采用 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`（严禁同步至 iCloud Keychain）。退出登录、远端会话吊销或损坏会话清理仅擦除 `fdbase.session.<serverID>`，绝不降级已钉扎的 TOFU 信任保护；`BiometricAuthHelper` 采用 **fail-closed** 策略（任何生物识别异常、取消或锁定均拒绝放行）。
+   - **iOS 物理双槽隔离**：将短期认证凭据（`fdbase.session.<serverID>`）与长期 TLS SPKI 信任锚点（`fdbase.trust.<serverID>`）物理拆分为独立 Keychain 槽位，均采用 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`（严禁同步至 iCloud Keychain）。`KeychainStore.clearServer(_:)`、临时会话过期/远端会话吊销（`FDBAppShellRouter.handleSessionExpired`）与损坏会话清理仅擦除 `fdbase.session.<serverID>`，绝不降级已钉扎的 TOFU 信任保护；仅在显式完整退出/移除工作区（`FDBAppShellRouter.handleLoggedOut`）或手动重置信任时，才通过 `AppContainer.evictSPKIPins(for:)`（调用 `spkiPinningDelegate.clearPins(for:)`）或 `KeychainStore.clearTrustPins(for:)` / `KeychainStore.deleteServerCompletely(_:)` 一并清除 `fdbase.trust.<serverID>`。`BiometricAuthHelper` 采用 **fail-closed** 策略（任何生物识别异常、取消或锁定均拒绝放行）。
    - **Android**：使用 Android Keystore（优先 StrongBox / TEE 硬件背书 AES-256-GCM 密钥）加密凭据存储，禁用 `android:allowBackup="true"` 及云端 Auto Backup 导出凭据与缓存库，敏感审批/密钥页按租户策略支持 `FLAG_SECURE` 防截屏。
    - **按 `serverId` 严格物理隔离**：不同 FDBase 实例的 Token、缓存数据库、WAV 音频分片与文件预览沙箱目录严格分桶，切服时内存状态全量清零。
 3. **传输安全与私有局域网 TLS / 私有 CA `SecTrust` 锚定（[ADR-0002](adr/ADR-0002-keychain-trust-session-split-and-private-ca-pinning.md)）**：
@@ -163,8 +163,8 @@ FDBase 服务端核心实时推送均基于标准 HTTP SSE（`text/event-stream`
      - **所有高危与治理写入（HITL `approvals/{id}/decide`、Ontology `actions/{type}/execute`、权限/会话变更）严禁离线乐观假成功**，必须实时在线获得服务端 2xx 审计回执后才变更 UI 终态，并携带幂等键防弱网重复提交；
      - 离线只读态下统一遵循《人机交互宪法》：仅在断网时于顶栏温和提示「当前离线，已显示缓存内容」，网络恢复正常即自动静默消失（严禁常驻「在线」绿点自夸条）。
 5. **L2 iframe / `trusted_esm` 槽位移动端优雅降级（`ADR-0005 §2.4`）**：
-   - `GET /api/v1/extensions/ui-manifest` 返回的每个槽位支持动态 `tone_ir_endpoint` 拉取、`tone_ir_compact` 移动端精简载荷以及 `trusted_esm` / `l2_iframe` / `l3_iframe` 渲染分层；
-   - 若非 L1 槽位未声明 `meta.platforms` 或不含 `"mobile"`：优先渲染 `tone_ir_compact` 原生视图，否则按 `meta.mobile_fallback.mode` 执行确定性降级——`"hide"` 直接隐藏入口，`"summary_card"` 渲染原生 Tone 摘要卡片并附安全外链按钮（调用系统浏览器 `SFSafariViewController` / Custom Tabs 打开，且 `entry_url` 必须通过 `allowed_entry_origins` 白名单校验，拒绝 `javascript:`/`data:`/`http:`/`..` 路径穿越）；
+   - `GET /api/v1/extensions/ui-manifest` 返回的每个槽位支持动态 `tone_ir_endpoint` 拉取、`meta.mobile_fallback.mode` 移动端降级策略以及 `trusted_esm` / `l2_iframe` / `l3_iframe` 渲染分层；
+   - 若非 L1 / `trusted_esm` 槽位未声明 `meta.platforms` 或不含 `"mobile"`，按 `meta.mobile_fallback.mode` 执行确定性降级：`"tone_ir_compact"`（`MobileFallbackMode.toneIRCompact`，定义于 `Sources/FDBCore/Models/UIManifestModels.swift` 并由 `Sources/ToneIR/Manifest/SlotDegrader.swift` 处理，非独立槽位载荷字段）将槽位路由至声明的 `tone_ir_endpoint`、内嵌 `meta.tone_ir` 或默认回退路径 `/api/v1/ext/routes/<slug>/mobile/summary` 原生渲染；`"hide"` 直接隐藏入口；`"summary_card"` 渲染原生 Tone 摘要卡片并附安全外链按钮（调用系统浏览器 `SFSafariViewController` / Custom Tabs 打开，且 `entry_url` 必须通过 `allowed_entry_origins` 白名单校验，拒绝 `javascript:`/`data:`/`http:`/`..` 路径穿越）；
    - 即使某 L2 槽位显式声明支持 `"mobile"`，也禁止授予其宿主 Token 访问权，仅允许隔离的零特权视图承载。
 6. **全栈错误人话边界（Error-to-Human Boundary）**：
    - 移动端 HTTP 层统一解析 RFC 9457 `application/problem+json`（含 `code`、`status`、`detail` 与 Huma 422 字段级 `errors[]`），通过中央 `HumanErrorPresenter` 映射为本地化 L0 人话与可恢复动作；

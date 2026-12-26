@@ -149,8 +149,8 @@
 
 1. **L1 声明式积木（`render_tier == "l1_block"`）与动态拉取（`tone_ir_endpoint`）**：只要通过本地 Tone IR 安全校验且未在 `meta.platforms` 中显式排除 `"mobile"`，100% 原生渲染（零 WebView 开销），并由 `DynamicToneIRSlotController` 支持实时拉取 `tone_ir_endpoint` 与 `ToneIRActionDispatcher` 动作回写。
 2. **`trusted_esm` 与 L2/L3 外部 iframe（`render_tier == "trusted_esm" | "l2_iframe" | "l3_iframe"`）**：
-   - 若槽位附带移动端精简声明载荷 **`tone_ir_compact`**，优先原生渲染该精简 Tone IR 视图；
-   - 否则在未声明 `meta.platforms` 或不含 `"mobile"` 时，按 `meta.mobile_fallback.mode` 处理：
+   - 在未声明 `meta.platforms` 或不含 `"mobile"` 时，按 `meta.mobile_fallback.mode`（`MobileFallbackMode`，见 `Sources/FDBCore/Models/UIManifestModels.swift` 与 `Sources/ToneIR/Manifest/SlotDegrader.swift`）执行确定性降级：
+     - `"tone_ir_compact"`（`MobileFallbackMode.toneIRCompact` 枚举值，并非独立槽位载荷字段）：将非 L1 / `trusted_esm` 槽位路由至声明的 `tone_ir_endpoint`、内嵌 `meta.tone_ir` 或默认路径 `/api/v1/ext/routes/<slug>/mobile/summary` 进行原生 Tone IR 渲染；
      - `"hide"`（默认对 `settings.opsSection` 等纯运维重面板）：在导航与入口列表中直接隐藏；
      - `"summary_card"`（如 Office WOPI 复杂表格编辑）：展示原生 Tone 摘要卡片，说明原因并提供受 `allowed_entry_origins` 校验的「在浏览器中打开」按钮（iOS 经隔离 `SFSafariViewController` 打开，绝不在 App 内加载未授权页面）。
    - 严禁加载任意非标准槽位名或未通过 `ValidateUIEntryURL`（拒绝 `http:`、`javascript:`、`data:`、`..` 路径穿越）的 `entry_url`。
@@ -173,7 +173,7 @@
    - 解析 `brand.json` / 个人皮肤 JSON 时，所有颜色字段必须通过与 `server/internal/core/brand/inject.go` 同构的白名单正则（`^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$` 或 `^(oklch|rgb|rgba|hsl|hsla)\([0-9a-zA-Z.,%\s/+-]{1,64}\)$`），非法值静默回退至默认 Tone Token；
    - 对比度熔断：若白标 `accentColor` 与底色对比度 `< 3.0:1`（大控件）或正文文字与画布对比度 `< 4.5:1`，自动调暗/调亮至达标或回退默认墨色，防止客户误配导致界面不可读；
    - **Zero-FOUC 冷启动**：iOS 通过 `Assets.xcassets` 内确定性 Tone UI v1.3 `AppIcon`（Light/Dark/Tinted）与 `LaunchBackground` 色板，配合按 `serverId` 同步读取的 `BrandConfig` / `ColorModePreference`，首帧即渲染对应明暗 `bg`，杜绝暗色模式冷启动白屏闪屏；
-   - **120Hz 流式 Markdown 排版**：AI 对话流经独立 `StreamingTurnBuffer`（`8.33ms` 帧合并）驱动 `O(1)/token` `StreamingMarkdownAccumulator` 与 `ToneMarkdownView`（已闭合块永久冻结，原生渲染可复制 GFM 代码块、横向滚动管道表格与任务列表），保证 ProMotion 120Hz 下零历史气泡重排。
+   - **120Hz 流式 Markdown 排版**：AI 对话流经独立 `StreamingTurnBuffer`（`8.33ms` 帧合并）驱动 `O(1)/token` `StreamingMarkdownAccumulator` 与 `ToneMarkdownParser` / `ToneMarkdownView`（已闭合块永久冻结，原生渲染标题、引用块、无序/有序列表、分隔线、可复制围栏代码块、横向滚动 GFM 管道表格、内联媒体与段落），保证 ProMotion 120Hz 下零历史气泡重排。
 
 ---
 

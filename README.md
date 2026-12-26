@@ -59,7 +59,7 @@ Official pure-native **iOS (Swift 6 + SwiftUI)** client for **[FDBase](https://g
 │   ├── FDBSecurity/                            # Layer 1: Keychain session/trust split, private-CA SecTrust pinning, OIDC PKCE, Biometrics, SafeLogger
 │   ├── FDBNetworking/                          # Layer 1: URLSession L2 client, capabilities, WHATWG SSEChunkScanner, NWPathMonitor
 │   ├── FDBPersistence/                         # Layer 1: Zero-dep C sqlite3 1W+3R WAL pool, 32-LRU stmt cache, FTS5 & atomic Outbox
-│   ├── FDBDiagnostics/                         # Layer 1: Opt-in ADR-0009 MetricKit crash ring & 15-rule precompiled redaction
+│   ├── FDBDiagnostics/                         # Layer 1: Opt-in ADR-0009 MetricKit crash ring & 8-category precompiled redactor (16 rules)
 │   ├── FDBVoiceCapture/                        # Layer 1: AVAudioEngine, SPSCAudioRingBuffer, vDSP VAD, SFSpeechRecognizer & VFS WAV upload
 │   ├── Feature{Onboarding,Hub,Chat,Approvals,Spaces,Settings}/  # Layer 3: Isolated vertical features (QR/Bonjour, 120Hz StreamingTurnBuffer, etc.)
 │   └── FDBAppShell/                            # Layer 4: Thin composition root, adaptive Tab/SplitView & fdb:// router

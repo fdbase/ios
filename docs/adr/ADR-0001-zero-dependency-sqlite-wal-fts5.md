@@ -32,7 +32,7 @@ Implement `FDBPersistence` with **zero third-party dependencies** directly on Ap
    - Schema v2 (`DatabaseMigrator.swift`) provisions a built-in SQLite **FTS5** virtual table (`offline_search_fts` using `unicode61`) with automatic backfill when upgrading from v1 databases.
    - `OfflineFTS5Tokenizer` normalizes CJK character boundaries while preserving Latin/digit tokens and compiles arbitrary user queries into injection-proof FTS5 `MATCH` expressions (contiguous CJK runs become exact phrase clauses; Latin words get prefix matching; all FTS5 operator syntax is stripped).
 4. **Single-DB Atomic Per-Server Outbox**:
-   - Cache snapshots (`spaces`, `conversations`, `messages`, `approvals`, `sync_cursors`) and write outbox tables (`outbox_mutations`, `mark_read_outbox`) live in the same per-server SQLite WAL database, guaranteeing atomic local state + outbox enqueueing within a single transaction.
+   - Cache snapshots (`spaces_cache`, `conversations_cache`, `messages_cache`, `approvals_cache`, `brand_cache`, `sync_cursors`) and write outbox tables (`outbox_mutations`, `mark_read_outbox`) live in the same per-server SQLite WAL database, guaranteeing atomic local state + outbox enqueueing within a single transaction.
    - `OutboxGuard` enforces strict lowercase RFC 4122 UUID `idempotencyKey` validation, retry backoff, dead-letter caps, `409 Conflict` surfacing, and coalesced read-cursor updates. High-risk governance mutations (HITL approvals, ontology action execution) remain strictly server-authoritative and are never optimistically marked succeeded offline.
 
 ---

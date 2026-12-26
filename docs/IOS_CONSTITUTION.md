@@ -70,108 +70,82 @@ FDBase iOS 客户端是 `github.com/fdbase/ios` 独立仓库中与 `github.com/f
 本仓根目录结构与姊妹仓 `fdbase/android`（`core/*` + `feature/*`）保持一一对应的语义镜像，降低跨端协作与 AI 检索成本：
 
 ```text
-ios/
-├── project.yml                         # XcodeGen 声明式 App 壳配置（Bundle ID / Entitlements / Extensions / 本地 SwiftPM 引用）
-├── .swiftlint.yml                      # 含 TONE-IOS-001..012 自定义静态门禁规则
-├── .swiftformat                        # 统一 Swift 6 格式化规范
-├── App/                                # 极薄宿主壳（< 500 LOC 业务逻辑，仅组装与系统生命周期）
-│   ├── FDBaseApp.swift                 # @main 入口、ScenePhase 协调、fdb:// onOpenURL 分发
-│   ├── Composition/AppContainer.swift  # 轻量协议驱动依赖容器（零重型 DI 框架）
-│   ├── Navigation/RootRouter.swift     # 顶层 Tab / NavigationPath 与 fdb:// 路由落位
-│   ├── Resources/
-│   │   ├── Info.plist                  # CFBundleURLSchemes=[fdb], ATS 策略, BGTaskSchedulerPermittedIdentifiers
-│   │   ├── PrivacyInfo.xcprivacy       # Apple 强制隐私清单（Required Reason API 声明）
-│   │   └── Localizable.xcstrings       # String Catalog（中英 100% 键对齐）
-│   ├── FDBase.entitlements             # Keychain Sharing, Associated Domains, Push Notifications
-│   └── Extensions/
-│       └── NotificationService/        # UNNotificationServiceExtension（仅最小摘要处理）
-├── Packages/
-│   ├── ToneUI/                         # [Layer 0] Tone UI v1.3 原生设计系统（零业务逻辑）
-│   │   ├── Sources/ToneUI/
-│   │   │   ├── Generated/ToneTokens.swift   # 由 contracts/tone-tokens.json 自动生成（只读禁止手改）
-│   │   │   ├── Theme/ToneTheme.swift        # EnvironmentKey + BrandPalette 运行时白标/个人皮肤覆盖
-│   │   │   ├── Motion/ToneMotion.swift      # 5 档物理弹簧 + accessibilityReduceMotion 护栏
-│   │   │   ├── Geometry/ToneShapes.swift    # G² 连续圆角、同心圆角、Pill 胶囊
-│   │   │   ├── Components/                  # ToneButton, ToneCard, ToneInput, ToneSegmentedControl(floating),
-│   │   │   │                                # ToneToast, ToneAlert, ToneBadge, ToneL2Disclosure, ToneSheet, ToneEmptyState
-│   │   │   └── Surface/ToneChrome.swift     # 实底导航栏/底栏与 .toneGlassMedia（仅媒体浮层）
-│   │   └── Tests/ToneUISnapshotTests/       # Light+Dark × Dynamic Type 快照回归
-│   ├── FDBCore/                        # [Layer 0] 零 UI 框架依赖的纯领域核心（Swift Foundation）
-│   │   ├── Sources/FDBCore/
-│   │   │   ├── Errors/HumanError.swift      # 中央错误边界：RFC 9457 + Huma 422 字段级人话翻译 + L2 Diagnostic
-│   │   │   ├── Models/                      # Sendable 领域模型（ServerProfile, Workspace, Space, Approval, BrandPalette 等）
-│   │   │   ├── Routing/FDBDeepLink.swift    # 规范 fdb:// URI 解析与校验（防开放重定向/恶意参数）
-│   │   │   ├── Formatting/HumanFormat.swift # 人话格式化（时间、Cron、状态枚举、实体类型，零机器点号串烧）
-│   │   │   └── Protocols/                   # Repository / Client / Auth / Persistence 抽象协议
-│   │   └── Tests/FDBCoreTests/              # Swift Testing 毫秒级单测
-│   ├── FDBSecurity/                    # [Layer 1] 安全基础设施（依赖 FDBCore）
-│   │   ├── Sources/FDBSecurity/
-│   │   │   ├── KeychainStore.swift          # Keychain Services actor（AfterFirstUnlockThisDeviceOnly + Biometry）
-│   │   │   ├── OIDCAuthenticator.swift      # ASWebAuthenticationSession + PKCE (S256)
-│   │   │   ├── SPKIPinningDelegate.swift    # URLSessionDelegate 公钥哈希钉扎（局域网私有化自签证书）
-│   │   │   └── SafeLogger.swift             # OSLog Logger 封装（默认 .private 脱敏）
-│   │   └── Tests/FDBSecurityTests/
-│   ├── FDBNetworking/                  # [Layer 1] L2 协议客户端与原生 SSE（依赖 FDBCore, FDBSecurity）
-│   │   ├── Sources/FDBNetworking/
-│   │   │   ├── OpenAPI/                     # swift-openapi-generator 配置与 URLSessionTransport 适配
-│   │   │   ├── CapabilitiesClient.swift     # GET /api/v1/capabilities 三态版本兼容门禁
-│   │   │   ├── UIManifestClient.swift       # GET /api/v1/extensions/ui-manifest + ETag 缓存
-│   │   │   ├── SSEClient.swift              # 零依赖 URLSession.bytes SSE 解析器 + Last-Event-ID 重连
-│   │   │   └── Interceptors/                # Bearer 注入、401 单飞刷新、RFC 9457 解码
-│   │   └── Tests/FDBNetworkingTests/        # URLProtocol Stub + SSE 分片/断线/422 契约单测
-│   ├── FDBPersistence/                 # [Layer 1] 零依赖 C sqlite3 1W+3R WAL 池、FTS5 与原子 Outbox（依赖 FDBCore，见 ADR-0001）
-│   │   ├── Sources/FDBPersistence/
-│   │   │   ├── SQLiteConnection.swift       # 零第三方依赖 C sqlite3 + 32 项 LRU 预编译语句缓存 + 1W+3R WAL 读池
-│   │   │   ├── DatabaseMigrator.swift       # 确定性 v1/v2 迁移 + 内置 SQLite FTS5 (offline_search_fts)
-│   │   │   ├── SQLiteOfflineCacheStore.swift # 专用 DispatchSerialQueue SerialExecutor + 每服独立库 + 64 MiB 配额
-│   │   │   └── OutboxGuard.swift            # 同库原子 Outbox（RFC 4122 UUID + 退避 + 409 冲突 + mark_read 合并）
-│   │   └── Tests/FDBPersistenceTests/
-│   ├── FDBDiagnostics/                 # [Layer 1] Opt-in ADR-0009 MetricKit 崩溃环与 15 规则预编译脱敏
-│   ├── FDBVoiceCapture/                # [Layer 1] AVAudioEngine + 无锁 SPSCAudioRingBuffer + vDSP + SFSpeechRecognizer + VFS WAV 直传
-│   ├── ToneIR/                         # [Layer 2] L1 Tone IR 原生渲染引擎（依赖 ToneUI, FDBCore）
-│   │   ├── Sources/ToneIR/
-│   │   │   ├── Schema/ToneIRDocument.swift  # tone.blocks/v1 解析 + 深度<=16/节点<=200/fld_*/XSS 校验器
-│   │   │   ├── Blocks/                      # 14 种标准积木原生 SwiftUI 渲染器
-│   │   │   ├── Charts/                      # 9 种图表（Swift Charts 优先 + Canvas/Shape 补齐）
-│   │   │   └── Manifest/SlotDegrader.swift  # ui-manifest platforms:["mobile"] 优雅降级摘要卡
-│   │   └── Tests/ToneIRTests/               # 消费 contracts/tone-ir-golden.json 全量金标测试
-│   └── Features/                       # [Layer 3] 10 个垂直自包含业务包（彼此严格零依赖！）
-│       ├── Onboarding/                 # 多服务器接入、fdb://pair 扫码、版本门禁、OIDC/密码登录
-│       ├── Hub/                        # 个人指挥中心 / 今日待办 / 静默健康状态聚合
-│       ├── Chat/                       # AI 对话、SSE 流式输出、过程轨迹（L0 人话 / L2 原始工具调用）
-│       ├── Approvals/                  # HITL 审批列表与一键决策（ApprovalActionCard + DiffReviewBlock）
-│       ├── Spaces/                     # 空间切换、动态 ui-manifest 槽位渲染、成员概览
-│       ├── KB/                         # 资料库目录树、Markdown/文档阅读、附件预览
-│       ├── Tables/                     # 多维表移动视图（卡片/紧凑列表 + 筛选排序 + 表单录入）
-│       ├── Calendar/                   # 日程与会议纪要摘要
-│       ├── Ontology/                   # 实体关系图谱摘要与关联内容导航（L0 称「关联内容」）
-│       └── Settings/                   # 日常管理（主题/账号/通知/离线缓存）+ L2 折叠诊断与服务器管理
-├── Scripts/
-│   ├── check-spm-dag.py                # 静态解析全部 Package.swift 锁死单向 DAG 与零 Feature 互引
-│   └── sync-tokens.sh                  # 从 contracts/generated/ToneTokens.swift 同步并校验零漂移
-└── Tests/
-    └── FDBaseE2ETests/                 # Xcode UI/Integration 测试（Simulator 直连真实 fdbased）
+.
+├── Package.swift                             # 根单一 Swift 6 多目标 Package（15 个库目标 + 15 组 Swift Testing）
+├── FDBase.xcodeproj/                         # 极薄 Xcode iOS 宿主壳工程（引用本地 Package.swift）
+├── App/                                      # 极薄宿主壳（@main FDBaseApp、Info.plist、PrivacyInfo.xcprivacy、Assets.xcassets）
+├── Sources/
+│   ├── ToneUI/                               # [Layer 0] Tone UI v1.3 原生设计系统（零业务逻辑）
+│   │   ├── Generated/ToneTokens.swift        # 由 contracts/tone-tokens.json 自动生成（只读禁止手改）
+│   │   ├── Theme/ToneTheme.swift             # EnvironmentKey + BrandPalette 运行时白标/个人皮肤覆盖
+│   │   ├── Motion/ToneMotion.swift           # 5 档物理弹簧 + accessibilityReduceMotion 护栏
+│   │   ├── Geometry/ToneShapes.swift         # G² 连续圆角、同心圆角、Pill 胶囊
+│   │   ├── Components/                       # ToneButton, ToneCard, ToneInput, ToneMarkdownParser/View, ToneMediaPreview 等
+│   │   └── Surface/ToneChrome.swift          # 实底导航栏/底栏与 .toneGlassMedia（仅媒体浮层）
+│   ├── FDBCore/                              # [Layer 0] 零 UI 框架依赖的纯领域核心（Swift Foundation）
+│   │   ├── Errors/HumanError.swift           # 中央错误边界：RFC 9457 + Huma 422 字段级人话翻译 + 15 规则诊断脱敏
+│   │   ├── Models/                           # Sendable 领域模型（含 UIManifestModels / MobileFallbackMode 等）
+│   │   ├── Routing/FDBDeepLink.swift         # 规范 fdb:// URI 解析与校验（防开放重定向/恶意参数）
+│   │   ├── Formatting/HumanFormat.swift      # 人话格式化（时间、Cron、状态枚举、实体类型，零机器点号串烧）
+│   │   └── Protocols/                        # Repository / Client / Auth / Persistence 抽象协议
+│   ├── FDBSecurity/                          # [Layer 1] 安全基础设施（依赖 FDBCore）
+│   │   ├── KeychainStore.swift               # Keychain session/trust 物理双槽（clearServer / clearTrustPins / deleteServerCompletely）
+│   │   ├── OIDCAuthenticator.swift           # 单飞 ASWebAuthenticationSession + PKCE (S256)
+│   │   ├── SPKIPinningDelegate.swift         # 真实 SecTrust 私有 CA 锚定与规范化 (host, port) 公钥钉扎
+│   │   ├── BiometricAuthHelper.swift         # Fail-Closed 生物识别护栏
+│   │   └── SafeLogger.swift                  # OSLog Logger 封装（17 规则预编译脱敏，默认 .private）
+│   ├── FDBNetworking/                        # [Layer 1] L2 协议客户端与原生 SSE（依赖 FDBCore, FDBSecurity）
+│   │   ├── FDBAPIClient.swift                # 纯 URLSession L2 客户端、Capabilities 握手、401 单飞轮换、RFC 9457 解码
+│   │   └── URLSessionSSEClient.swift         # WHATWG §9.2.6 SSEChunkScanner + 45s 看门狗 + NWPathMonitor 唤醒
+│   ├── FDBPersistence/                       # [Layer 1] 零依赖 C sqlite3 1W+3R WAL 池、FTS5 与原子 Outbox（依赖 FDBCore，见 ADR-0001）
+│   │   ├── SQLiteConnection.swift            # 零第三方依赖 C sqlite3 + 32 项 LRU 预编译语句缓存 + 1W+3R WAL 读池
+│   │   ├── DatabaseMigrator.swift            # 确定性 v1/v2 迁移 + 内置 SQLite FTS5 (offline_search_fts)
+│   │   ├── SQLiteOfflineCacheStore.swift     # 专用 DispatchSerialQueue SerialExecutor + 每服独立库 + 64 MiB 配额
+│   │   └── OutboxGuard.swift                 # 同库原子 Outbox（RFC 4122 UUID + 退避 + 409 冲突 + mark_read 合并）
+│   ├── FDBDiagnostics/                       # [Layer 1] Opt-in ADR-0009 MetricKit 崩溃环与 8 类预编译正则脱敏（DiagnosticsRedactor：16 规则）
+│   ├── FDBVoiceCapture/                      # [Layer 1] AVAudioEngine + 无锁 SPSCAudioRingBuffer + vDSP + SFSpeechRecognizer + VFS WAV 直传
+│   ├── ToneIR/                               # [Layer 2] L1 Tone IR 原生渲染引擎（依赖 ToneUI, FDBCore）
+│   │   ├── Schema/ToneIRValidator.swift      # tone.blocks/v1 解析 + 深度<=16/节点<=200/fld_*/XSS 校验与 128 项 Hashable 记忆缓存
+│   │   ├── Blocks/                           # 14 种标准积木原生 SwiftUI 渲染器
+│   │   ├── Charts/                           # 9 种图表（Swift Charts 优先 + Canvas/Shape + ToneChartLTTB 降采样）
+│   │   └── Manifest/SlotDegrader.swift       # ui-manifest platforms / mobile_fallback（tone_ir_compact / summary_card / hide）降级器
+│   ├── FeatureOnboarding/                    # [Layer 3 · 6 个现役垂直 Feature 目标，彼此严格零依赖]
+│   ├── FeatureHub/                           # 个人指挥中心 / 今日待办 / 静默健康状态聚合
+│   ├── FeatureChat/                          # AI 对话、120Hz StreamingTurnBuffer、SSE 流式输出与过程轨迹
+│   ├── FeatureApprovals/                     # HITL 审批列表与一键决策（ApprovalActionCard + DiffReviewBlock）
+│   ├── FeatureSpaces/                        # 空间切换、动态 ui-manifest 槽位渲染、文件/预览与成员概览
+│   ├── FeatureSettings/                      # 日常管理（主题/账号/通知/离线缓存）+ L2 折叠诊断与服务器管理
+│   │                                         # （注：M2 规划扩展 Feature 目标 KB / Tables / Calendar / Ontology 见第 7.2 节路线图）
+│   └── FDBAppShell/                          # [Layer 4] 极薄组装根（AppContainer、FDBAppRootView / FDBAppShellRouter、fdb:// 路由）
+├── Tests/ & UITests/                         # 15 组 Swift Testing 契约单测与 Simulator UI 测试
+└── scripts/                                  # generate-tone-tokens.py、check-ios-constitution.py（DAG + TONE-IOS-001..012）、check-ios-repo.py
 ```
 
 ### 3.2 严格单向依赖铁律（DAG）
 
 ```mermaid
 flowchart TD
-    App["App (薄宿主壳 + Composition Root)"]
-    F1["Features/Onboarding · Hub · Chat · Approvals"]
-    F2["Features/Spaces · KB · Tables · Calendar · Ontology · Settings"]
-    ToneIR["ToneIR (14 积木 + 9 图表)"]
-    ToneUI["ToneUI (Tone UI v1.3 设计系统)"]
-    Net["FDBNetworking (OpenAPI + SSE)"]
-    Sec["FDBSecurity (Keychain + OIDC + SPKI)"]
-    Pers["FDBPersistence (SQLite 1W+3R WAL + FTS5 + Outbox)"]
-    Core["FDBCore (HumanError + Models + fdb:// 路由)"]
+    App["FDBAppShell + App (Layer 4 · 薄宿主壳与 Composition Root)"]
+    F1["Layer 3 现役 Feature: FeatureOnboarding · FeatureHub · FeatureChat"]
+    F2["Layer 3 现役 Feature: FeatureApprovals · FeatureSpaces · FeatureSettings"]
+    FM2["M2 规划扩展 Feature (路线图，尚未并入 Package.swift): KB · Tables · Calendar · Ontology"]
+    ToneIR["Layer 2: ToneIR (14 积木 + 9 图表 + SlotDegrader)"]
+    ToneUI["Layer 0: ToneUI (Tone UI v1.3 设计系统)"]
+    Net["Layer 1: FDBNetworking (L2 Client + WHATWG SSE)"]
+    Sec["Layer 1: FDBSecurity (Keychain + OIDC + SecTrust SPKI)"]
+    Pers["Layer 1: FDBPersistence (SQLite 1W+3R WAL + FTS5 + Outbox)"]
+    Diag["Layer 1: FDBDiagnostics (Opt-in MetricKit + ADR-0009 脱敏)"]
+    Voice["Layer 1: FDBVoiceCapture (AVAudioEngine + SPSC + vDSP + VFS)"]
+    Core["Layer 0: FDBCore (HumanError + Models + fdb:// 路由)"]
 
     App --> F1
     App --> F2
+    App -.-> FM2
     App --> Net
     App --> Sec
     App --> Pers
+    App --> Diag
+    App --> Voice
 
     F1 --> ToneIR
     F1 --> ToneUI
@@ -179,6 +153,9 @@ flowchart TD
     F2 --> ToneIR
     F2 --> ToneUI
     F2 --> Core
+    FM2 -.-> ToneIR
+    FM2 -.-> ToneUI
+    FM2 -.-> Core
 
     ToneIR --> ToneUI
     ToneIR --> Core
@@ -187,6 +164,8 @@ flowchart TD
     Net --> Core
     Sec --> Core
     Pers --> Core
+    Diag --> Core
+    Voice --> Core
 ```
 
 **编译期物理封死规则**：
@@ -294,7 +273,7 @@ Tone UI v1.3 核心美学 `P0-04` 明确要求 **Solid-First UI（卡片、导�
 ### 4.4 L1 Tone IR 原生渲染规范（14 积木 + 9 图表 + 120Hz 流式 Markdown）
 
 `ToneIR` 包严格实现服务端 `pkg/extsdk/tone_ir.go` 的完整契约，消费 `contracts/tone-ir-golden.json` 进行 100% 一致性校验：
-- **安全解析与亚帧缓存门禁**：仅接受 `schema_version == "tone.blocks/v1"`；递归嵌套深度严格 `<= 16`（`MaxToneBlockDepth`）；单文档节点总数 `<= 200`（`MaxToneBlockCount`）；字段绑定校验 `^fld_[a-zA-Z0-9_]{1,60}$`；预编译正则 + 有界 SHA-256 校验记忆缓存拦截任何 `<script>`、`javascript:`、`on*=`、`data:text/html` 负载，遇到未知积木或越界文档时安全降级为克制占位卡（绝不崩溃）。
+- **安全解析与亚帧缓存门禁**：仅接受 `schema_version == "tone.blocks/v1"`；递归嵌套深度严格 `<= 16`（`MaxToneBlockDepth`）；单文档节点总数 `<= 200`（`MaxToneBlockCount`）；字段绑定校验 `^fld_[a-zA-Z0-9_]{1,60}$`；`ToneIRValidator` 采用预编译正则与由 `OSAllocatedUnfairLock` 保护的有界 `[ToneIRDocument: ToneIRValidationResult]`（`maxMemoizedDocuments = 128`）Swift `Hashable` 记忆缓存拦截任何 `<script>`、`javascript:`、`on*=`、`data:text/html` 负载（注：SHA-256 摘要记忆缓存属于 `DiagnosticsRedactor`），遇到未知积木或越界文档时安全降级为克制占位卡（绝不崩溃）。
 - **14 种标准 L1 积木 SwiftUI 映射**：
   - **布局容器（4）**：`AppPage`（实底页面容器 + `ToneHeaderBar`）、`SplitMasterDetail`（iPhone 紧凑宽度自动折叠为 `NavigationStack` 推入，iPad 宽屏采用 `ToneProportionalSplitLayout` / `NavigationSplitView`）、`TabsContainer`（`ToneSegmentedControl(.floating)`）、`PropertyDrawer`（原生 `.sheet` + `.presentationDetents([.medium, .large])` 实底抽屉）。聊天内联渲染采用无嵌套卡片的同心平面 `ToneIRBlockSurface`（零 Card-in-Card）。
   - **数据与分析（5）**：`MetricStrip`（水平防截断网格 + `.monospacedDigit()`）、`ChartBlock`（路由至 9 种原生图表）、`DataGridBlock`（移动端自适应卡片行 / 数值感知排序 + 冻结首列紧凑表）、`KanbanBlock`（水平分页列泳道 + 轻触流转状态）、`FilterBarBlock`（胶囊筛选条 + `.sheet` 组合筛选器）。
@@ -302,8 +281,8 @@ Tone UI v1.3 核心美学 `P0-04` 明确要求 **Solid-First UI（卡片、导�
 - **9 种标准图表与 `ToneChartLTTB` 高密度降采样**：
   - **Apple Swift Charts 优先（5 种）**：`LineArea`（支持 iOS 18 向量化 `LinePlot`/`AreaPlot` + `ToneChartLTTB` 单遍 `O(N)` 降采样）、`Bar`（`BarMark`）、`Combo`（`BarMark` + `LineMark` 双编码）、`Donut`（`SectorMark(innerRadius: .ratio(0.62))`）、`Heatmap`（`RectangleMark` 色阶）。统一绑定 `ToneTokens` 图表色盘，支持交互式十字准星浮标、触觉反馈与无障碍 Audio Graph。
   - **SwiftUI `Canvas` / `Shape` 精密渲染（4 种）**：`Funnel`、`MatrixHeatmap`、`RadialGauge`、`BreakdownBar`，强制响应明暗主题、`.monospacedDigit()` 与 VoiceOver 数据摘要朗读。
-- **120Hz 流式对话与 `O(1)/token` Markdown 引擎**：`FeatureChat` 采用独立观察的 120Hz（`8.33ms` 合并）`StreamingTurnBuffer`，将流式增量与历史消息气泡彻底解耦；`ToneUI` 内置 `O(1)/token` `StreamingMarkdownAccumulator` 与 `ToneMarkdownParser`/`ToneMarkdownView`（已闭合块永久冻结，原生支持可复制 GFM 代码块、横向滚动管道表格、任务列表与防 XSS 链接清洗）。
-- **`ui-manifest` 动态拉取与移动端降级**：支持动态 `tone_ir_endpoint` 拉取、`trusted_esm` 与 `tone_ir_compact` 移动端精简载荷；对不含 `"mobile"` 的重型 L2 `iframe` 面板（如 ONLYOFFICE），按 `ADR-0005 §2.4` 自动隐藏或渲染为带业务摘要与受 origin 校验 `SFSafariViewController` 外链的克制卡片。
+- **120Hz 流式对话与 `O(1)/token` Markdown 引擎**：`FeatureChat` 采用独立观察的 120Hz（`8.33ms` 合并）`StreamingTurnBuffer`，将流式增量与历史消息气泡彻底解耦；`ToneUI` 内置 `O(1)/token` `StreamingMarkdownAccumulator` 与 `ToneMarkdownParser`/`ToneMarkdownView`（已闭合块永久冻结，原生支持标题、引用块、无序/有序列表、分隔线、可复制围栏代码块、横向滚动 GFM 管道表格、内联媒体、段落与防 XSS 链接清洗）。
+- **`ui-manifest` 动态拉取与移动端降级**：支持动态 `tone_ir_endpoint` 拉取，以及对非 L1 / `trusted_esm` 槽位按 `meta.mobile_fallback.mode` 执行降级——`"tone_ir_compact"`（`MobileFallbackMode.toneIRCompact`）路由至 `tone_ir_endpoint`、内嵌 `meta.tone_ir` 或默认 `/api/v1/ext/routes/<slug>/mobile/summary`；对不含 `"mobile"` 的重型 L2 `iframe` 面板（如 ONLYOFFICE），按 `ADR-0005 §2.4` 自动隐藏（`"hide"`）或渲染为带业务摘要与受 origin 校验 `SFSafariViewController` 外链的克制卡片（`"summary_card"`）。
 
 ### 4.5 自动化 Tone UI 与安全静态门禁（`TONE-IOS-001` .. `TONE-IOS-012`）
 
@@ -342,7 +321,7 @@ FDBase 是自托管与企业私有化优先系统，移动端原生支持**多�
      - **`upgrade_required`**（低于 `hard_block_below`）：阻断业务请求，呈现 L0 人话指引页并直达 App Store / TestFlight 更新。
 3. **ATS 严格 HTTPS 与私有 CA `SecTrust` 锚定（见 [ADR-0002](adr/ADR-0002-keychain-trust-session-split-and-private-ca-pinning.md)）**：
    - 生产构建严格遵循 **App Transport Security（ATS）默认全 HTTPS**，**严禁设置 `NSAllowsArbitraryLoads = true`**。
-   - 若企业私有化部署在内网/局域网使用自签叶证书或私有 CA：允许在 `Info.plist` 中仅开启受限 `NSAllowsLocalNetworking = true`，并在 `FDBSecurity/SPKIPinningDelegate.swift` 实现真实 Apple `SecTrust` 密码学评估：
+   - 若企业私有化部署在内网/局域网使用自签叶证书或私有 CA：允许在 `Info.plist` 中仅开启受限 `NSAllowsLocalNetworking = true`，并在 `Sources/FDBSecurity/SPKIPinningDelegate.swift` 实现真实 Apple `SecTrust` 密码学评估：
      - 按规范化 `(host, port)`（含 RFC 3986 IPv6 方括号规范化）索引 SPKI SHA-256 钉扎并持久化于独立 `fdbase.trust.<serverID>` Keychain 槽位；
      - 叶证书匹配（`chain[0]`）强制校验有效期与 `SecPolicyCreateSSL(true, host)` SAN 主机名；私有 CA / 中间证书匹配（`chain[1...]`）调用 `SecTrustSetAnchorCertificates` + `SecTrustSetAnchorCertificatesOnly(_, true)` + `SecPolicyCreateSSL(true, host)` 并经 `SecTrustEvaluateWithError` 校验完整签名链；
      - 指纹漂移立即断连并经 FIFO TLS 错误队列呈现 L0 安全警报，绝不静默放行中间人证书。
@@ -363,17 +342,17 @@ FDBase 是自托管与企业私有化优先系统，移动端原生支持**多�
    - 根据 `/api/v1/capabilities` 返回的 `oidc_enabled` 与 `password_login_enabled` 动态呈现登录方式；
    - 企业 OIDC 登录经单飞 `OIDCAuthenticator` 使用 **`ASWebAuthenticationSession`** + **Authorization Code + PKCE（S256，`CryptoKit.SHA256`）** + 严格 `redirectURI` 校验与随机 `state` 防 CSRF，回调地址为 `fdb://auth/callback`；拿到授权码后调用服务端交换移动端 Bearer Token（严禁把长期凭证留在 URL 查询串或 WebView Cookie 中）。
 2. **Keychain 物理双槽隔离与 Fail-Closed 生物识别（见 [ADR-0002](adr/ADR-0002-keychain-trust-session-split-and-private-ca-pinning.md)）**：
-   - `KeychainStore` 按 `serverID` 物理隔离两个独立槽位：**`fdbase.session.<serverID>`**（短期认证凭据）与 **`fdbase.trust.<serverID>`**（长期 TLS SPKI 信任锚点），均锁定 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`（绝不随 iCloud 备份同步）。登出、远端吊销或损坏会话恢复仅擦除 `session` 槽，绝不降级已钉扎的 TOFU 保护。
+   - `KeychainStore` 按 `serverID` 物理隔离两个独立槽位：**`fdbase.session.<serverID>`**（短期认证凭据）与 **`fdbase.trust.<serverID>`**（长期 TLS SPKI 信任锚点），均锁定 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`（绝不随 iCloud 备份同步）。`KeychainStore.clearServer(_:)`、临时会话过期/远端吊销（`FDBAppShellRouter.handleSessionExpired`）及损坏会话恢复仅擦除 `session` 槽，绝不降级已钉扎的 TOFU 保护；仅当用户显式完整退出/移除工作区（`FDBAppShellRouter.handleLoggedOut`）或手动重置信任时，才通过 `AppContainer.evictSPKIPins(for:)`（调用 `spkiPinningDelegate.clearPins(for:)`）或 `KeychainStore.clearTrustPins(for:)` / `KeychainStore.deleteServerCompletely(_:)` 清除 `trust` 槽。
    - `BiometricAuthHelper` 采用 **fail-closed** 策略：在应用锁或高风险 HITL 审批二次确认时，任何生物识别不可用、取消、锁定或异常均严格拒绝放行。
 3. **OSLog 脱敏与 Opt-in 崩溃诊断**：
-   - 全仓统一经 `FDBSecurity.SafeLogger`（预编译正则 + 线性未闭合 PEM/Cookie/配对 URI/沙箱路径脱敏）包装 Apple `OSLog.Logger`；默认 `.private` 隐私级别，严禁打印凭据或文档原文。
-   - `FDBDiagnostics` 默认关闭遥测（Privacy-by-Default Opt-in，需用户显式开启），采用 `16 × 256 KiB × 30d` 有界崩溃环、零 Cookie 临时 `URLSession`、`NWPathMonitor` 离线熔断与 15 规则预编译 ADR-0009 脱敏器。
+   - 全仓统一经 `FDBSecurity.SafeLogger`（17 规则预编译正则 + 线性未闭合 PEM/Cookie/配对 URI/沙箱路径脱敏）包装 Apple `OSLog.Logger`；默认 `.private` 隐私级别，严禁打印凭据或文档原文。
+   - `FDBDiagnostics` 默认关闭遥测（Privacy-by-Default Opt-in，需用户显式开启），采用 `16 × 256 KiB × 30d` 有界崩溃环、零 Cookie 临时 `URLSession`、`NWPathMonitor` 离线熔断与 ADR-0009 8 类预编译正则脱敏器（`DiagnosticsRedactor` 16 规则、`HumanErrorPresenter` 15 规则、`SafeLogger` 17 规则）。
 4. **`PrivacyInfo.xcprivacy` 强制清单**：
    - `App/Resources/PrivacyInfo.xcprivacy` 必须完整且准确申报 `NSPrivacyTracking = false`、`NSPrivacyCollectedDataTypes` 与全部 Required Reason API（`CA92.1`、`C617.1`、`E174.1` 等）。
 
 ### 5.4 WHATWG §9.2.6 分块 `Data` SSE 解析器与生命周期感知
 
-聊天流式输出、审批实时通知与控制面会话吊销（`/api/v1/auth/events`）统一消费服务端 SSE，**严禁引入第三方 EventSource 库**，在 `FDBNetworking/URLSessionSSEClient.swift` 实现零依赖 Swift 6 流式客户端：
+聊天流式输出、审批实时通知与控制面会话吊销（`/api/v1/auth/events`）统一消费服务端 SSE，**严禁引入第三方 EventSource 库**，在 `Sources/FDBNetworking/URLSessionSSEClient.swift` 实现零依赖 Swift 6 流式客户端：
 - **WHATWG §9.2.6 分块字节扫描（`SSEChunkScanner`）**：直接对原始 `Data` 分块解码，正确处理跨块 UTF-8 / BOM / CRLF、**1 MiB 单行防 OOM 上限**（超限抛出 `413`），且 EOF 截断帧绝不误发射。
 - **45s 心跳看门狗与 `NWPathMonitor` 单调代数唤醒**：连接发出即启动 `45s` 空闲看门狗防范半开 Wi-Fi/5G 死链；`NetworkPathObserver` 维护单调 `pathGeneration` 与原子 `waitForPathChange(since:)`，确保切网瞬间零丢唤醒立即重连。
 - **断点续传、确定性 4xx 止损与 401 单飞轮换**：携带 `Last-Event-ID` + `?after_seq=` 续传，指数退避 + 全抖动（`1s → 30s`）；区分 JSON `ProblemDetail` 404 与未挂载插件 404；收到 `401` 时经 `UnauthorizedCoordinator` 单飞轮换令牌，失败或收到 `403` / `event: auth_revoked` 立即停止重试。
