@@ -104,6 +104,10 @@ private actor MockSettingsCache: OfflineCacheStoreProtocol {
     func cacheBrand(_ brand: BrandConfig, etag: String?, for serverID: String) async throws {}
     func readBrand(for serverID: String) async throws -> BrandConfig? { nil }
     func enqueueOutboxMutation(_ mutation: OutboxMutation) async throws {
+        struct InvalidUUIDKeyError: Error {}
+        guard UUID(uuidString: mutation.idempotencyKey) != nil else {
+            throw InvalidUUIDKeyError()
+        }
         pendingOutbox.append(mutation)
     }
     func listPendingOutboxMutations(for serverID: String) async throws -> [OutboxMutation] {
@@ -193,14 +197,14 @@ struct FeatureSettingsTests {
 
         await cache.seedOutbox([
             OutboxMutation(
-                idempotencyKey: "draft_1",
+                idempotencyKey: "00000000-0000-4000-8000-000000000001",
                 serverID: "srv_1",
                 mutationType: .chatMessageDraft,
-                payloadJSON: "{}",
+                payloadJSON: #"{"conversation_id":"conv_1","content":"待发送草稿"}"#,
                 createdAtEpochMs: 1_000
             ),
             OutboxMutation(
-                idempotencyKey: "draft_2",
+                idempotencyKey: "00000000-0000-4000-8000-000000000002",
                 serverID: "srv_1",
                 mutationType: .noteDraft,
                 payloadJSON: "{}",

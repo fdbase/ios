@@ -48,7 +48,59 @@ public struct ChatMessageUIItem: Sendable, Equatable, Hashable, Identifiable {
 private struct OfflineChatDraftPayload: Codable, Sendable, Equatable {
     let conversationID: String
     let content: String
-    let optimisticMessageID: String
+    let optimisticMessageID: String?
+
+    init(conversationID: String, content: String, optimisticMessageID: String? = nil) {
+        self.conversationID = conversationID
+        self.content = content
+        self.optimisticMessageID = optimisticMessageID
+    }
+
+    func resolvedOptimisticID(for idempotencyKey: String) -> String {
+        if let optimisticMessageID,
+           !optimisticMessageID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return optimisticMessageID
+        }
+        return "local_\(idempotencyKey)"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case conversationID = "conversation_id"
+        case legacyConversationID = "conversationID"
+        case content
+        case optimisticMessageID = "optimistic_message_id"
+        case legacyOptimisticMessageID = "optimisticMessageID"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let resolvedConversationID = try container.decodeIfPresent(String.self, forKey: .conversationID)
+            ?? container.decodeIfPresent(String.self, forKey: .legacyConversationID)
+            ?? ""
+        guard !resolvedConversationID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .conversationID,
+                in: container,
+                debugDescription: "Missing conversation_id in OfflineChatDraftPayload"
+            )
+        }
+        conversationID = resolvedConversationID
+        content = try container.decode(String.self, forKey: .content)
+        let decodedOptimistic = try container.decodeIfPresent(String.self, forKey: .optimisticMessageID)
+            ?? container.decodeIfPresent(String.self, forKey: .legacyOptimisticMessageID)
+        if let decodedOptimistic, !decodedOptimistic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            optimisticMessageID = decodedOptimistic
+        } else {
+            optimisticMessageID = nil
+        }
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(conversationID, forKey: .conversationID)
+        try container.encode(content, forKey: .content)
+        try container.encodeIfPresent(optimisticMessageID, forKey: .optimisticMessageID)
+    }
 }
 
 @Observable
@@ -249,15 +301,16 @@ public final class ChatViewModel {
                 isOffline = false
                 error = nil
 
+                let resolvedUIID = payload.resolvedOptimisticID(for: mutation.idempotencyKey)
                 let resolvedMsg = result.userMessage ?? ChatMessage(
-                    id: payload.optimisticMessageID,
+                    id: resolvedUIID,
                     conversationID: conversationID,
                     role: .user,
                     content: payload.content
                 )
-                if messages.contains(where: { $0.outboxIdempotencyKey == mutation.idempotencyKey || $0.uiID == payload.optimisticMessageID }) {
+                if messages.contains(where: { $0.outboxIdempotencyKey == mutation.idempotencyKey || $0.uiID == resolvedUIID }) {
                     messages = messages.map { item in
-                        if item.outboxIdempotencyKey == mutation.idempotencyKey || item.uiID == payload.optimisticMessageID {
+                        if item.outboxIdempotencyKey == mutation.idempotencyKey || item.uiID == resolvedUIID {
                             return ChatMessageUIItem(
                                 message: resolvedMsg,
                                 uiID: item.uiID,
@@ -268,7 +321,7 @@ public final class ChatViewModel {
                         return item
                     }
                 } else {
-                    messages.append(ChatMessageUIItem(message: resolvedMsg, uiID: payload.optimisticMessageID))
+                    messages.append(ChatMessageUIItem(message: resolvedMsg, uiID: resolvedUIID))
                 }
 
                 if let updatedTitle = result.conversation?.title.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -787,7 +840,7 @@ public final class ChatViewModel {
     }
 
     private func enqueueOfflineDraft(message: ChatMessage, uiID: String) async {
-        let idempotencyKey = "draft_\(UUID().uuidString)"
+        let idempotencyKey = UUID().uuidString.lowercased()
         let payload = OfflineChatDraftPayload(
             conversationID: conversationID,
             content: message.content,
@@ -808,15 +861,20 @@ public final class ChatViewModel {
             payloadJSON: encodedPayload,
             createdAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000.0)
         )
-        try? await offlineCacheStore.enqueueOutboxMutation(mutation)
-        messages.append(
-            ChatMessageUIItem(
-                message: message,
-                uiID: uiID,
-                isPendingOfflineOutbox: true,
-                outboxIdempotencyKey: idempotencyKey
+        do {
+            try await offlineCacheStore.enqueueOutboxMutation(mutation)
+            messages.append(
+                ChatMessageUIItem(
+                    message: message,
+                    uiID: uiID,
+                    isPendingOfflineOutbox: true,
+                    outboxIdempotencyKey: idempotencyKey
+                )
             )
-        )
+        } catch {
+            composerInput = message.content
+            self.error = HumanError.present(anyError: error)
+        }
     }
 
     private func readPendingOfflineDraftUIItems() async -> [ChatMessageUIItem] {
@@ -830,15 +888,16 @@ public final class ChatViewModel {
                       payload.conversationID == conversationID else {
                     return nil
                 }
+                let resolvedUIID = payload.resolvedOptimisticID(for: mutation.idempotencyKey)
                 let draftMsg = ChatMessage(
-                    id: payload.optimisticMessageID,
+                    id: resolvedUIID,
                     conversationID: conversationID,
                     role: .user,
                     content: payload.content
                 )
                 return ChatMessageUIItem(
                     message: draftMsg,
-                    uiID: payload.optimisticMessageID,
+                    uiID: resolvedUIID,
                     isPendingOfflineOutbox: true,
                     outboxIdempotencyKey: mutation.idempotencyKey
                 )

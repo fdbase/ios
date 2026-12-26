@@ -141,6 +141,10 @@ private actor MockChatOfflineCache: OfflineCacheStoreProtocol {
     func cacheBrand(_ brand: BrandConfig, etag: String?, for serverID: String) async throws {}
     func readBrand(for serverID: String) async throws -> BrandConfig? { nil }
     func enqueueOutboxMutation(_ mutation: OutboxMutation) async throws {
+        struct InvalidUUIDKeyError: Error {}
+        guard UUID(uuidString: mutation.idempotencyKey) != nil else {
+            throw InvalidUUIDKeyError()
+        }
         outbox.removeAll { $0.idempotencyKey == mutation.idempotencyKey }
         outbox.append(mutation)
     }
@@ -634,18 +638,31 @@ struct FeatureChatTests {
         #expect(vm.isOffline == true)
         #expect(vm.error == nil)
         #expect(vm.pendingOfflineDraftCount == 1)
-        #expect(try await cache.listPendingOutboxMutations(for: "srv_1").count == 1)
+        let storedFirst = try await cache.listPendingOutboxMutations(for: "srv_1")
+        #expect(storedFirst.count == 1)
+        #expect(storedFirst[0].payloadJSON.contains("\"conversation_id\""))
+        #expect(storedFirst[0].payloadJSON.contains("\"optimistic_message_id\""))
 
         // Withdraw first draft -> restores composer text when empty
         let firstKey = try #require(vm.messages.first?.outboxIdempotencyKey)
+        #expect(UUID(uuidString: firstKey) != nil)
         await vm.cancelOfflineDraft(idempotencyKey: firstKey)
         #expect(vm.pendingOfflineDraftCount == 0)
         #expect(vm.composerInput == "草稿一：稍后撤回")
         #expect(try await cache.listPendingOutboxMutations(for: "srv_1").isEmpty)
 
-        // Enqueue a second draft while offline
+        // Enqueue a second draft while offline + seed a minimal shell-compatible snake_case row without optimistic_message_id
         vm.composerInput = "草稿二：联网后自动发送"
         await vm.sendMessage()
+        try await cache.enqueueOutboxMutation(
+            OutboxMutation(
+                idempotencyKey: "00000000-0000-4000-8000-000000000099",
+                serverID: "srv_1",
+                mutationType: .chatMessageDraft,
+                payloadJSON: #"{"conversation_id":"conv_offline","content":"草稿三：跨模块格式兼容"}"#,
+                createdAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000.0) + 50
+            )
+        )
         #expect(vm.pendingOfflineDraftCount == 1)
         #expect(vm.messages.first?.isPendingOfflineOutbox == true)
 
@@ -670,6 +687,7 @@ struct FeatureChatTests {
         #expect(vm.isOffline == false)
         #expect(vm.pendingOfflineDraftCount == 0)
         #expect(try await cache.listPendingOutboxMutations(for: "srv_1").isEmpty)
+        #expect(await api.sendPayloads.suffix(2) == ["草稿二：联网后自动发送", "草稿三：跨模块格式兼容"])
         #expect(vm.messages.last?.message.id == "srv_msg_99")
         #expect(vm.messages.last?.isPendingOfflineOutbox == false)
     }
