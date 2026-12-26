@@ -41,6 +41,8 @@ public final class ToneIROntologyRuntime {
 
     private var lastDocument: ToneIRDocument?
     private var lastFilters: [String: String] = [:]
+    private var trackedDocuments: [(document: ToneIRDocument, filters: [String: String])] = []
+    private static let maxTrackedDocuments: Int = 16
 
     public init(
         endpoint: ServerEndpoint,
@@ -133,6 +135,7 @@ public final class ToneIROntologyRuntime {
     ) async {
         lastDocument = document
         lastFilters = activeFilters
+        recordTrackedDocument(document, filters: activeFilters)
 
         let descriptors = Self.collectBindingDescriptors(from: document)
         guard !descriptors.isEmpty else { return }
@@ -232,15 +235,54 @@ public final class ToneIROntologyRuntime {
         }
     }
 
+    /// Clears cached resolved ontology metrics and rows while retaining tracked documents
+    /// so a subsequent `invalidateAndRefresh()` can re-query fresh server-side values.
+    public func invalidateCache() {
+        resolvedMetricsByBlockKey.removeAll(keepingCapacity: true)
+        resolvedRowsByBlockKey.removeAll(keepingCapacity: true)
+        resolvedObjectsByBlockKey.removeAll(keepingCapacity: true)
+        lastError = nil
+    }
+
+    /// Resets all cached bindings and tracked document state (e.g. when switching server or account).
+    public func reset() {
+        invalidateCache()
+        lastDocument = nil
+        lastFilters = [:]
+        trackedDocuments.removeAll(keepingCapacity: false)
+    }
+
+    /// Invalidates cached ontology bindings and re-runs `POST /api/v1/ontology/batch-query`
+    /// for `document` (or all tracked dynamic documents when `document` is `nil`).
+    public func invalidateAndRefresh(document: ToneIRDocument? = nil) async {
+        invalidateCache()
+        if let document {
+            let filters = trackedDocuments.first(where: { $0.document == document })?.filters
+                ?? (lastDocument == document ? lastFilters : [:])
+            await resolveBindings(for: document, activeFilters: filters)
+            return
+        }
+
+        let snapshot = trackedDocuments
+        if !snapshot.isEmpty {
+            for entry in snapshot {
+                await resolveBindings(for: entry.document, activeFilters: entry.filters)
+            }
+        } else if let lastDocument {
+            await resolveBindings(for: lastDocument, activeFilters: lastFilters)
+        }
+    }
+
     /// Executes an Ontology Kinetic Action (`action://<namespace>/<action_type>`) via
     /// `POST /api/v1/ontology/spaces/{slug}/namespaces/{namespace}/actions/{actionType}/execute`
-    /// and automatically refreshes resolved document bindings on success.
+    /// and automatically invalidates & refreshes resolved document bindings on success.
     @discardableResult
     public func executeAction(
         actionURI: String,
         params: [String: String] = [:],
         spaceSlug: String? = nil,
-        refreshDocument: ToneIRDocument? = nil
+        refreshDocument: ToneIRDocument? = nil,
+        autoRefresh: Bool = true
     ) async -> ToneIRActionOutcome {
         let resolvedSpace = spaceSlug?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveSpace = (resolvedSpace?.isEmpty == false) ? resolvedSpace : defaultSpaceSlugProvider()
@@ -251,12 +293,22 @@ public final class ToneIROntologyRuntime {
             defaultSpaceSlug: effectiveSpace
         )
 
-        if case .succeeded = outcome {
-            if let doc = refreshDocument ?? lastDocument {
-                await resolveBindings(for: doc, activeFilters: lastFilters)
-            }
+        if case .succeeded = outcome, autoRefresh {
+            await invalidateAndRefresh(document: refreshDocument)
         }
         return outcome
+    }
+
+    private func recordTrackedDocument(_ document: ToneIRDocument, filters: [String: String]) {
+        guard Self.documentHasDynamicBindings(document) else { return }
+        if let idx = trackedDocuments.firstIndex(where: { $0.document == document }) {
+            trackedDocuments[idx] = (document, filters)
+        } else {
+            if trackedDocuments.count >= Self.maxTrackedDocuments {
+                trackedDocuments.removeFirst()
+            }
+            trackedDocuments.append((document, filters))
+        }
     }
 
     // MARK: - Internal Binding Extraction & Formatting

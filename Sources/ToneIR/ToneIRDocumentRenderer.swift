@@ -140,13 +140,15 @@ public struct ToneIRDocumentView: View {
     private let validator: any ToneIRValidator
     private let surfaceStyleOverride: ToneIRSurfaceStyle?
     private let ontologyRuntimeOverride: ToneIROntologyRuntime?
+    public let autoResolveOntologyBindings: Bool
 
     public init(
         document: ToneIRDocument,
         callbacks: ToneIRCallbacks = ToneIRCallbacks(),
         validator: any ToneIRValidator = DefaultToneIRValidator.shared,
         surfaceStyle: ToneIRSurfaceStyle? = nil,
-        ontologyRuntime: ToneIROntologyRuntime? = nil
+        ontologyRuntime: ToneIROntologyRuntime? = nil,
+        autoResolveOntologyBindings: Bool = true
     ) {
         self.document = document
         self.prevalidated = nil
@@ -154,13 +156,15 @@ public struct ToneIRDocumentView: View {
         self.validator = validator
         self.surfaceStyleOverride = surfaceStyle
         self.ontologyRuntimeOverride = ontologyRuntime
+        self.autoResolveOntologyBindings = autoResolveOntologyBindings
     }
 
     public init(
         validatedDocument: ToneIRValidatedDocument,
         callbacks: ToneIRCallbacks = ToneIRCallbacks(),
         surfaceStyle: ToneIRSurfaceStyle? = nil,
-        ontologyRuntime: ToneIROntologyRuntime? = nil
+        ontologyRuntime: ToneIROntologyRuntime? = nil,
+        autoResolveOntologyBindings: Bool = true
     ) {
         self.document = validatedDocument.document
         self.prevalidated = validatedDocument
@@ -168,6 +172,20 @@ public struct ToneIRDocumentView: View {
         self.validator = DefaultToneIRValidator.shared
         self.surfaceStyleOverride = surfaceStyle
         self.ontologyRuntimeOverride = ontologyRuntime
+        self.autoResolveOntologyBindings = autoResolveOntologyBindings
+    }
+
+    /// Resolves dynamic `ontology://` bindings for this document when `autoResolveOntologyBindings`
+    /// is enabled. Skips automatically when an outer controller (such as `DynamicToneIRSlotController`)
+    /// manages filtered binding resolution.
+    @MainActor
+    public func performAutoResolveIfNeeded(using runtime: ToneIROntologyRuntime?) async {
+        guard autoResolveOntologyBindings,
+              let runtime,
+              ToneIROntologyRuntime.documentHasDynamicBindings(document) else {
+            return
+        }
+        await runtime.resolveBindings(for: document)
     }
 
     public var body: some View {
@@ -207,11 +225,7 @@ public struct ToneIRDocumentView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .toneIROntologyRuntime(activeRuntime)
                 .task(id: document) {
-                    guard let activeRuntime,
-                          ToneIROntologyRuntime.documentHasDynamicBindings(document) else {
-                        return
-                    }
-                    await activeRuntime.resolveBindings(for: document)
+                    await performAutoResolveIfNeeded(using: activeRuntime)
                 }
 
             case let .invalid(issues):

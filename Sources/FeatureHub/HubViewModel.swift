@@ -121,6 +121,7 @@ public final class HubViewModel {
 
     public var lastOpenedConversationID: String?
     public private(set) var lastSuccessfulLoadEpochMs: Int64?
+    public let ontologyRuntime: ToneIROntologyRuntime
     public let toneIRActionSession: ToneIRActionSession
 
     public var isPersonalMode: Bool {
@@ -166,7 +167,8 @@ public final class HubViewModel {
         onBrandUpdated: (@MainActor (BrandConfig) -> Void)? = nil,
         onPendingApprovalsCountChanged: (@MainActor (Int) -> Void)? = nil,
         onSessionExpired: (@MainActor () -> Void)? = nil,
-        onOrgModeChanged: (@MainActor (String?) -> Void)? = nil
+        onOrgModeChanged: (@MainActor (String?) -> Void)? = nil,
+        ontologyRuntime: ToneIROntologyRuntime? = nil
     ) {
         self.endpoint = endpoint
         self.apiClient = apiClient
@@ -184,9 +186,15 @@ public final class HubViewModel {
         self.onPendingApprovalsCountChanged = onPendingApprovalsCountChanged
         self.onSessionExpired = onSessionExpired
         self.onOrgModeChanged = onOrgModeChanged
-        self.toneIRActionSession = ToneIRActionSession(
+        let resolvedRuntime = ontologyRuntime ?? ToneIROntologyRuntime(
             endpoint: endpoint,
             apiClient: apiClient
+        )
+        self.ontologyRuntime = resolvedRuntime
+        self.toneIRActionSession = ToneIRActionSession(
+            endpoint: endpoint,
+            apiClient: apiClient,
+            ontologyRuntime: resolvedRuntime
         )
     }
 

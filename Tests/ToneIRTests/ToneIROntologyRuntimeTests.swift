@@ -97,6 +97,19 @@ private actor MockOntologyRuntimeAPIClient: FDBAPIClientProtocol {
         actionCalls.append((spaceSlug, namespace, actionType, request))
         return try actionResponse.get()
     }
+
+    func invokeExtensionRoute(
+        endpoint: ServerEndpoint,
+        slug: String,
+        path: String,
+        method: String,
+        queryItems: [URLQueryItem],
+        bodyData: Data?,
+        idempotencyKey: String?,
+        extraHeaders: [String: String]
+    ) async throws -> Data {
+        Data(#"{"status":"succeeded","message":"ok"}"#.utf8)
+    }
 }
 
 @Suite("ToneIROntologyRuntime")
@@ -359,5 +372,364 @@ struct ToneIROntologyRuntimeTests {
         let loaded = try #require(controller.state.loadedDocument)
         let resolved = try #require(controller.ontologyRuntime.metrics(for: loaded.blocks[0]))
         #expect(resolved.first?.value == "9")
+    }
+
+    @Test("DefaultToneIRValidator accepts 2-segment and 3-segment ontology:// URIs and rejects invalid formats")
+    func validatorSupportsTwoAndThreeSegmentOntologyURIs() throws {
+        let validator = DefaultToneIRValidator(isolatedCache: true)
+
+        let validURIs = [
+            "ontology://crm/deal",
+            "ontology://pm/pm_milestone",
+            "ontology://sales/crm/deal",
+            "ontology://org-all/itsm/ticket",
+            "ontology://space_01/my-ns/my-obj",
+        ]
+        for uri in validURIs {
+            let payload = """
+            {
+              "schema_version": "tone.blocks/v1",
+              "blocks": [
+                {
+                  "id": "kpi_ok",
+                  "type": "MetricStrip",
+                  "binding": {
+                    "ontology_uri": "\(uri)",
+                    "source": "\(uri)",
+                    "metrics": [
+                      { "label": "总数", "field_key": "fld_id", "aggregate": "count" }
+                    ]
+                  }
+                }
+              ]
+            }
+            """
+            let parsed = validator.parseAndValidate(payload)
+            #expect(parsed.isValid, "Expected valid ontology URI to pass: \(uri)")
+        }
+
+        let invalidURIs = [
+            "ontology://onlyone",
+            "ontology://a/b/c/d",
+            "ontology://sales/../secret",
+            "ontology://crm/../deal",
+            "ontology://sales//deal",
+            "ontology://crm/deal/",
+            "ontology://crm/deal?foo=bar",
+            "ontology://crm/deal bad",
+            "ontology://CRM/deal",
+            "https://example.com/crm/deal",
+        ]
+        for uri in invalidURIs {
+            let payload = """
+            {
+              "schema_version": "tone.blocks/v1",
+              "blocks": [
+                {
+                  "id": "kpi_bad",
+                  "type": "MetricStrip",
+                  "binding": {
+                    "ontology_uri": "\(uri)",
+                    "metrics": [
+                      { "label": "总数", "field_key": "fld_id", "aggregate": "count" }
+                    ]
+                  }
+                }
+              ]
+            }
+            """
+            let parsed = validator.parseAndValidate(payload)
+            if case let .invalid(issues) = parsed {
+                #expect(
+                    issues.contains { $0.code == "invalid_ontology_uri" },
+                    "Expected invalid_ontology_uri for \(uri), got \(issues)"
+                )
+            } else {
+                Issue.record("Expected invalid ontology URI to be rejected: \(uri)")
+            }
+        }
+    }
+
+    @MainActor
+    @Test("DynamicToneIRSlotController + ToneIRDocumentView(autoResolveOntologyBindings: false) issues 1 filtered batch-query without overwriting filters")
+    func dynamicSlotPreservesFiltersAndAvoidsDuplicateBatchQuery() async throws {
+        let docJSON = """
+        {
+          "schema_version": "tone.blocks/v1",
+          "title": "商机看板",
+          "blocks": [
+            {
+              "id": "deal_kpi",
+              "type": "MetricStrip",
+              "binding": {
+                "ontology_uri": "ontology://sales/crm/deal",
+                "metrics": [
+                  { "label": "筛选商机", "field_key": "fld_deal_id", "aggregate": "count" }
+                ]
+              }
+            }
+          ]
+        }
+        """
+        let api = MockOntologyRuntimeAPIClient()
+        await api.setToneIRPayload(Data(docJSON.utf8))
+        await api.setBatchQueryHandler { request, _ in
+            let hasOpenFilter = request.queries.first?.filters.contains(where: {
+                $0.property == "status" && $0.value == .string("open")
+            }) == true
+            let count = hasOpenFilter ? 3 : 99
+            return OntologyBatchQueryResult(
+                results: [
+                    OntologyBatchQueryItemResult(
+                        key: request.queries.first?.key,
+                        index: 0,
+                        result: OntologyQueryObjectsResult(
+                            namespace: "crm",
+                            objectType: "deal",
+                            total: count,
+                            aggregations: ["m_0": .int(Int64(count))]
+                        )
+                    ),
+                ]
+            )
+        }
+
+        let slot = UIManifestSlot(
+            id: "crm-deals",
+            slot: "nav.workspace",
+            extensionID: "ext-crm",
+            title: "CRM",
+            renderTier: "l1_block",
+            meta: UIManifestSlotMeta(
+                toneIREndpoint: "/api/v1/ext/routes/ext-crm/mobile/deals"
+            )
+        )
+        let controller = DynamicToneIRSlotController(
+            slot: slot,
+            endpointPath: "/api/v1/ext/routes/ext-crm/mobile/deals",
+            endpoint: endpoint,
+            apiClient: api
+        )
+
+        await controller.applyFilters(["status": "open"])
+        let loaded = try #require(controller.state.loadedDocument)
+
+        // Mirrors DynamicToneIRSlotView: controller owns filtered binding resolution.
+        let managedDocView = ToneIRDocumentView(
+            document: loaded,
+            callbacks: controller.makeCallbacks(),
+            ontologyRuntime: controller.ontologyRuntime,
+            autoResolveOntologyBindings: false
+        )
+        await managedDocView.performAutoResolveIfNeeded(using: controller.ontologyRuntime)
+
+        let requests = await api.batchQueryRequests
+        #expect(requests.count == 1)
+        #expect(requests[0].queries.first?.filters == [
+            OntologyQueryFilter(property: "status", op: "eq", value: .string("open")),
+        ])
+        #expect(controller.ontologyRuntime.metrics(for: loaded.blocks[0])?.first?.value == "3")
+    }
+
+    @MainActor
+    @Test("Standalone ToneIRDocumentView auto-resolves dynamic bindings exactly once on mount")
+    func standaloneDocumentViewAutoResolvesOnce() async throws {
+        let docJSON = """
+        {
+          "schema_version": "tone.blocks/v1",
+          "blocks": [
+            {
+              "id": "native_kpi",
+              "type": "MetricStrip",
+              "binding": {
+                "ontology_uri": "ontology://ops/itsm/ticket",
+                "metrics": [
+                  { "label": "工单数", "field_key": "fld_id", "aggregate": "count" }
+                ]
+              }
+            }
+          ]
+        }
+        """
+        let doc = try JSONDecoder().decode(ToneIRDocument.self, from: Data(docJSON.utf8))
+        let api = MockOntologyRuntimeAPIClient()
+        await api.setBatchQueryHandler { request, _ in
+            OntologyBatchQueryResult(
+                results: [
+                    OntologyBatchQueryItemResult(
+                        key: request.queries.first?.key,
+                        index: 0,
+                        result: OntologyQueryObjectsResult(
+                            namespace: "itsm",
+                            objectType: "ticket",
+                            total: 12,
+                            aggregations: ["m_0": .int(12)]
+                        )
+                    ),
+                ]
+            )
+        }
+
+        let runtime = ToneIROntologyRuntime(endpoint: endpoint, apiClient: api, defaultSpaceSlug: "ops")
+        let docView = ToneIRDocumentView(document: doc, ontologyRuntime: runtime)
+        #expect(docView.autoResolveOntologyBindings == true)
+
+        await docView.performAutoResolveIfNeeded(using: runtime)
+        #expect(await api.batchQueryRequests.count == 1)
+        #expect(runtime.metrics(for: doc.blocks[0])?.first?.value == "12")
+    }
+
+    @MainActor
+    @Test("ToneIRActionSession triggers ontology cache invalidation and batch-query refresh on action success")
+    func actionSessionRefreshesOntologyRuntimeOnSuccess() async throws {
+        let docJSON = """
+        {
+          "schema_version": "tone.blocks/v1",
+          "blocks": [
+            {
+              "id": "session_kpi",
+              "type": "MetricStrip",
+              "binding": {
+                "ontology_uri": "ontology://ops/itsm/ticket",
+                "metrics": [
+                  { "label": "待处理", "field_key": "fld_id", "aggregate": "count" }
+                ]
+              }
+            }
+          ]
+        }
+        """
+        let doc = try JSONDecoder().decode(ToneIRDocument.self, from: Data(docJSON.utf8))
+        let api = MockOntologyRuntimeAPIClient()
+        await api.setBatchQueryHandler { request, callCount in
+            let value = max(1, 10 - callCount)
+            return OntologyBatchQueryResult(
+                results: [
+                    OntologyBatchQueryItemResult(
+                        key: request.queries.first?.key,
+                        index: 0,
+                        result: OntologyQueryObjectsResult(
+                            namespace: "itsm",
+                            objectType: "ticket",
+                            total: value,
+                            aggregations: ["m_0": .int(Int64(value))]
+                        )
+                    ),
+                ]
+            )
+        }
+
+        let runtime = ToneIROntologyRuntime(endpoint: endpoint, apiClient: api, defaultSpaceSlug: "ops")
+        let session = ToneIRActionSession(
+            endpoint: endpoint,
+            apiClient: api,
+            ontologyRuntime: runtime
+        )
+
+        await runtime.resolveBindings(for: doc)
+        #expect(runtime.metrics(for: doc.blocks[0])?.first?.value == "9")
+
+        // 1. Ontology action:// routes through runtime.executeAction and refreshes automatically
+        let actionOutcome = await session.runAction(
+            actionURI: "action://itsm/close_ticket",
+            params: ["id": "t_1"],
+            defaultSpaceSlug: "ops"
+        )
+        if case .succeeded = actionOutcome {
+            // expected
+        } else {
+            Issue.record("Expected .succeeded for action://, got \(String(describing: actionOutcome))")
+        }
+        #expect(await api.actionCalls.count == 1)
+        #expect(await api.batchQueryRequests.count == 2)
+        #expect(runtime.metrics(for: doc.blocks[0])?.first?.value == "8")
+
+        // 2. Extension POST route also invalidates & refreshes ontology runtime on success
+        let extOutcome = await session.runAction(
+            actionURI: "/api/v1/ext/routes/ext-ops/tickets/close",
+            params: ["id": "t_2"],
+            expectedExtensionID: "ext-ops"
+        )
+        if case .succeeded = extOutcome {
+            // expected
+        } else {
+            Issue.record("Expected .succeeded for extension route, got \(String(describing: extOutcome))")
+        }
+        #expect(await api.batchQueryRequests.count == 3)
+        #expect(runtime.metrics(for: doc.blocks[0])?.first?.value == "7")
+
+        // 3. Server/account switch reset clears all cached metrics
+        runtime.reset()
+        #expect(runtime.metrics(for: doc.blocks[0]) == nil)
+    }
+
+    @MainActor
+    @Test("DynamicToneIRSlotController.triggerAction invalidates and refreshes ontology data once without duplicate batch-query")
+    func dynamicSlotActionRefreshesOntologyOnce() async throws {
+        let docJSON = """
+        {
+          "schema_version": "tone.blocks/v1",
+          "blocks": [
+            {
+              "id": "dyn_kpi",
+              "type": "MetricStrip",
+              "binding": {
+                "ontology_uri": "ontology://ops/itsm/ticket",
+                "metrics": [
+                  { "label": "工单", "field_key": "fld_id", "aggregate": "count" }
+                ]
+              }
+            }
+          ]
+        }
+        """
+        let api = MockOntologyRuntimeAPIClient()
+        await api.setToneIRPayload(Data(docJSON.utf8))
+        await api.setBatchQueryHandler { request, callCount in
+            let count = callCount == 1 ? 6 : 5
+            return OntologyBatchQueryResult(
+                results: [
+                    OntologyBatchQueryItemResult(
+                        key: request.queries.first?.key,
+                        index: 0,
+                        result: OntologyQueryObjectsResult(
+                            namespace: "itsm",
+                            objectType: "ticket",
+                            total: count,
+                            aggregations: ["m_0": .int(Int64(count))]
+                        )
+                    ),
+                ]
+            )
+        }
+
+        let slot = UIManifestSlot(
+            id: "ops-board",
+            slot: "nav.workspace",
+            extensionID: "ext-ops",
+            title: "Ops",
+            renderTier: "l1_block",
+            meta: UIManifestSlotMeta(
+                toneIREndpoint: "/api/v1/ext/routes/ext-ops/mobile/summary"
+            )
+        )
+        let controller = DynamicToneIRSlotController(
+            slot: slot,
+            endpointPath: "/api/v1/ext/routes/ext-ops/mobile/summary",
+            endpoint: endpoint,
+            apiClient: api,
+            defaultSpaceSlug: { "ops" }
+        )
+
+        await controller.load()
+        let initialDoc = try #require(controller.state.loadedDocument)
+        #expect(controller.ontologyRuntime.metrics(for: initialDoc.blocks[0])?.first?.value == "6")
+        #expect(await api.batchQueryRequests.count == 1)
+
+        _ = await controller.triggerAction(actionURI: "action://itsm/resolve_ticket", params: ["id": "t_9"])
+        let refreshedDoc = try #require(controller.state.loadedDocument)
+        #expect(await api.actionCalls.count == 1)
+        #expect(await api.batchQueryRequests.count == 2)
+        #expect(controller.ontologyRuntime.metrics(for: refreshedDoc.blocks[0])?.first?.value == "5")
     }
 }

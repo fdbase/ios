@@ -74,16 +74,19 @@ public final class DynamicToneIRSlotController {
         self.onOpenExternalURL = onOpenExternalURL
         self.onPendingApprovalCreated = onPendingApprovalCreated
         self.onSessionExpired = onSessionExpired
-        self.actionSession = ToneIRActionSession(
-            endpoint: endpoint,
-            apiClient: apiClient,
-            locale: locale
-        )
-        self.ontologyRuntime = ToneIROntologyRuntime(
+        let runtime = ToneIROntologyRuntime(
             endpoint: endpoint,
             apiClient: apiClient,
             defaultSpaceSlugProvider: defaultSpaceSlug,
             locale: locale
+        )
+        self.ontologyRuntime = runtime
+        self.actionSession = ToneIRActionSession(
+            endpoint: endpoint,
+            apiClient: apiClient,
+            locale: locale,
+            ontologyRuntime: runtime,
+            refreshesOntologyOnSuccess: false
         )
     }
 
@@ -197,10 +200,22 @@ public final class DynamicToneIRSlotController {
             onOpenDeepLink: onOpenDeepLink,
             onOpenExternalURL: onOpenExternalURL,
             onDocumentUpdated: { [weak self] updatedDocument in
-                self?.state = .loaded(document: updatedDocument, isRefreshing: false)
+                guard let self else { return }
+                self.state = .loaded(document: updatedDocument, isRefreshing: false)
+                if ToneIROntologyRuntime.documentHasDynamicBindings(updatedDocument) {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        await self.ontologyRuntime.resolveBindings(
+                            for: updatedDocument,
+                            activeFilters: self.activeFilterQuery
+                        )
+                    }
+                }
             },
             onActionSucceeded: { [weak self] in
-                await self?.load()
+                guard let self else { return }
+                self.ontologyRuntime.invalidateCache()
+                await self.load()
             },
             onPendingApprovalCreated: onPendingApprovalCreated,
             onSessionExpired: onSessionExpired
@@ -221,10 +236,22 @@ public final class DynamicToneIRSlotController {
             expectedExtensionID: slot.extensionID,
             onOpenDeepLink: onOpenDeepLink,
             onDocumentUpdated: { [weak self] updatedDocument in
-                self?.state = .loaded(document: updatedDocument, isRefreshing: false)
+                guard let self else { return }
+                self.state = .loaded(document: updatedDocument, isRefreshing: false)
+                if ToneIROntologyRuntime.documentHasDynamicBindings(updatedDocument) {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        await self.ontologyRuntime.resolveBindings(
+                            for: updatedDocument,
+                            activeFilters: self.activeFilterQuery
+                        )
+                    }
+                }
             },
             onActionSucceeded: { [weak self] in
-                await self?.load()
+                guard let self else { return }
+                self.ontologyRuntime.invalidateCache()
+                await self.load()
             },
             onPendingApprovalCreated: onPendingApprovalCreated,
             onSessionExpired: onSessionExpired
@@ -319,7 +346,8 @@ public struct DynamicToneIRSlotView: View {
                     ToneIRDocumentView(
                         document: document,
                         callbacks: controller.makeCallbacks(),
-                        ontologyRuntime: controller.ontologyRuntime
+                        ontologyRuntime: controller.ontologyRuntime,
+                        autoResolveOntologyBindings: false
                     )
                 }
 
