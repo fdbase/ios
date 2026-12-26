@@ -80,7 +80,7 @@ FDBase iOS 客户端是 `github.com/fdbase/ios` 独立仓库中与 `github.com/f
 │   │   ├── Theme/ToneTheme.swift             # EnvironmentKey + BrandPalette 运行时白标/个人皮肤覆盖
 │   │   ├── Motion/ToneMotion.swift           # 5 档物理弹簧 + accessibilityReduceMotion 护栏
 │   │   ├── Geometry/ToneShapes.swift         # G² 连续圆角、同心圆角、Pill 胶囊
-│   │   ├── Components/                       # ToneButton, ToneCard, ToneInput, ToneMarkdownParser/View, ToneMediaPreview 等
+│   │   ├── Components/                       # ToneButton, ToneCard, ToneTextField, ToneMarkdownParser/View, ToneMediaPreview 等
 │   │   └── Surface/ToneChrome.swift          # 实底导航栏/底栏与 .toneGlassMedia（仅媒体浮层）
 │   ├── FDBCore/                              # [Layer 0] 零 UI 框架依赖的纯领域核心（Swift Foundation）
 │   │   ├── Errors/HumanError.swift           # 中央错误边界：RFC 9457 + Huma 422 字段级人话翻译 + 15 规则诊断脱敏
@@ -95,7 +95,7 @@ FDBase iOS 客户端是 `github.com/fdbase/ios` 独立仓库中与 `github.com/f
 │   │   ├── BiometricAuthHelper.swift         # Fail-Closed 生物识别护栏
 │   │   └── SafeLogger.swift                  # OSLog Logger 封装（17 规则预编译脱敏，默认 .private）
 │   ├── FDBNetworking/                        # [Layer 1] L2 协议客户端与原生 SSE（依赖 FDBCore, FDBSecurity）
-│   │   ├── FDBAPIClient.swift                # 纯 URLSession L2 客户端、Capabilities 握手、401 单飞轮换、RFC 9457 解码
+│   │   ├── URLSessionFDBAPIClient.swift      # 纯 URLSession L2 客户端、Capabilities 握手、401 单飞轮换、RFC 9457 解码
 │   │   └── URLSessionSSEClient.swift         # WHATWG §9.2.6 SSEChunkScanner + 45s 看门狗 + NWPathMonitor 唤醒
 │   ├── FDBPersistence/                       # [Layer 1] 零依赖 C sqlite3 1W+3R WAL 池、FTS5 与原子 Outbox（依赖 FDBCore，见 ADR-0001）
 │   │   ├── SQLiteConnection.swift            # 零第三方依赖 C sqlite3 + 32 项 LRU 预编译语句缓存 + 1W+3R WAL 读池

@@ -42,7 +42,7 @@ Implement `FDBPersistence` with **zero third-party dependencies** directly on Ap
 | Option | Verdict | Rationale |
 | :--- | :---: | :--- |
 | **Apple SwiftData** | Rejected | `@Model` classes are non-`Sendable` reference types; `ModelContext` thread affinity conflicts with Swift 6 strict concurrency; multi-server physical file teardown and deterministic SQL migrations are brittle. |
-| **GRDB.swift** | Rejected | Solid SQLite wrapper, but adds an external dependency, larger compile surface, and third-party supply-chain maintenance for capabilities we can implement cleanly in ~1,200 LOC of audited Swift 6 over system `libsqlite3`. |
+| **GRDB.swift** | Rejected | Solid SQLite wrapper, but adds an external dependency, larger compile surface, and third-party supply-chain maintenance for capabilities we can implement cleanly in ~2,400 LOC of audited Swift 6 over system `libsqlite3`. |
 | **Raw `sqlite3` on default Swift `actor`** | Rejected | Synchronous C I/O on Swift's cooperative executor risks thread-pool starvation during concurrent SSE streaming and UI rendering. |
 
 ---
@@ -50,7 +50,7 @@ Implement `FDBPersistence` with **zero third-party dependencies** directly on Ap
 ## 4. Consequences
 
 - **Positive**:
-  - Zero third-party packages in `Package.swift`; deterministic sub-second `swift test` runs across Linux/macOS/iOS Simulator.
+  - Zero third-party packages in `Package.swift`; deterministic sub-second `FDBPersistenceTests` runs across macOS and iOS Simulator.
   - True non-blocking concurrency (`1W+3R` WAL + custom `DispatchSerialQueue` executor) and `< 1ms` local FTS5 search across English and CJK content.
   - Logout or server removal atomically closes handles and wipes the server's physical `.sqlite` / `-wal` / `-shm` files with zero cross-tenant residue.
 - **Trade-offs**:
