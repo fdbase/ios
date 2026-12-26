@@ -46,6 +46,14 @@ public enum SlotDegrader: Sendable {
         "settings.opsSection",
     ]
 
+    /// Canonical Tier 1.5 Trusted ESM in-table slots (`fdbase/fdbase:server/internal/ext/contract/schema.go`).
+    public static let trustedESMSlots: Set<String> = [
+        "table.fieldRenderer",
+        "table.view",
+        "table.recordSidebar",
+        "table.dataSource",
+    ]
+
     private static let forbiddenSchemes: Set<String> = [
         "http",
         "javascript",
@@ -174,10 +182,6 @@ public enum SlotDegrader: Sendable {
         allowedEntryOrigins: [String] = [],
         validator: any ToneIRValidator = DefaultToneIRValidator.shared
     ) -> UIManifestSlotDecision {
-        guard standardUISlots.contains(slot.slot) else {
-            return .rejected(reason: "Non-standard UI manifest slot '\(slot.slot)'")
-        }
-
         let effectiveEntryURL = slot.effectiveEntryURL
         let rawTier = slot.renderTier.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedMode = slot.effectiveRenderMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -190,6 +194,10 @@ public enum SlotDegrader: Sendable {
                 hasEmbeddedToneIR: slot.meta?.toneIR != nil
             )
         } else if rawTier.lowercased() == "l1_block",
+                  normalizedMode == "trusted_esm",
+                  slot.meta?.toneIR == nil {
+            inferredTier = "trusted_esm"
+        } else if rawTier.lowercased() == "l1_block",
                   normalizedMode == "iframe",
                   slot.meta?.toneIR == nil,
                   effectiveEntryURL != nil {
@@ -199,6 +207,13 @@ public enum SlotDegrader: Sendable {
         }
 
         let normalizedTier = inferredTier.lowercased()
+        let isTrustedESMTier = normalizedTier == "trusted_esm" || normalizedTier == "l1_5_trusted_esm"
+        let isAllowedSlot = standardUISlots.contains(slot.slot)
+            || (isTrustedESMTier && trustedESMSlots.contains(slot.slot))
+        guard isAllowedSlot else {
+            return .rejected(reason: "Non-standard UI manifest slot '\(slot.slot)'")
+        }
+
         let platforms = (slot.meta?.platforms ?? []).map {
             $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
@@ -223,7 +238,8 @@ public enum SlotDegrader: Sendable {
                     slot: slot,
                     fallback: fallback,
                     safeEntryURL: nil,
-                    safeToneIREndpoint: safeToneIREndpoint
+                    safeToneIREndpoint: safeToneIREndpoint,
+                    validator: validator
                 )
             }
             if let endpointPath = safeToneIREndpoint {
@@ -245,6 +261,46 @@ public enum SlotDegrader: Sendable {
                 return .rejected(reason: "Invalid Tone IR in slot '\(slot.id)': \(firstCode)")
             }
 
+        case "trusted_esm", "l1_5_trusted_esm":
+            var safeEntryURL: String?
+            if let entryURL = effectiveEntryURL,
+               !entryURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                switch validateUIEntryURL(entryURL, allowedEntryOrigins: allowedEntryOrigins) {
+                case let .valid(normalized):
+                    safeEntryURL = normalized
+                case let .invalid(reason):
+                    return .rejected(reason: reason)
+                }
+            }
+            // Pure-native iOS NEVER loads browser ESM bundles directly; route to native Tone IR
+            // (`tone_ir_compact` / `tone_ir_endpoint` / embedded `meta.tone_ir`) or summary card.
+            if fallback == nil {
+                if let endpointPath = safeToneIREndpoint {
+                    return .renderDynamicToneIR(
+                        slot: slot,
+                        endpointPath: endpointPath,
+                        fallback: MobileFallbackPolicy(mode: .toneIRCompact),
+                        safeEntryURL: safeEntryURL
+                    )
+                }
+                if let doc = slot.meta?.toneIR {
+                    switch validator.validate(doc) {
+                    case .valid:
+                        return .renderNativeL1(slot: slot, document: doc)
+                    case let .invalid(issues):
+                        let firstCode = issues.first?.code ?? "validation_failed"
+                        return .rejected(reason: "Invalid Tone IR in slot '\(slot.id)': \(firstCode)")
+                    }
+                }
+            }
+            return fallbackDecision(
+                slot: slot,
+                fallback: fallback,
+                safeEntryURL: safeEntryURL,
+                safeToneIREndpoint: safeToneIREndpoint,
+                validator: validator
+            )
+
         case "l2_iframe", "l3_iframe", "l2", "l3":
             var safeEntryURL: String?
             if let entryURL = effectiveEntryURL,
@@ -260,7 +316,8 @@ public enum SlotDegrader: Sendable {
                 slot: slot,
                 fallback: fallback,
                 safeEntryURL: safeEntryURL,
-                safeToneIREndpoint: safeToneIREndpoint
+                safeToneIREndpoint: safeToneIREndpoint,
+                validator: validator
             )
 
         default:
@@ -272,9 +329,41 @@ public enum SlotDegrader: Sendable {
         slot: UIManifestSlot,
         fallback: MobileFallbackPolicy?,
         safeEntryURL: String?,
-        safeToneIREndpoint: String?
+        safeToneIREndpoint: String?,
+        validator: any ToneIRValidator
     ) -> UIManifestSlotDecision {
         switch fallback?.mode {
+        case .toneIRCompact:
+            if let fallback {
+                if let endpointPath = safeToneIREndpoint {
+                    return .renderDynamicToneIR(
+                        slot: slot,
+                        endpointPath: endpointPath,
+                        fallback: fallback,
+                        safeEntryURL: safeEntryURL
+                    )
+                }
+                if let doc = slot.meta?.toneIR {
+                    switch validator.validate(doc) {
+                    case .valid:
+                        return .renderNativeL1(slot: slot, document: doc)
+                    case let .invalid(issues):
+                        let firstCode = issues.first?.code ?? "validation_failed"
+                        return .rejected(reason: "Invalid Tone IR in slot '\(slot.id)': \(firstCode)")
+                    }
+                }
+                if let defaultCompact = slot.defaultCompactToneIREndpoint,
+                   case let .valid(validated) = validateToneIREndpoint(defaultCompact, expectedExtensionID: slot.extensionID) {
+                    return .renderDynamicToneIR(
+                        slot: slot,
+                        endpointPath: validated.normalizedPath,
+                        fallback: fallback,
+                        safeEntryURL: safeEntryURL
+                    )
+                }
+                return .renderSummaryCard(slot: slot, fallback: fallback, safeEntryURL: safeEntryURL)
+            }
+            return .hideSlot
         case .summaryCard:
             if let fallback {
                 if let endpointPath = safeToneIREndpoint {
