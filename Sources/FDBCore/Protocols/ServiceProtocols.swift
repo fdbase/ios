@@ -318,6 +318,10 @@ public protocol SafeLoggerProtocol: Sendable {
     func log(_ level: SafeLogLevel, category: String, message: String)
 }
 
+/// Maps a host's last recorded TLS/SPKI challenge rejection into a domain `FDBAppError`
+/// without requiring consumers (such as `FDBVoiceCapture`) to import `FDBSecurity`.
+public typealias TLSErrorResolver = @Sendable (_ host: String) -> FDBAppError?
+
 /// TLS SPKI SHA-256 pin registrar for private-LAN self-signed servers (`FDBSecurity`).
 public protocol SPKIPinRegistrarProtocol: Sendable {
     func registerPins(_ pins: Set<String>, for serverID: String, host: String) async throws
@@ -329,4 +333,22 @@ public protocol SPKIPinRegistrarProtocol: Sendable {
 public protocol ThemePreferenceStoreProtocol: Sendable {
     func loadThemeMode() async -> ThemeMode
     func saveThemeMode(_ mode: ThemeMode) async
+    func loadThemeModeSync() -> ThemeMode
+    func loadCachedBrandSync(for serverID: String?) -> BrandConfig?
+    func saveCachedBrandSync(_ brand: BrandConfig?, for serverID: String?)
+}
+
+public extension ThemePreferenceStoreProtocol {
+    func loadThemeModeSync() -> ThemeMode {
+        .system
+    }
+
+    func loadCachedBrandSync(for serverID: String?) -> BrandConfig? {
+        _ = serverID
+        return nil
+    }
+
+    func saveCachedBrandSync(_ brand: BrandConfig?, for serverID: String?) {
+        _ = (brand, serverID)
+    }
 }

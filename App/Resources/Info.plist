@@ -33,22 +33,43 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>FDBase 需要使用麦克风进行会议录音，并支持弱网离线分段保存与防打断续录。</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_fdbase._tcp</string>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>FDBase 需要使用相机扫描桌面端或网页端生成的工作区配对二维码。</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>FDBase 需要通过面容 ID 核验本人身份，以保护高风险审批确认操作。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>FDBase 需要访问本地局域网以连接您团队私有部署的工作区服务。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>FDBase 需要使用麦克风进行会议录音，并支持弱网离线分段保存与防打断续录。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>FDBase 可使用设备端离线语音识别在录音过程中生成本地实时预览字幕，音频不会上传至第三方语音服务。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<true/>
 	</dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>UILaunchScreen</key>
-	<dict/>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchBackground</string>
+	</dict>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Accelerate)
+import Accelerate
+#endif
 
 /// Pure-Swift cross-platform 32-bin RMS energy envelope fingerprint (`env32:v1`)
 /// matching FDBase Go (`fdbase`), `ext-webhook-ingest` Go (`fdbase-plugins`),
@@ -40,11 +43,7 @@ public enum AudioFingerprint: Sendable {
                 let val = sanitizeSample(Double(samples[idx]))
                 rms = abs(val)
             } else {
-                var sumSquares: Double = 0.0
-                for sampleIndex in start..<end {
-                    let val = sanitizeSample(Double(samples[sampleIndex]))
-                    sumSquares += val * val
-                }
+                let sumSquares = Self.sumSquaresSlice(samples, start: start, end: end)
                 rms = Foundation.sqrt(sumSquares / Double(end - start))
             }
 
@@ -147,5 +146,36 @@ public enum AudioFingerprint: Sendable {
 
     private static func sanitizeSample(_ value: Double) -> Double {
         value.isFinite ? value : 0.0
+    }
+
+    private static func sumSquaresSlice(_ samples: [Float], start: Int, end: Int) -> Double {
+        let len = end - start
+        guard len > 0 else { return 0.0 }
+        #if canImport(Accelerate)
+        if len >= 16 {
+            var doubles = [Double](repeating: 0.0, count: len)
+            var vdspSum: Double = .nan
+            samples.withUnsafeBufferPointer { src in
+                guard let srcBase = src.baseAddress else { return }
+                let slicePtr = srcBase.advanced(by: start)
+                doubles.withUnsafeMutableBufferPointer { dst in
+                    guard let dstBase = dst.baseAddress else { return }
+                    vDSP_vspdp(slicePtr, 1, dstBase, 1, vDSP_Length(len))
+                    var acc: Double = 0.0
+                    vDSP_svesqD(dstBase, 1, &acc, vDSP_Length(len))
+                    vdspSum = acc
+                }
+            }
+            if vdspSum.isFinite {
+                return vdspSum
+            }
+        }
+        #endif
+        var sumSquares: Double = 0.0
+        for sampleIndex in start..<end {
+            let val = sanitizeSample(Double(samples[sampleIndex]))
+            sumSquares += val * val
+        }
+        return sumSquares
     }
 }

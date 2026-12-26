@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""FDBase iOS Engineering Constitution, DAG & TONE-IOS-001..012 Static Gate (stdlib only).
+"""FDBase iOS Engineering Constitution, DAG & TONE-IOS-001..012 + TONE-MOBILE-006..011 Static Gate (stdlib only).
 
-Enforces docs/IOS_CONSTITUTION.md:
+Enforces docs/IOS_CONSTITUTION.md & docs/TONE_UI_MOBILE_SPEC.md:
   1. Byte-for-byte parity between contracts/generated/ToneTokens.swift and
      Sources/ToneUI/Generated/ToneTokens.swift.
   2. Strict compile-time & source-level DAG in Package.swift and Swift imports
      (FDBCore zero SwiftUI/UIKit; ToneUI zero FDBCore/infra; Feature* zero cross-feature
-     or infra imports; every target declares Swift 6 language mode).
-  3. All TONE-IOS-001..012 guardrails across Sources/** and App/**.
+     or infra imports; UITests zero internal module imports; every target declares Swift 6).
+  3. All TONE-IOS-001..012 & TONE-MOBILE-006/009/010/011 guardrails across Sources/**,
+     App/**, and UITests/** (including multi-line expressions and multiline `\"\"\"` string literals).
   4. Apple PrivacyInfo.xcprivacy (Required Reason APIs CA92.1 / C617.1 / E174.1,
+     collected data types UserID / AudioData / CrashData / PerformanceData,
      NSPrivacyTracking = false) and Info.plist (CFBundleURLSchemes = [fdb],
-     NSAllowsLocalNetworking = YES, NO NSAllowsArbitraryLoads).
+     UIBackgroundModes = [audio], FaceID/Camera/LocalNetwork/Mic usage descriptions,
+     ITSAppUsesNonExemptEncryption = false, UILaunchScreen, strict ATS).
 """
 
 from __future__ import annotations
@@ -65,18 +68,24 @@ ALLOWED_LOCAL_DEPS: dict[str, frozenset[str]] = {
     "FDBAppShell": ALL_LOCAL_TARGETS - {"FDBAppShell"},
 }
 
-IMPORT_RE = re.compile(r"^\s*(?:@\w+\s+)*import\s+(?:(?:struct|class|enum|protocol|func|var|let|typealias)\s+)?([A-Za-z_][A-Za-z0-9_]*)")
+IMPORT_RE = re.compile(
+    r"^\s*(?:@\w+\s+)*import\s+(?:(?:struct|class|enum|protocol|func|var|let|typealias)\s+)?([A-Za-z_][A-Za-z0-9_]*)"
+)
 
-# TONE-IOS-001: Hardcoded color literals outside Generated/ToneTokens.swift
+# TONE-IOS-001: Hardcoded color literals outside Generated/ToneTokens.swift (single-line & multi-line)
 HARDCODED_COLOR_RE = re.compile(
     r"\bColor\s*\(\s*(?:red:|hue:|white:|\.sRGB|\.displayP3|#)"
-    r"|\bUIColor\s*\(\s*(?:red:|white:|displayP3Red:)"
+    r"|\b(?:UIColor|NSColor)\s*\(\s*(?:red:|white:|displayP3Red:|hue:)"
     r"|\b0x[0-9A-Fa-f]{6}\b"
 )
 
-# TONE-IOS-002: System default blue / naked accent color
+# TONE-IOS-002: System default blue / naked accent color (single-line & multi-line)
 SYSTEM_BLUE_RE = re.compile(
-    r"\bColor\.blue\b|\.tint\(\s*\.blue\s*\)|\.foregroundStyle\(\s*\.blue\s*\)|\bColor\.accentColor\b|\.accentColor\s*\("
+    r"\bColor\.blue\b"
+    r"|\b(?:UIColor|NSColor)\.systemBlue\b"
+    r"|\.(?:tint|foregroundStyle|background|overlay|stroke|fill)\s*\(\s*\.blue\s*\)"
+    r"|\bColor\.accentColor\b"
+    r"|\.accentColor\s*\("
 )
 
 # TONE-IOS-003: Liquid Glass / Material abuse outside ToneChrome.swift
@@ -88,7 +97,7 @@ GLASS_ABUSE_RE = re.compile(
 REPEAT_FOREVER_RE = re.compile(r"\.repeatForever\s*\(")
 LEGACY_CORNER_RADIUS_RE = re.compile(r"\.cornerRadius\s*\(")
 
-# TONE-IOS-005: Font size < 12pt
+# TONE-IOS-005: Font size < 12pt (single-line & multi-line)
 SMALL_FONT_RE = re.compile(
     r"\.system\s*\(\s*size:\s*(?:[0-9]|1[01])(?:\.\d+)?\b"
     r"|\bFont\.custom\s*\([^)]*,\s*size:\s*(?:[0-9]|1[01])(?:\.\d+)?\b"
@@ -102,9 +111,9 @@ FORCE_CRASH_API_RE = re.compile(r"\btry!|\bas!|\bfatalError\s*\(")
 # TONE-IOS-007: Console prints
 CONSOLE_PRINT_RE = re.compile(r"(?<![.\w])(?:print|debugPrint|NSLog)\s*\(")
 
-# TONE-IOS-008: UserDefaults storing credentials/secrets
+# TONE-IOS-008: UserDefaults storing credentials/secrets (ignores Apple SDK `forKey:` argument label)
 USER_DEFAULTS_SECRET_RE = re.compile(
-    r"UserDefaults[^\n]*(?:token|secret|password|cookie|session|credential|key|pin)",
+    r"UserDefaults[\s\S]{0,160}?(?:token|secret|password|cookie|session|credential|(?<!for)key|pin)",
     re.IGNORECASE,
 )
 
@@ -120,6 +129,27 @@ L0_JARGON_RE = re.compile(
     r"|HTTP\s*[45][0-9xX]{2}"
 )
 THREE_SEGMENT_DOT_CHAIN_RE = re.compile(r"[^\n·]+·[^\n·]+·[^\n·]+")
+
+# TONE-MOBILE-006: Undersized interactive touch target (< 44x44pt) directly attached to `.onTapGesture`
+UNDERSIZED_TAP_TARGET_RE = re.compile(
+    r"\.frame\s*\(\s*(?:width|maxWidth)\s*:\s*(?:[123]?\d|4[0-3])(?:\.\d+)?\s*,\s*(?:height|maxHeight)\s*:\s*(?:[123]?\d|4[0-3])(?:\.\d+)?\s*\)\s*\.onTapGesture\b"
+)
+
+# TONE-MOBILE-009: AI-cliche 3pt/4pt colored left accent bars & direct nested ToneCard-in-ToneCard
+LEFT_ACCENT_STRIPE_RE = re.compile(
+    r"\.overlay\s*\(\s*alignment\s*:\s*\.leading\s*\)\s*\{[\s\S]{0,120}?Rectangle\s*\(\s*\)[\s\S]{0,80}?\.frame\s*\(\s*width\s*:\s*[234](?:\.0)?\s*\)"
+)
+DIRECT_NESTED_TONECARD_RE = re.compile(
+    r"\bToneCard(?:\s*\([^)]*\))?\s*\{\s*(?:(?:VStack|HStack)(?:\s*\([^)]*\))?\s*\{\s*)?ToneCard\b"
+)
+
+# TONE-MOBILE-010: Timer/clock formatting in UI without monospaced digits
+CLOCK_FORMAT_RE = re.compile(r"%02d:%02d")
+
+# TONE-MOBILE-011: Icon-only raw SwiftUI Button missing `.accessibilityLabel`
+ICON_ONLY_BUTTON_RE = re.compile(
+    r"\bButton(?:\s*\([^)]*\))?\s*\{[^{}]*\}\s*label\s*:\s*\{\s*Image\s*\(\s*systemName:[^}]+\}\s*(?!\s*\.(?:buttonStyle\([^)]*\)\s*\.)?accessibilityLabel\b)"
+)
 
 
 def strip_comments_and_strings(source: str) -> list[str]:
@@ -164,7 +194,6 @@ def strip_comments_and_strings(source: str) -> list[str]:
             i += 2
             continue
 
-        # Raw or standard string literal: #*"..."#* or #*"""..."""#*
         if ch == "#" or ch == '"':
             hash_count = 0
             j = i
@@ -174,11 +203,9 @@ def strip_comments_and_strings(source: str) -> list[str]:
             if j < n and source[j] == '"':
                 is_multiline = source[j : j + 3] == '"""'
                 delim_len = 3 if is_multiline else 1
-                # Emit opening delimiter placeholder
                 out.append(" " * hash_count + '"')
                 i = j + delim_len
                 while i < n:
-                    # Handle escaped quotes inside standard/raw strings: \#*"
                     if source[i] == "\\":
                         esc_end = i + 1
                         esc_hashes = 0
@@ -209,36 +236,87 @@ def strip_comments_and_strings(source: str) -> list[str]:
     return "".join(out).splitlines()
 
 
-def extract_string_literals_from_line(raw_line: str) -> list[str]:
-    """Extract string literal payloads from a single Swift source line, supporting
-    both standard `"..."` and Swift raw strings `#+"..."#+`."""
-    literals: list[str] = []
+def extract_all_string_literals(source: str) -> list[tuple[int, str]]:
+    '''Extract `(start_lineno, payload)` for every Swift string literal in `source`,
+    supporting single-line `"..."`, multiline `"""..."""`, and raw `#+"..."#+` / `#+"""..."""#+`.'''
+    literals: list[tuple[int, str]] = []
     i = 0
-    n = len(raw_line)
+    n = len(source)
+    lineno = 1
+    block_depth = 0
+
     while i < n:
-        if raw_line[i] == "/" and i + 1 < n and raw_line[i + 1] == "/":
-            break
-        if raw_line[i] == "#" or raw_line[i] == '"':
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            else:
+                if ch == "\n":
+                    lineno += 1
+                i += 1
+            continue
+
+        if ch == "/" and nxt == "/":
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            i += 2
+            continue
+
+        if ch == "#" or ch == '"':
             hash_count = 0
             j = i
-            while j < n and raw_line[j] == "#":
+            while j < n and source[j] == "#":
                 hash_count += 1
                 j += 1
-            if j < n and raw_line[j] == '"':
-                start = j + 1
-                k = start
-                while k < n:
-                    if raw_line[k] == "\\" and hash_count == 0:
-                        k += 2
-                        continue
-                    if raw_line[k] == '"' and raw_line[k + 1 : k + 1 + hash_count] == "#" * hash_count:
-                        literals.append(raw_line[start:k])
-                        k += 1 + hash_count
-                        break
-                    k += 1
-                i = k
+            if j < n and source[j] == '"':
+                is_multiline = source[j : j + 3] == '"""'
+                delim_len = 3 if is_multiline else 1
+                start_line = lineno
+                i = j + delim_len
+                buf: list[str] = []
+                while i < n:
+                    if source[i] == "\\":
+                        esc_end = i + 1
+                        esc_hashes = 0
+                        while esc_end < n and esc_hashes < hash_count and source[esc_end] == "#":
+                            esc_hashes += 1
+                            esc_end += 1
+                        if esc_hashes == hash_count and esc_end < n:
+                            chunk = source[i : esc_end + 1]
+                            lineno += chunk.count("\n")
+                            buf.append(chunk)
+                            i = esc_end + 1
+                            continue
+                    if is_multiline:
+                        if source[i : i + 3] == '"""' and source[i + 3 : i + 3 + hash_count] == "#" * hash_count:
+                            literals.append((start_line, "".join(buf)))
+                            i += 3 + hash_count
+                            break
+                    else:
+                        if source[i] == '"' and source[i + 1 : i + 1 + hash_count] == "#" * hash_count:
+                            literals.append((start_line, "".join(buf)))
+                            i += 1 + hash_count
+                            break
+                    if source[i] == "\n":
+                        lineno += 1
+                    buf.append(source[i])
+                    i += 1
                 continue
+
+        if ch == "\n":
+            lineno += 1
         i += 1
+
     return literals
 
 
@@ -274,7 +352,6 @@ def check_package_manifest_dag(repo_root: Path, errors: list[str]) -> None:
     if ".swiftLanguageMode(.v6)" not in text:
         errors.append("Package.swift must enable .swiftLanguageMode(.v6) on targets")
 
-    # Parse every .target( ... ) declaration cleanly via balanced parentheses
     found_targets: dict[str, set[str]] = {}
     for match in re.finditer(r"\.(target|testTarget)\s*\(", text):
         kind = match.group(1)
@@ -323,8 +400,12 @@ def check_package_manifest_dag(repo_root: Path, errors: list[str]) -> None:
         print(f"PASS: Package.swift Swift 6 & DAG verified ({len(found_targets)} library targets)")
 
 
+def _line_number_at_offset(text: str, offset: int) -> int:
+    return text.count("\n", 0, max(0, offset)) + 1
+
+
 def check_swift_sources(repo_root: Path, errors: list[str]) -> None:
-    scan_roots = [repo_root / "Sources", repo_root / "App"]
+    scan_roots = [repo_root / "Sources", repo_root / "App", repo_root / "UITests"]
     swift_files: list[Path] = []
     for root in scan_roots:
         if root.is_dir():
@@ -335,13 +416,14 @@ def check_swift_sources(repo_root: Path, errors: list[str]) -> None:
         raw_text = path.read_text(encoding="utf-8")
         raw_lines = raw_text.splitlines()
         code_lines = strip_comments_and_strings(raw_text)
+        code_blob = "\n".join(code_lines)
 
+        is_uitest = rel.startswith("UITests/")
         is_generated_tokens = rel == "Sources/ToneUI/Generated/ToneTokens.swift"
         is_tone_chrome = rel == "Sources/ToneUI/Surface/ToneChrome.swift"
         is_human_error = rel == "Sources/FDBCore/Errors/HumanError.swift"
         is_skeleton = path.name.startswith("ToneSkeleton")
 
-        # Identify target name if under Sources/<Target>/
         target_name: str | None = None
         rel_parts = path.relative_to(repo_root).parts
         if len(rel_parts) >= 2 and rel_parts[0] == "Sources":
@@ -353,7 +435,10 @@ def check_swift_sources(repo_root: Path, errors: list[str]) -> None:
             if not m:
                 continue
             imported = m.group(1)
-            if target_name == "FDBCore":
+            if is_uitest:
+                if imported in ALL_LOCAL_TARGETS:
+                    errors.append(f"DAG violation: {rel}:{lineno} UITests must interact via XCUIApplication, not import '{imported}'")
+            elif target_name == "FDBCore":
                 if imported in {"SwiftUI", "UIKit"}:
                     errors.append(f"DAG violation: {rel}:{lineno} FDBCore must not import {imported}")
                 if imported in ALL_LOCAL_TARGETS and imported != "FDBCore":
@@ -369,18 +454,57 @@ def check_swift_sources(repo_root: Path, errors: list[str]) -> None:
                         f"must not import '{imported}'"
                     )
 
-        # 2. TONE-IOS-001..012 rule checks
+        # 2. Whole-file multi-line expression checks (catches split-line Color/Font/Blue/UserDefaults/Mobile rules)
+        if not is_generated_tokens:
+            for m in HARDCODED_COLOR_RE.finditer(code_blob):
+                ln = _line_number_at_offset(code_blob, m.start())
+                errors.append(f"TONE-IOS-001 hardcoded color in {rel}:{ln}")
+
+        for m in SYSTEM_BLUE_RE.finditer(code_blob):
+            ln = _line_number_at_offset(code_blob, m.start())
+            errors.append(f"TONE-IOS-002 system blue/accentColor in {rel}:{ln}")
+
+        if not is_tone_chrome:
+            for m in GLASS_ABUSE_RE.finditer(code_blob):
+                ln = _line_number_at_offset(code_blob, m.start())
+                errors.append(f"TONE-IOS-003 glass/material abuse outside ToneChrome.swift in {rel}:{ln}")
+
+        for m in SMALL_FONT_RE.finditer(code_blob):
+            ln = _line_number_at_offset(code_blob, m.start())
+            errors.append(f"TONE-IOS-005 font size < 12pt in {rel}:{ln}")
+
+        if not is_uitest:
+            for m in USER_DEFAULTS_SECRET_RE.finditer(raw_text):
+                ln = _line_number_at_offset(raw_text, m.start())
+                errors.append(f"TONE-IOS-008 UserDefaults secret storage in {rel}:{ln}")
+
+        is_ui_target = (target_name in UI_LAYER_TARGETS) or rel.startswith("App/")
+
+        if is_ui_target and not is_generated_tokens:
+            for m in UNDERSIZED_TAP_TARGET_RE.finditer(code_blob):
+                ln = _line_number_at_offset(code_blob, m.start())
+                errors.append(f"TONE-MOBILE-006 undersized <44pt tap target in {rel}:{ln}")
+
+            for m in LEFT_ACCENT_STRIPE_RE.finditer(code_blob):
+                ln = _line_number_at_offset(code_blob, m.start())
+                errors.append(f"TONE-MOBILE-009 3pt/4pt left accent stripe in {rel}:{ln}")
+
+            for m in DIRECT_NESTED_TONECARD_RE.finditer(code_blob):
+                ln = _line_number_at_offset(code_blob, m.start())
+                errors.append(f"TONE-MOBILE-009 direct nested ToneCard inside ToneCard in {rel}:{ln}")
+
+            if CLOCK_FORMAT_RE.search(raw_text) and "monospacedDigit" not in raw_text:
+                errors.append(f"TONE-MOBILE-010 timer/clock formatting missing monospacedDigit in {rel}")
+
+            for m in ICON_ONLY_BUTTON_RE.finditer(code_blob):
+                tail = code_blob[m.end() : m.end() + 220]
+                if ".accessibilityLabel" not in tail:
+                    ln = _line_number_at_offset(code_blob, m.start())
+                    errors.append(f"TONE-MOBILE-011 icon-only Button missing .accessibilityLabel in {rel}:{ln}")
+
+        # 3. Line-level production safety & concurrency checks
         for lineno, (raw_line, code_line) in enumerate(zip(raw_lines, code_lines), 1):
             prev_raw = raw_lines[lineno - 2] if lineno >= 2 else ""
-
-            if not is_generated_tokens and HARDCODED_COLOR_RE.search(code_line):
-                errors.append(f"TONE-IOS-001 hardcoded color in {rel}:{lineno}")
-
-            if SYSTEM_BLUE_RE.search(code_line):
-                errors.append(f"TONE-IOS-002 system blue/accentColor in {rel}:{lineno}")
-
-            if not is_tone_chrome and GLASS_ABUSE_RE.search(code_line):
-                errors.append(f"TONE-IOS-003 glass/material abuse outside ToneChrome.swift in {rel}:{lineno}")
 
             if REPEAT_FOREVER_RE.search(code_line) and not (is_skeleton and "reduceMotion" in raw_text):
                 errors.append(f"TONE-IOS-004 repeatForever idle animation in {rel}:{lineno}")
@@ -388,19 +512,14 @@ def check_swift_sources(repo_root: Path, errors: list[str]) -> None:
             if LEGACY_CORNER_RADIUS_RE.search(code_line):
                 errors.append(f"TONE-IOS-004 deprecated .cornerRadius( in {rel}:{lineno} (use .clipShape(.rect(..., style: .continuous)))")
 
-            if SMALL_FONT_RE.search(code_line):
-                errors.append(f"TONE-IOS-005 font size < 12pt in {rel}:{lineno}")
-
-            if FORCE_CRASH_API_RE.search(code_line) or FORCE_UNWRAP_RE.search(code_line):
-                errors.append(f"TONE-IOS-006 force unwrap/try!/as!/fatalError in {rel}:{lineno}")
-
             if CONSOLE_PRINT_RE.search(code_line):
                 errors.append(f"TONE-IOS-007 console print/NSLog in {rel}:{lineno}")
 
-            if USER_DEFAULTS_SECRET_RE.search(raw_line):
-                errors.append(f"TONE-IOS-008 UserDefaults secret storage in {rel}:{lineno}")
+            if is_uitest:
+                continue
 
-            is_ui_target = (target_name in UI_LAYER_TARGETS) or rel.startswith("App/")
+            if FORCE_CRASH_API_RE.search(code_line) or FORCE_UNWRAP_RE.search(code_line):
+                errors.append(f"TONE-IOS-006 force unwrap/try!/as!/fatalError in {rel}:{lineno}")
 
             if is_ui_target and not is_human_error:
                 if RAW_ERROR_LEAK_RE.search(code_line):
@@ -411,14 +530,20 @@ def check_swift_sources(repo_root: Path, errors: list[str]) -> None:
                 if not has_audit:
                     errors.append(f"TONE-IOS-011 un-audited concurrency escape hatch in {rel}:{lineno}")
 
-            if is_ui_target and not is_generated_tokens:
-                is_l2_context = "l2-diagnostic" in raw_line or "l2-diagnostic" in prev_raw
-                if not is_l2_context:
-                    for literal in extract_string_literals_from_line(raw_line):
-                        if L0_JARGON_RE.search(literal) or THREE_SEGMENT_DOT_CHAIN_RE.search(literal):
-                            errors.append(f"TONE-IOS-012 L0 jargon or 3-segment dot chain in {rel}:{lineno}: {literal!r}")
+        # 4. Multi-line & single-line string literal L0 jargon / 3-segment dot chain scan
+        if is_ui_target and not is_generated_tokens and not is_uitest:
+            for lit_lineno, literal in extract_all_string_literals(raw_text):
+                raw_line = raw_lines[lit_lineno - 1] if 1 <= lit_lineno <= len(raw_lines) else ""
+                prev_raw = raw_lines[lit_lineno - 2] if lit_lineno >= 2 and lit_lineno - 2 < len(raw_lines) else ""
+                if "l2-diagnostic" in raw_line or "l2-diagnostic" in prev_raw:
+                    continue
+                if L0_JARGON_RE.search(literal) or THREE_SEGMENT_DOT_CHAIN_RE.search(literal):
+                    errors.append(f"TONE-IOS-012 L0 jargon or 3-segment dot chain in {rel}:{lit_lineno}: {literal!r}")
 
-    print(f"PASS: scanned {len(swift_files)} production Swift file(s) for DAG & TONE-IOS-001..012")
+    print(
+        f"PASS: scanned {len(swift_files)} Swift file(s) across Sources/, App/, and UITests/ "
+        "for DAG, TONE-IOS-001..012 & TONE-MOBILE-006..011"
+    )
 
 
 def check_app_manifests(repo_root: Path, errors: list[str]) -> None:
@@ -453,6 +578,28 @@ def check_app_manifests(repo_root: Path, errors: list[str]) -> None:
             if "NSAllowsArbitraryLoads" in ats:
                 errors.append("Info.plist MUST NOT declare NSAllowsArbitraryLoads")
 
+        bg_modes = info.get("UIBackgroundModes", [])
+        if not isinstance(bg_modes, list) or "audio" not in bg_modes:
+            errors.append("Info.plist UIBackgroundModes must contain 'audio' for anti-interruption VoiceCapture")
+
+        if info.get("ITSAppUsesNonExemptEncryption") is not False:
+            errors.append("Info.plist must declare ITSAppUsesNonExemptEncryption = false")
+
+        for usage_key in (
+            "NSMicrophoneUsageDescription",
+            "NSFaceIDUsageDescription",
+            "NSCameraUsageDescription",
+            "NSLocalNetworkUsageDescription",
+            "NSSpeechRecognitionUsageDescription",
+        ):
+            val = info.get(usage_key)
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"Info.plist missing non-empty {usage_key}")
+
+        launch_screen = info.get("UILaunchScreen")
+        if not isinstance(launch_screen, dict) or not launch_screen.get("UIColorName"):
+            errors.append("Info.plist UILaunchScreen must configure UIColorName (Zero-FOUC LaunchBackground)")
+
     privacy_path = repo_root / "App" / "Resources" / "PrivacyInfo.xcprivacy"
     if not privacy_path.is_file():
         errors.append("Missing App/Resources/PrivacyInfo.xcprivacy")
@@ -485,8 +632,27 @@ def check_app_manifests(repo_root: Path, errors: list[str]) -> None:
                     f"PrivacyInfo.xcprivacy missing Required Reason API {category} ({reason})"
                 )
 
+        required_data_types = {
+            "NSPrivacyCollectedDataTypeUserID",
+            "NSPrivacyCollectedDataTypeAudioData",
+            "NSPrivacyCollectedDataTypeCrashData",
+            "NSPrivacyCollectedDataTypePerformanceData",
+        }
+        declared_data_types: set[str] = set()
+        for entry in privacy.get("NSPrivacyCollectedDataTypes", []):
+            if isinstance(entry, dict):
+                dtype = entry.get("NSPrivacyCollectedDataType")
+                if isinstance(dtype, str):
+                    declared_data_types.add(dtype)
+        missing_dtypes = sorted(required_data_types - declared_data_types)
+        if missing_dtypes:
+            errors.append(
+                "PrivacyInfo.xcprivacy missing collected data type declaration(s): "
+                + ", ".join(missing_dtypes)
+            )
+
     if not any("Info.plist" in e or "PrivacyInfo.xcprivacy" in e for e in errors):
-        print("PASS: Info.plist (fdb:// + strict ATS) and PrivacyInfo.xcprivacy verified")
+        print("PASS: Info.plist (fdb://, background audio, usage keys, LaunchBackground, strict ATS) and PrivacyInfo.xcprivacy verified")
 
 
 def main() -> int:

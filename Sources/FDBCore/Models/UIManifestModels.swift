@@ -6,6 +6,10 @@ public enum FDBExtensionSlugs {
     public static let workspaceHubChat = "workspace-hub-chat"
     public static let workspaceHubChatExtensionID = "fdbase.workspace-hub-chat"
     public static let workspaceHubChatCapability = "cap.workspace.hub-chat/v1"
+
+    public static let workspaceMeetings = "workspace-meetings"
+    public static let workspaceMeetingsExtensionID = "fdbase.workspace-meetings"
+    public static let workspaceMeetingsCapability = "cap.workspace.meetings/v1"
 }
 
 public enum MobileFallbackMode: String, Sendable, Codable, Equatable, Hashable {
@@ -540,6 +544,16 @@ public struct UIManifest: Sendable, Codable, Equatable, Hashable {
             slug: FDBExtensionSlugs.workspaceHubChat,
             extensionID: FDBExtensionSlugs.workspaceHubChatExtensionID,
             capability: FDBExtensionSlugs.workspaceHubChatCapability,
+            additionalCapabilities: additionalCapabilities
+        )
+    }
+
+    /// Returns `true` when the optional `workspace-meetings` plugin is installed and active.
+    public func isWorkspaceMeetingsAvailable(additionalCapabilities: [String: Bool] = [:]) -> Bool {
+        hasExtension(
+            slug: FDBExtensionSlugs.workspaceMeetings,
+            extensionID: FDBExtensionSlugs.workspaceMeetingsExtensionID,
+            capability: FDBExtensionSlugs.workspaceMeetingsCapability,
             additionalCapabilities: additionalCapabilities
         )
     }

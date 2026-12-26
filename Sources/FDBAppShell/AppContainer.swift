@@ -10,9 +10,11 @@ import UIKit
 #endif
 
 /// Strictly non-secret appearance preference store persisting ONLY `ThemeMode.rawValue`
-/// (`"system" | "light" | "dark"`). Never stores tokens, cookies, passwords, or pins.
+/// (`"system" | "light" | "dark"`) and public workspace `BrandConfig` palette metadata
+/// for Zero-FOUC Frame-1 rendering. Never stores tokens, cookies, passwords, or pins.
 public struct UserDefaultsThemePreferenceStore: ThemePreferenceStoreProtocol, Sendable {
     public static let defaultEntryName = "fdbase.appearance.mode"
+    public static let lastBrandEntryName = "fdbase.appearance.brand.last"
 
     private let suiteName: String?
     private let entryName: String
@@ -25,7 +27,7 @@ public struct UserDefaultsThemePreferenceStore: ThemePreferenceStoreProtocol, Se
         self.entryName = entryName
     }
 
-    public func loadThemeMode() async -> ThemeMode {
+    public func loadThemeModeSync() -> ThemeMode {
         let store = resolveStore()
         guard let raw = store.string(forKey: entryName),
               let mode = ThemeMode(rawValue: raw) else {
@@ -34,9 +36,50 @@ public struct UserDefaultsThemePreferenceStore: ThemePreferenceStoreProtocol, Se
         return mode
     }
 
+    public func loadThemeMode() async -> ThemeMode {
+        loadThemeModeSync()
+    }
+
     public func saveThemeMode(_ mode: ThemeMode) async {
         let store = resolveStore()
         store.set(mode.rawValue, forKey: entryName)
+    }
+
+    public func loadCachedBrandSync(for serverID: String?) -> BrandConfig? {
+        let store = resolveStore()
+        let entry = brandEntryName(for: serverID)
+        if let data = store.data(forKey: entry),
+           let decoded = try? JSONDecoder().decode(BrandConfig.self, from: data) {
+            return decoded
+        }
+        if serverID != nil,
+           let fallbackData = store.data(forKey: Self.lastBrandEntryName),
+           let decoded = try? JSONDecoder().decode(BrandConfig.self, from: fallbackData) {
+            return decoded
+        }
+        return nil
+    }
+
+    public func saveCachedBrandSync(_ brand: BrandConfig?, for serverID: String?) {
+        let store = resolveStore()
+        let scopedEntry = brandEntryName(for: serverID)
+        if let brand, let encoded = try? JSONEncoder().encode(brand) {
+            store.set(encoded, forKey: scopedEntry)
+            store.set(encoded, forKey: Self.lastBrandEntryName)
+        } else {
+            store.removeObject(forKey: scopedEntry)
+            if serverID == nil {
+                store.removeObject(forKey: Self.lastBrandEntryName)
+            }
+        }
+    }
+
+    private func brandEntryName(for serverID: String?) -> String {
+        guard let trimmed = serverID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return Self.lastBrandEntryName
+        }
+        return "fdbase.appearance.brand.\(trimmed)"
     }
 
     private func resolveStore() -> UserDefaults {
@@ -56,6 +99,10 @@ public final class AppContainer {
     #else
     public static let defaultAllowLoopbackHTTP = false
     #endif
+
+    /// Lazily initialized process-level live container shared across iPadOS multi-window scenes,
+    /// avoiding repeated infrastructure allocations inside SwiftUI `View.init`.
+    public static let sharedLive: AppContainer = AppContainer.live()
 
     public let credentialVault: any CredentialVaultProtocol
     public let spkiPinningDelegate: SPKIPinningDelegate
@@ -95,7 +142,7 @@ public final class AppContainer {
         captureSyncClient: (any CaptureSessionSyncClientProtocol)? = nil,
         voiceCaptureEngine: VoiceCaptureEngine? = nil,
         voiceCaptureBaseDirectory: URL = AtomicSegmentStore.defaultBaseDirectory(),
-        clientVersion: String = "0.1.0",
+        clientVersion: String = FDBVersion.current,
         allowLoopbackHTTP: Bool = AppContainer.defaultAllowLoopbackHTTP,
         deviceName: String? = nil
     ) {
@@ -121,15 +168,23 @@ public final class AppContainer {
         )
         let resolvedCaptureSyncClient = captureSyncClient ?? CaptureSessionSyncClient(
             credentialVault: credentialVault,
-            urlSessionDelegate: spkiPinningDelegate
+            urlSessionDelegate: spkiPinningDelegate,
+            tlsErrorResolver: Self.makeTLSErrorResolver(pinningDelegate: spkiPinningDelegate),
+            userAgent: FDBVersion.userAgent(version: clientVersion)
         )
         self.captureSyncClient = resolvedCaptureSyncClient
         self.voiceCaptureBaseDirectory = voiceCaptureBaseDirectory
+        let defaultScopedDir = AtomicSegmentStore.serverDirectory(
+            for: "default",
+            rootDirectory: voiceCaptureBaseDirectory
+        )
         self.voiceCaptureEngine = voiceCaptureEngine ?? VoiceCaptureEngine(
             config: .production(),
-            segmentStore: AtomicSegmentStore(baseDirectory: voiceCaptureBaseDirectory),
-            uploadQueue: OfflineSegmentUploadQueue(directory: voiceCaptureBaseDirectory),
-            syncClient: resolvedCaptureSyncClient
+            serverID: "default",
+            segmentStore: AtomicSegmentStore(baseDirectory: defaultScopedDir),
+            uploadQueue: OfflineSegmentUploadQueue(directory: defaultScopedDir),
+            syncClient: resolvedCaptureSyncClient,
+            liveTranscriber: OnDeviceSpeechTranscriber()
         )
         self.clientVersion = clientVersion
         self.allowLoopbackHTTP = allowLoopbackHTTP
@@ -139,7 +194,7 @@ public final class AppContainer {
     /// Creates the live production container backed by Apple Keychain, SPKI pinning,
     /// `ASWebAuthenticationSession`, `LAContext`, `OSLog`, `URLSession`, and SQLite WAL.
     public static func live(
-        clientVersion: String = "0.1.0",
+        clientVersion: String = FDBVersion.current,
         allowLoopbackHTTP: Bool = AppContainer.defaultAllowLoopbackHTTP
     ) -> AppContainer {
         let logger = SafeLogger()
@@ -185,11 +240,16 @@ public final class AppContainer {
         )
     }
 
+    /// Hydrates saved SPKI pins from Keychain into `SPKIPinningDelegate` using RFC 3986
+    /// bracket-stripped IPv6/IPv4 canonical hostnames so lookup matches `protectionSpace.host`.
     public func hydrateSPKIPins(for serverID: String, baseURL: String) async {
-        guard let host = URLComponents(string: baseURL)?.host?.lowercased(), !host.isEmpty else {
+        guard let rawHost = URLComponents(string: baseURL)?.host,
+              !rawHost.isEmpty else {
             return
         }
-        try? await spkiPinningDelegate.hydratePinsFromVault(serverID: serverID, host: host)
+        let canonicalHost = FDBDeepLinkParser.canonicalizeHost(rawHost)
+        guard !canonicalHost.isEmpty else { return }
+        try? await spkiPinningDelegate.hydratePinsFromVault(serverID: serverID, host: canonicalHost)
     }
 
     public func evictSPKIPins(for serverID: String) async {
@@ -206,16 +266,19 @@ public final class AppContainer {
             for: serverID,
             rootDirectory: voiceCaptureBaseDirectory
         )
+        let prodConfig = VoiceCaptureConfig.production()
         let engine = VoiceCaptureEngine(
-            config: .production(),
+            config: prodConfig,
+            serverID: serverID,
             segmentStore: AtomicSegmentStore(baseDirectory: serverDir),
             uploadQueue: OfflineSegmentUploadQueue(
                 directory: serverDir,
-                baseRetryDelaySeconds: VoiceCaptureConfig.production().baseRetryDelaySeconds,
-                maxRetryDelaySeconds: VoiceCaptureConfig.production().maxRetryDelaySeconds,
-                maxAttempts: VoiceCaptureConfig.production().maxUploadAttempts
+                baseRetryDelaySeconds: prodConfig.baseRetryDelaySeconds,
+                maxRetryDelaySeconds: prodConfig.maxRetryDelaySeconds,
+                maxAttempts: prodConfig.maxUploadAttempts
             ),
-            syncClient: captureSyncClient
+            syncClient: captureSyncClient,
+            liveTranscriber: OnDeviceSpeechTranscriber()
         )
         voiceCaptureEnginesByServer[serverID] = engine
         return engine
@@ -247,6 +310,34 @@ public final class AppContainer {
             await voiceCaptureEngine.abortCapture(reason: reason)
         }
         AtomicSegmentStore.purgeServerDirectory(for: serverID, rootDirectory: voiceCaptureBaseDirectory)
+    }
+
+    private nonisolated static func makeTLSErrorResolver(
+        pinningDelegate: SPKIPinningDelegate
+    ) -> TLSErrorResolver {
+        { host in
+            guard let pinningError = pinningDelegate.consumeLastTLSError(forHost: host) else {
+                return nil
+            }
+            switch pinningError {
+            case let .pinMismatch(info):
+                let expectedJoined = info.expectedPins.sorted().joined(separator: ",")
+                return .spkiPinMismatch(
+                    expected: expectedJoined.isEmpty ? nil : expectedJoined,
+                    actual: info.actualSPKISHA256
+                )
+            case let .untrustedCertificate(info):
+                return .tlsError(
+                    detail: "untrusted_certificate host=\(info.host) subject=\(info.subject) spki=\(info.spkiSHA256)"
+                )
+            case let .expiredOrNotYetValid(certHost, pin):
+                return .tlsError(detail: "certificate_validity_window host=\(certHost) spki=\(pin)")
+            case let .emptyCertificateChain(certHost):
+                return .tlsError(detail: "empty_certificate_chain host=\(certHost)")
+            case .invalidCertificateDER:
+                return .tlsError(detail: "invalid_certificate_der")
+            }
+        }
     }
 
     private static func resolvedDeviceName() -> String {

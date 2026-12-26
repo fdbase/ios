@@ -1,22 +1,24 @@
 import FDBCore
 import Foundation
 
-/// Layer 6 pure-native `URLSession` client syncing capture sessions, rolling audio segments,
-/// finalization, and explicit personal-to-team meeting promotion against the Step 2 FDBase
-/// control-plane API contract.
+/// Layer 6 pure-native `URLSession` client syncing capture sessions, VFS binary `.wav` streams,
+/// rolling audio segments, finalization, and explicit personal-to-team meeting promotion against
+/// `/api/v1/ext/routes/workspace-meetings/*` and `PUT /api/v1/ext/vfs-stream/{ticket}`.
 public final class CaptureSessionSyncClient: CaptureSessionSyncClientProtocol, Sendable {
-    public static let defaultUserAgent = "FDBase-iOS/0.1.0 (iOS; Apple)"
+    public static let defaultUserAgent = FDBVersion.userAgent()
     public static let sessionCookieName = "fdbase_session"
 
     private let session: URLSession
     private let credentialVault: (any CredentialVaultProtocol)?
     private let urlSessionDelegateRef: (any URLSessionDelegate & Sendable)?
+    private let tlsErrorResolver: TLSErrorResolver?
     private let userAgent: String
 
     public init(
         session: URLSession? = nil,
         credentialVault: (any CredentialVaultProtocol)? = nil,
         urlSessionDelegate: (any URLSessionDelegate & Sendable)? = nil,
+        tlsErrorResolver: TLSErrorResolver? = nil,
         userAgent: String = CaptureSessionSyncClient.defaultUserAgent
     ) {
         if let session {
@@ -26,7 +28,7 @@ public final class CaptureSessionSyncClient: CaptureSessionSyncClientProtocol, S
             config.httpShouldSetCookies = false
             config.httpCookieAcceptPolicy = .never
             config.timeoutIntervalForRequest = 30
-            config.timeoutIntervalForResource = 60
+            config.timeoutIntervalForResource = 120
             self.session = URLSession(
                 configuration: config,
                 delegate: urlSessionDelegate,
@@ -35,6 +37,7 @@ public final class CaptureSessionSyncClient: CaptureSessionSyncClientProtocol, S
         }
         self.credentialVault = credentialVault
         self.urlSessionDelegateRef = urlSessionDelegate
+        self.tlsErrorResolver = tlsErrorResolver
         self.userAgent = userAgent
     }
 
@@ -43,9 +46,14 @@ public final class CaptureSessionSyncClient: CaptureSessionSyncClientProtocol, S
         urlSessionDelegateRef
     }
 
+    /// Releases the underlying `URLSession` and breaks any strong delegate retention cycle.
+    public func invalidate() {
+        session.invalidateAndCancel()
+    }
+
     // MARK: - CaptureSessionSyncClientProtocol
 
-    /// `POST /api/v1/meetings/capture-sessions`
+    /// `POST /api/v1/ext/routes/workspace-meetings/capture-sessions`
     public func createCaptureSession(
         endpoint: ServerEndpoint,
         request: CreateCaptureSessionRequest
@@ -53,110 +61,133 @@ public final class CaptureSessionSyncClient: CaptureSessionSyncClientProtocol, S
         let bodyData = try Self.makeEncoder().encode(request)
         return try await execute(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "meetings", "capture-sessions"],
+            pathSegments: FDBMeetingsRoutes.captureSessionsSegments,
             method: "POST",
             bodyData: bodyData,
+            contentType: "application/json; charset=utf-8",
             responseType: CaptureSessionDTO.self
         )
     }
 
-    /// `POST /api/v1/meetings/capture-sessions/{id}/segments`
+    /// `POST /api/v1/spaces/{slug}/files/scoped-ticket` -> `PUT /api/v1/ext/vfs-stream/{ticket}`
+    public func uploadSegmentAudioToVFS(
+        endpoint: ServerEndpoint,
+        spaceSlug: String?,
+        sessionID: String,
+        fileName: String,
+        sha256: String,
+        wavData: Data
+    ) async throws -> String {
+        let safeSessionID = try Self.validateSinglePathSegment(sessionID, fieldName: "session_id")
+        let safeFileName = try Self.validateSinglePathSegment(fileName, fieldName: "file_name")
+        let resolvedSpaceSlug = try Self.validateSinglePathSegment(
+            Self.nonBlank(spaceSlug) ?? "personal",
+            fieldName: "space_slug"
+        )
+        let relPath = ".meetings/captures/\(safeSessionID)/\(safeFileName)"
+
+        let ticketReqBody = try Self.makeEncoder().encode(
+            VFSScopedTicketRequest(
+                relPath: relPath,
+                pluginID: FDBExtensionSlugs.workspaceMeetings,
+                mode: "write",
+                ttlSeconds: 300
+            )
+        )
+        let ticketResp = try await execute(
+            endpoint: endpoint,
+            pathSegments: ["api", "v1", "spaces", resolvedSpaceSlug, "files", "scoped-ticket"],
+            method: "POST",
+            bodyData: ticketReqBody,
+            contentType: "application/json; charset=utf-8",
+            responseType: VFSScopedTicketResponse.self
+        )
+        let safeTicket = try Self.validateSinglePathSegment(ticketResp.ticket, fieldName: "ticket")
+
+        let writeResp = try await execute(
+            endpoint: endpoint,
+            pathSegments: FDBMeetingsRoutes.vfsStreamSegments + [safeTicket],
+            method: "PUT",
+            bodyData: wavData,
+            contentType: "audio/wav",
+            responseType: VFSStreamWriteResponse.self
+        )
+
+        if let remoteSHA = Self.nonBlank(writeResp.sha256),
+           let expectedSHA = Self.nonBlank(sha256),
+           remoteSHA.lowercased() != expectedSHA.lowercased() {
+            throw FDBAppError.unexpected(
+                typeName: "VFSChecksumMismatch",
+                detail: "Uploaded WAV SHA-256 mismatch"
+            )
+        }
+
+        return Self.nonBlank(writeResp.vfsFileID)
+            ?? Self.nonBlank(writeResp.id)
+            ?? Self.nonBlank(writeResp.relPath)
+            ?? relPath
+    }
+
+    /// `POST /api/v1/ext/routes/workspace-meetings/capture-sessions/{id}/segments`
     public func uploadSegment(
         endpoint: ServerEndpoint,
         sessionID: String,
         request: UploadCaptureSegmentRequest
     ) async throws -> CaptureAudioSegmentDTO {
-        let trimmedID = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedID.isEmpty else {
-            throw FDBAppError.problem(
-                ProblemDetail(
-                    code: "validation_failed",
-                    status: 422,
-                    title: "Missing capture session ID",
-                    detail: "Capture session ID is required before uploading segments"
-                )
-            )
-        }
+        let safeSessionID = try Self.validateSinglePathSegment(sessionID, fieldName: "session_id")
         let bodyData = try Self.makeEncoder().encode(request)
         return try await execute(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "meetings", "capture-sessions", trimmedID, "segments"],
+            pathSegments: FDBMeetingsRoutes.captureSessionsSegments + [safeSessionID, "segments"],
             method: "POST",
             bodyData: bodyData,
+            contentType: "application/json; charset=utf-8",
             responseType: CaptureAudioSegmentDTO.self
         )
     }
 
-    /// `POST /api/v1/meetings/capture-sessions/{id}/finalize`
+    /// `POST /api/v1/ext/routes/workspace-meetings/capture-sessions/{id}/finalize`
     public func finalizeCaptureSession(
         endpoint: ServerEndpoint,
         sessionID: String,
         request: FinalizeCaptureSessionRequest
     ) async throws -> CaptureSessionDTO {
-        let trimmedID = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedID.isEmpty else {
-            throw FDBAppError.problem(
-                ProblemDetail(
-                    code: "validation_failed",
-                    status: 422,
-                    title: "Missing capture session ID",
-                    detail: "Capture session ID is required to finalize"
-                )
-            )
-        }
+        let safeSessionID = try Self.validateSinglePathSegment(sessionID, fieldName: "session_id")
         let bodyData = try Self.makeEncoder().encode(request)
         return try await execute(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "meetings", "capture-sessions", trimmedID, "finalize"],
+            pathSegments: FDBMeetingsRoutes.captureSessionsSegments + [safeSessionID, "finalize"],
             method: "POST",
             bodyData: bodyData,
+            contentType: "application/json; charset=utf-8",
             responseType: CaptureSessionDTO.self
         )
     }
 
-    /// `GET /api/v1/meetings/capture-sessions/{id}`
+    /// `GET /api/v1/ext/routes/workspace-meetings/capture-sessions/{id}`
     public func fetchCaptureSession(
         endpoint: ServerEndpoint,
         sessionID: String
     ) async throws -> CaptureSessionDTO {
-        let trimmedID = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedID.isEmpty else {
-            throw FDBAppError.problem(
-                ProblemDetail(
-                    code: "validation_failed",
-                    status: 422,
-                    title: "Missing capture session ID",
-                    detail: "Capture session ID is required"
-                )
-            )
-        }
+        let safeSessionID = try Self.validateSinglePathSegment(sessionID, fieldName: "session_id")
         return try await execute(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "meetings", "capture-sessions", trimmedID],
+            pathSegments: FDBMeetingsRoutes.captureSessionsSegments + [safeSessionID],
             method: "GET",
             bodyData: nil,
+            contentType: nil,
             responseType: CaptureSessionDTO.self
         )
     }
 
-    /// `POST /api/v1/meetings/{id}/promote`
+    /// `POST /api/v1/ext/routes/workspace-meetings/meetings/{id}/promote`
     /// Strictly explicit user-triggered promotion gate: rejects missing target space or meeting ID.
     public func promoteMeeting(
         endpoint: ServerEndpoint,
         meetingID: String,
         request: PromoteMeetingRequest
     ) async throws -> PromotedMeetingDTO {
-        let trimmedMeetingID = meetingID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedMeetingID.isEmpty else {
-            throw FDBAppError.problem(
-                ProblemDetail(
-                    code: "validation_failed",
-                    status: 422,
-                    title: "Missing meeting ID",
-                    detail: "Meeting ID is required to promote a personal recording"
-                )
-            )
-        }
+        let safeMeetingID = try Self.validateSinglePathSegment(meetingID, fieldName: "meeting_id")
         let hasTargetID = !(request.targetSpaceID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let hasTargetSlug = !(request.targetSpaceSlug?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         guard hasTargetID || hasTargetSlug else {
@@ -174,20 +205,45 @@ public final class CaptureSessionSyncClient: CaptureSessionSyncClientProtocol, S
         let bodyData = try Self.makeEncoder().encode(request)
         return try await execute(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "meetings", trimmedMeetingID, "promote"],
+            pathSegments: FDBMeetingsRoutes.extensionRouteSegments + ["meetings", safeMeetingID, "promote"],
             method: "POST",
             bodyData: bodyData,
+            contentType: "application/json; charset=utf-8",
             responseType: PromotedMeetingDTO.self
         )
     }
 
-    // MARK: - Core Request Execution
+    // MARK: - Path Validation & Core Request Execution
+
+    public static func validateSinglePathSegment(_ raw: String, fieldName: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              !trimmed.contains(".."),
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("%"),
+              !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            throw FDBAppError.problem(
+                ProblemDetail(
+                    code: "validation_failed",
+                    status: 422,
+                    title: "Invalid path identifier",
+                    detail: "Rejected unsafe or empty \(fieldName)",
+                    errors: [FieldValidationError(location: "path.\(fieldName)", message: "invalid format")]
+                )
+            )
+        }
+        return trimmed
+    }
 
     private func execute<Response: Decodable & Sendable>(
         endpoint: ServerEndpoint,
         pathSegments: [String],
         method: String,
         bodyData: Data?,
+        contentType: String?,
         responseType: Response.Type
     ) async throws -> Response {
         let url = try buildURL(baseURL: endpoint.baseURL, pathSegments: pathSegments)
@@ -212,7 +268,7 @@ public final class CaptureSessionSyncClient: CaptureSessionSyncClientProtocol, S
 
         if let bodyData {
             request.httpBody = bodyData
-            request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            request.setValue(contentType ?? "application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         }
 
         let data: Data
@@ -227,8 +283,16 @@ public final class CaptureSessionSyncClient: CaptureSessionSyncClientProtocol, S
         } catch let appErr as FDBAppError {
             throw appErr
         } catch let urlErr as URLError {
+            if let rawHost = url.host,
+               let resolvedTLS = tlsErrorResolver?(FDBDeepLinkParser.canonicalizeHost(rawHost)) {
+                throw resolvedTLS
+            }
             throw Self.mapURLError(urlErr)
         } catch {
+            if let rawHost = url.host,
+               let resolvedTLS = tlsErrorResolver?(FDBDeepLinkParser.canonicalizeHost(rawHost)) {
+                throw resolvedTLS
+            }
             throw FDBAppError.networkUnavailable(detail: String(describing: type(of: error)))
         }
 
@@ -308,10 +372,13 @@ public final class CaptureSessionSyncClient: CaptureSessionSyncClientProtocol, S
 
     private static func extractOrigin(from url: URL) -> String? {
         guard let scheme = url.scheme?.lowercased(),
-              let host = url.host?.lowercased(), !host.isEmpty else {
+              let rawHost = url.host,
+              !rawHost.isEmpty else {
             return nil
         }
-        let formattedHost = host.contains(":") ? "[\(host)]" : host
+        let bareHost = FDBDeepLinkParser.canonicalizeHost(rawHost)
+        guard !bareHost.isEmpty else { return nil }
+        let formattedHost = bareHost.contains(":") ? "[\(bareHost)]" : bareHost
         if let port = url.port {
             let isDefault = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
             return isDefault ? "\(scheme)://\(formattedHost)" : "\(scheme)://\(formattedHost):\(port)"

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Accelerate)
+import Accelerate
+#endif
 
 /// Per-frame output from the zero-dependency pure-Swift energy/RMS VAD.
 public struct VADFrameResult: Sendable, Equatable, Hashable {
@@ -88,14 +91,13 @@ public struct LightweightVAD: Sendable {
             )
         }
 
-        var sumSquares: Double = 0.0
+        let sumSquares = Self.computeSanitizedSumSquares(samples)
         var zeroCrossings: Int = 0
         var previous: Double = 0.0
         var hasPrevious = false
 
         for sample in samples {
             let v = sample.isFinite ? Double(sample) : 0.0
-            sumSquares += v * v
             if hasPrevious {
                 if (previous >= 0.0 && v < 0.0) || (previous < 0.0 && v >= 0.0) {
                     zeroCrossings += 1
@@ -164,5 +166,34 @@ public struct LightweightVAD: Sendable {
         }
         guard totalFrames > 0 else { return 0.0 }
         return Double(speechFrames) / Double(totalFrames)
+    }
+
+    static func computeSanitizedSumSquares(_ samples: [Float]) -> Double {
+        guard !samples.isEmpty else { return 0.0 }
+        #if canImport(Accelerate)
+        if samples.count >= 16 {
+            var doubles = [Double](repeating: 0.0, count: samples.count)
+            var vdspSum: Double = .nan
+            samples.withUnsafeBufferPointer { src in
+                guard let srcBase = src.baseAddress else { return }
+                doubles.withUnsafeMutableBufferPointer { dst in
+                    guard let dstBase = dst.baseAddress else { return }
+                    vDSP_vspdp(srcBase, 1, dstBase, 1, vDSP_Length(samples.count))
+                    var acc: Double = 0.0
+                    vDSP_svesqD(dstBase, 1, &acc, vDSP_Length(samples.count))
+                    vdspSum = acc
+                }
+            }
+            if vdspSum.isFinite {
+                return vdspSum
+            }
+        }
+        #endif
+        var fallback: Double = 0.0
+        for sample in samples where sample.isFinite {
+            let d = Double(sample)
+            fallback += d * d
+        }
+        return fallback
     }
 }

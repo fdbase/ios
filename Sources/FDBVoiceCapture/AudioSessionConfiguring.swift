@@ -1,8 +1,91 @@
 import FDBCore
 import Foundation
+import os
 #if canImport(AVFoundation)
 import AVFoundation
 #endif
+
+/// Cross-platform notification names & userInfo keys for audio interruption, route hot-swap,
+/// and media-services reset observation (bridges native `AVAudioSession` notifications on iOS
+/// and enables deterministic `NotificationCenter` tests on macOS).
+public enum SystemAudioNotifications: Sendable {
+    #if os(iOS)
+    public static let interruptionName: Notification.Name = AVAudioSession.interruptionNotification
+    public static let routeChangeName: Notification.Name = AVAudioSession.routeChangeNotification
+    public static let mediaServicesWereResetName: Notification.Name = AVAudioSession.mediaServicesWereResetNotification
+    #else
+    public static let interruptionName = Notification.Name("com.fdbase.audio.interruption")
+    public static let routeChangeName = Notification.Name("com.fdbase.audio.routeChange")
+    public static let mediaServicesWereResetName = Notification.Name("com.fdbase.audio.mediaServicesWereReset")
+    #endif
+
+    public static let interruptionTypeKey = "FDBAudioInterruptionType"
+    public static let interruptionShouldResumeKey = "FDBAudioInterruptionShouldResume"
+    public static let routeChangeReasonKey = "FDBAudioRouteChangeReason"
+
+    public static func parseInterruption(_ notification: Notification) -> AudioInterruptionEvent? {
+        let info = notification.userInfo ?? [:]
+        #if os(iOS)
+        if let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+           let avType = AVAudioSession.InterruptionType(rawValue: rawType) {
+            switch avType {
+            case .began:
+                return .began
+            case .ended:
+                let rawOptions = (info[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
+                let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
+                return .ended(shouldResume: options.contains(.shouldResume))
+            @unknown default:
+                return nil
+            }
+        }
+        #endif
+        if let syntheticType = info[interruptionTypeKey] as? String {
+            if syntheticType == "began" {
+                return .began
+            }
+            if syntheticType == "ended" {
+                let shouldResume = (info[interruptionShouldResumeKey] as? Bool) ?? false
+                return .ended(shouldResume: shouldResume)
+            }
+        }
+        return nil
+    }
+
+    public static func parseRouteChangeReason(_ notification: Notification) -> AudioRouteChangeReason? {
+        let info = notification.userInfo ?? [:]
+        #if os(iOS)
+        if let rawReason = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+           let avReason = AVAudioSession.RouteChangeReason(rawValue: rawReason) {
+            switch avReason {
+            case .newDeviceAvailable:
+                return .newDeviceAvailable
+            case .oldDeviceUnavailable:
+                return .oldDeviceUnavailable
+            case .categoryChange:
+                return .categoryChange
+            case .override:
+                return .override
+            case .wakeFromSleep:
+                return .wakeFromSleep
+            case .noSuitableRouteForCategory:
+                return .noSuitableRouteForCategory
+            case .routeConfigurationChange:
+                return .routeConfigurationChange
+            case .unknown:
+                return .unknown
+            @unknown default:
+                return .unknown
+            }
+        }
+        #endif
+        if let raw = info[routeChangeReasonKey] as? String,
+           let parsed = AudioRouteChangeReason(rawValue: raw) {
+            return parsed
+        }
+        return nil
+    }
+}
 
 /// Configuration payload passed to ``AudioSessionConfiguring``.
 public struct AudioSessionConfiguration: Sendable, Equatable, Hashable {
@@ -52,22 +135,54 @@ public protocol VoiceProcessingAudioInputProtocol: Sendable {
         enableVoiceProcessing: Bool,
         mode: AudioSessionModeChoice
     ) async throws -> VoiceProcessingCapabilities
+    func setCapturedFrameHandler(_ handler: (@Sendable ([Float]) async -> Void)?) async
     func pauseCapture() async
     func resumeCapture() async throws
     func rebindInputRoute(_ route: AudioRouteDescriptor) async throws
     func stopCapture() async
 }
 
-/// Native iOS `AVAudioSession` adapter implementing Layer 1 (`.playAndRecord`,
-/// `.voiceChat` / `.measurement`, `.allowBluetoothHFP` / `.defaultToSpeaker`) and
-/// Layer 3 (automatic preferred input route hot-swap).
+public extension VoiceProcessingAudioInputProtocol {
+    func setCapturedFrameHandler(_ handler: (@Sendable ([Float]) async -> Void)?) async {
+        _ = handler
+    }
+}
+
+/// Native iOS `AVAudioSession` adapter implementing Layer 1 (microphone permission gate,
+/// `.playAndRecord`, `.voiceChat` / `.measurement`, `.allowBluetoothHFP` / `.defaultToSpeaker`)
+/// and Layer 3 (automatic preferred input route hot-swap).
 public actor AVAudioSessionAdapter: AudioSessionConfiguring {
+    private let permissionChecker: (@Sendable () async -> Bool)?
     private var activeConfiguration: AudioSessionConfiguration?
     private var fallbackRoute: AudioRouteDescriptor = .builtInDefault
 
-    public init() {}
+    public init(permissionChecker: (@Sendable () async -> Bool)? = nil) {
+        self.permissionChecker = permissionChecker
+    }
 
     public func configureAndActivate(_ configuration: AudioSessionConfiguration) async throws -> AudioRouteDescriptor {
+        let permissionGranted: Bool
+        if let permissionChecker {
+            permissionGranted = await permissionChecker()
+        } else {
+            #if os(iOS)
+            permissionGranted = await AVAudioApplication.requestRecordPermission()
+            #else
+            permissionGranted = true
+            #endif
+        }
+
+        guard permissionGranted else {
+            throw FDBAppError.problem(
+                ProblemDetail(
+                    code: "audio.permission_denied",
+                    status: 403,
+                    title: "Microphone permission required",
+                    detail: "Record permission denied by system settings"
+                )
+            )
+        }
+
         activeConfiguration = configuration
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
@@ -183,25 +298,194 @@ public actor AVAudioSessionAdapter: AudioSessionConfiguring {
     #endif
 }
 
-/// Pure-native `AVAudioEngine` VoiceProcessingIO adapter providing hardware AEC/AGC/NS capability
-/// declaration and lifecycle coordination without touching external ML runtimes.
+/// Hardware `AVAudioConverter` resampler converting arbitrary hardware sample rates (e.g. 48kHz / 44.1kHz)
+/// into canonical `16_000 Hz` mono `Float32` frames off the realtime tap thread.
+// safety-audit: AVAudioConverter and formats are confined to a single serialized drain worker or OSAllocatedUnfairLock.
+public final class MonoAudioResampler: @unchecked Sendable {
+    public let sourceSampleRate: Double
+    public let targetSampleRate: Double
+
+    #if canImport(AVFoundation)
+    private let lock = OSAllocatedUnfairLock<Void>(initialState: ())
+    private let sourceFormat: AVAudioFormat?
+    private let targetFormat: AVAudioFormat?
+    private let converter: AVAudioConverter?
+    #endif
+
+    public init(sourceSampleRate: Double, targetSampleRate: Double = 16_000) {
+        self.sourceSampleRate = max(8_000, sourceSampleRate)
+        self.targetSampleRate = max(8_000, targetSampleRate)
+        #if canImport(AVFoundation)
+        let srcFmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: self.sourceSampleRate,
+            channels: 1,
+            interleaved: false
+        )
+        let dstFmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: self.targetSampleRate,
+            channels: 1,
+            interleaved: false
+        )
+        self.sourceFormat = srcFmt
+        self.targetFormat = dstFmt
+        if let srcFmt, let dstFmt, abs(self.sourceSampleRate - self.targetSampleRate) > 0.5 {
+            self.converter = AVAudioConverter(from: srcFmt, to: dstFmt)
+        } else {
+            self.converter = nil
+        }
+        #endif
+    }
+
+    public func convert(monoSamples: [Float]) -> [Float] {
+        guard !monoSamples.isEmpty else { return [] }
+        if abs(sourceSampleRate - targetSampleRate) <= 0.5 {
+            return monoSamples
+        }
+
+        #if canImport(AVFoundation)
+        if let converter, let sourceFormat, let targetFormat {
+            let ratio = targetSampleRate / sourceSampleRate
+            let estimatedOutFrames = max(64, Int(ceil(Double(monoSamples.count) * ratio)) + 64)
+            let converted: [Float]? = lock.withLock { _ in
+                guard let outBuffer = AVAudioPCMBuffer(
+                    pcmFormat: targetFormat,
+                    frameCapacity: AVAudioFrameCount(estimatedOutFrames)
+                ) else {
+                    return nil
+                }
+
+                // safety-audit: Synchronous input cursor & format holder confined to AVAudioConverter.convert callback under lock.
+                final class InputSupplyState: @unchecked Sendable {
+                    let samples: [Float]
+                    let format: AVAudioFormat
+                    var offset: Int = 0
+
+                    init(samples: [Float], format: AVAudioFormat) {
+                        self.samples = samples
+                        self.format = format
+                    }
+                }
+                let supplyState = InputSupplyState(samples: monoSamples, format: sourceFormat)
+                var convError: NSError?
+                _ = converter.convert(to: outBuffer, error: &convError) { requestedPackets, outStatus in
+                    let remaining = supplyState.samples.count - supplyState.offset
+                    guard remaining > 0 else {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    let count = min(max(1, Int(requestedPackets)), remaining)
+                    guard let chunkBuffer = AVAudioPCMBuffer(
+                        pcmFormat: supplyState.format,
+                        frameCapacity: AVAudioFrameCount(count)
+                    ),
+                          let channel = chunkBuffer.floatChannelData?[0] else {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    chunkBuffer.frameLength = AVAudioFrameCount(count)
+                    supplyState.samples.withUnsafeBufferPointer { ptr in
+                        guard let base = ptr.baseAddress else { return }
+                        channel.update(from: base.advanced(by: supplyState.offset), count: count)
+                    }
+                    supplyState.offset += count
+                    outStatus.pointee = .haveData
+                    return chunkBuffer
+                }
+                guard convError == nil,
+                      outBuffer.frameLength > 0,
+                      let outChannel = outBuffer.floatChannelData?[0] else {
+                    return nil
+                }
+                return Array(UnsafeBufferPointer(start: outChannel, count: Int(outBuffer.frameLength)))
+            }
+            if let converted, !converted.isEmpty {
+                return converted
+            }
+        }
+        #endif
+
+        // Deterministic linear-interpolation fallback if CoreAudio converter returns 0 frames
+        let ratio = sourceSampleRate / targetSampleRate
+        let outCount = max(1, Int(Double(monoSamples.count) / ratio))
+        var resampled = [Float](repeating: 0.0, count: outCount)
+        let lastIdx = monoSamples.count - 1
+        for i in 0..<outCount {
+            let pos = Double(i) * ratio
+            let idx0 = min(lastIdx, max(0, Int(pos)))
+            let idx1 = min(lastIdx, idx0 + 1)
+            let frac = Float(pos - Double(idx0))
+            resampled[i] = monoSamples[idx0] + (monoSamples[idx1] - monoSamples[idx0]) * frac
+        }
+        return resampled
+    }
+}
+
+/// Pure-native `AVAudioEngine` VoiceProcessingIO adapter providing hardware AEC/AGC/NS,
+/// lock-free SPSC realtime tap buffering (`SPSCAudioRingBuffer`), and background `AVAudioConverter`
+/// resampling into `16_000 Hz` mono `Float32` frames.
 public actor AVAudioEngineVoiceProcessingAdapter: VoiceProcessingAudioInputProtocol {
+    #if canImport(AVFoundation)
+    // safety-audit: AVAudioEngine instance is exclusively created, started, tapped, and stopped on AVAudioEngineVoiceProcessingAdapter actor methods.
+    private final class EngineBox: @unchecked Sendable {
+        let engine = AVAudioEngine()
+        var tapInstalled = false
+    }
+    private var engineBox: EngineBox?
+    #endif
+
+    private let enableHardwareEngine: Bool
+    private let ringBuffer: SPSCAudioRingBuffer
+    private var drainTask: Task<Void, Never>?
+    private var frameHandler: (@Sendable ([Float]) async -> Void)?
     private var isRunning: Bool = false
+    private var targetSampleRate: Double = 16_000
+    private var lastVoiceProcessingFlag: Bool = true
+    private var lastMode: AudioSessionModeChoice = .voiceChat
     private var lastCapabilities: VoiceProcessingCapabilities = VoiceProcessingCapabilities()
     private var currentRoute: AudioRouteDescriptor = .builtInDefault
 
-    public init() {}
+    public init(
+        enableHardwareEngine: Bool? = nil,
+        ringBufferCapacity: Int = 131_072
+    ) {
+        #if os(iOS)
+        self.enableHardwareEngine = enableHardwareEngine ?? true
+        #else
+        self.enableHardwareEngine = enableHardwareEngine ?? false
+        #endif
+        self.ringBuffer = SPSCAudioRingBuffer(minimumCapacity: ringBufferCapacity)
+    }
+
+    public func setCapturedFrameHandler(_ handler: (@Sendable ([Float]) async -> Void)?) async {
+        frameHandler = handler
+    }
 
     public func startCapture(
         sampleRate: Double,
         enableVoiceProcessing: Bool,
         mode: AudioSessionModeChoice
     ) async throws -> VoiceProcessingCapabilities {
-        let dspActive = enableVoiceProcessing && mode == .voiceChat
+        await teardownHardwareEngine()
+
+        targetSampleRate = max(8_000, sampleRate)
+        lastVoiceProcessingFlag = enableVoiceProcessing
+        lastMode = mode
+
+        let requestedDSP = enableVoiceProcessing && mode == .voiceChat
+        var actualDSP = requestedDSP
+
+        #if canImport(AVFoundation)
+        if enableHardwareEngine {
+            actualDSP = startHardwareAudioEngineIfAvailable(requestedDSP: requestedDSP)
+        }
+        #endif
+
         let capabilities = VoiceProcessingCapabilities(
-            hardwareAECEnabled: dspActive,
-            hardwareAGCEnabled: dspActive,
-            hardwareNSEnabled: dspActive,
+            hardwareAECEnabled: actualDSP,
+            hardwareAGCEnabled: actualDSP,
+            hardwareNSEnabled: actualDSP,
             mode: mode
         )
         lastCapabilities = capabilities
@@ -211,18 +495,39 @@ public actor AVAudioEngineVoiceProcessingAdapter: VoiceProcessingAudioInputProto
 
     public func pauseCapture() async {
         isRunning = false
+        #if canImport(AVFoundation)
+        engineBox?.engine.pause()
+        #endif
     }
 
     public func resumeCapture() async throws {
+        #if canImport(AVFoundation)
+        if let box = engineBox {
+            try? box.engine.start()
+        } else if enableHardwareEngine {
+            _ = startHardwareAudioEngineIfAvailable(
+                requestedDSP: lastVoiceProcessingFlag && lastMode == .voiceChat
+            )
+        }
+        #endif
         isRunning = true
     }
 
     public func rebindInputRoute(_ route: AudioRouteDescriptor) async throws {
         currentRoute = route
+        #if canImport(AVFoundation)
+        if isRunning && enableHardwareEngine {
+            await teardownHardwareEngine()
+            _ = startHardwareAudioEngineIfAvailable(
+                requestedDSP: lastVoiceProcessingFlag && lastMode == .voiceChat
+            )
+        }
+        #endif
     }
 
     public func stopCapture() async {
         isRunning = false
+        await teardownHardwareEngine()
     }
 
     public func activeCapabilities() -> VoiceProcessingCapabilities {
@@ -235,5 +540,107 @@ public actor AVAudioEngineVoiceProcessingAdapter: VoiceProcessingAudioInputProto
 
     public func captureActive() -> Bool {
         isRunning
+    }
+
+    // MARK: - Private Hardware AVAudioEngine Tap + SPSC Consumer
+
+    #if canImport(AVFoundation)
+    private func startHardwareAudioEngineIfAvailable(requestedDSP: Bool) -> Bool {
+        let box = EngineBox()
+        let inputNode = box.engine.inputNode
+        var dspApplied = requestedDSP
+
+        #if os(iOS)
+        do {
+            try inputNode.setVoiceProcessingEnabled(requestedDSP)
+        } catch {
+            dspApplied = false
+        }
+        #endif
+
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            // Headless CI simulator without virtual audio input device: fall back cleanly without crashing.
+            return dspApplied
+        }
+
+        ringBuffer.reset()
+        let spscRef = ringBuffer
+        inputNode.installTap(onBus: 0, bufferSize: 1_024, format: hwFormat) { pcmBuffer, _ in
+            let frames = Int(pcmBuffer.frameLength)
+            let chCount = Int(pcmBuffer.format.channelCount)
+            guard frames > 0, chCount > 0, let channels = pcmBuffer.floatChannelData else {
+                return
+            }
+            _ = spscRef.writeNonInterleavedMonoMix(
+                channels: channels,
+                channelCount: chCount,
+                frameCount: frames
+            )
+        }
+        box.tapInstalled = true
+
+        do {
+            box.engine.prepare()
+            try box.engine.start()
+            engineBox = box
+            startDrainLoop(hardwareSampleRate: hwFormat.sampleRate, targetRate: targetSampleRate)
+        } catch {
+            if box.tapInstalled {
+                inputNode.removeTap(onBus: 0)
+                box.tapInstalled = false
+            }
+        }
+        return dspApplied
+    }
+    #endif
+
+    private func startDrainLoop(hardwareSampleRate: Double, targetRate: Double) {
+        drainTask?.cancel()
+        let spscRef = ringBuffer
+        let handlerRef = frameHandler
+        let resampler = MonoAudioResampler(
+            sourceSampleRate: hardwareSampleRate,
+            targetSampleRate: targetRate
+        )
+        let chunkFrames = max(320, Int(hardwareSampleRate * 0.04))
+
+        drainTask = Task {
+            while !Task.isCancelled {
+                let rawChunk = spscRef.read(maxCount: chunkFrames)
+                if !rawChunk.isEmpty, let handlerRef {
+                    let converted = resampler.convert(monoSamples: rawChunk)
+                    if !converted.isEmpty {
+                        await handlerRef(converted)
+                    }
+                } else {
+                    try? await Task.sleep(for: .milliseconds(20))
+                }
+            }
+        }
+    }
+
+    private func teardownHardwareEngine() async {
+        let existingDrain = drainTask
+        drainTask = nil
+        existingDrain?.cancel()
+
+        #if canImport(AVFoundation)
+        if let box = engineBox {
+            engineBox = nil
+            if box.tapInstalled {
+                box.engine.inputNode.removeTap(onBus: 0)
+                box.tapInstalled = false
+            }
+            box.engine.stop()
+        }
+        #endif
+
+        // Drain any residual samples remaining in the SPSC ring buffer before reset
+        let remaining = ringBuffer.read(maxCount: ringBuffer.capacity)
+        ringBuffer.reset()
+        if !remaining.isEmpty, let handler = frameHandler {
+            await handler(remaining)
+        }
     }
 }

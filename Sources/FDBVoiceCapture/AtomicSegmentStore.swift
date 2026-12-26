@@ -70,8 +70,6 @@ public actor AtomicSegmentStore {
         try Self.writeAtomicallyWithFileProtection(data: wavData, to: targetURL)
 
         let resolvedDurationMs = max(0, endMs - startMs)
-        let isoFormatter = ISO8601DateFormatter()
-        isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
 
         return PersistedAudioSegment(
             id: "\(sanitizedSession)-seg-\(seqNo)",
@@ -87,7 +85,7 @@ public actor AtomicSegmentStore {
             sampleRate: sampleRate,
             speechRatio: speechRatio,
             route: route,
-            createdAtISO8601: isoFormatter.string(from: clockDate())
+            createdAtISO8601: HumanFormat.formatISO8601(clockDate())
         )
     }
 
@@ -257,18 +255,39 @@ public actor OfflineSegmentUploadQueue {
         return min(maxDelaySeconds, baseDelaySeconds * multiplier)
     }
 
-    /// Enqueues a persisted segment atomically (idempotent by segment ID).
-    public func enqueue(_ segment: PersistedAudioSegment, remoteSessionID: String?) throws {
+    /// Enqueues a persisted segment atomically (idempotent by segment ID) with strict `serverID` scoping.
+    public func enqueue(
+        _ segment: PersistedAudioSegment,
+        remoteSessionID: String?,
+        serverID: String? = nil,
+        spaceSlug: String? = nil
+    ) throws {
         if let existingIndex = manifest.items.firstIndex(where: { $0.id == segment.id }) {
-            if let remoteSessionID, manifest.items[existingIndex].remoteSessionID == nil {
-                manifest.items[existingIndex] = manifest.items[existingIndex].withRemoteSessionID(remoteSessionID)
+            var updated = manifest.items[existingIndex]
+            var changed = false
+            if let remoteSessionID, updated.remoteSessionID == nil {
+                updated = updated.withRemoteSessionID(remoteSessionID)
+                changed = true
+            }
+            if serverID != nil || spaceSlug != nil {
+                let scoped = updated.withServerScope(serverID: serverID, spaceSlug: spaceSlug)
+                if scoped != updated {
+                    updated = scoped
+                    changed = true
+                }
+            }
+            if changed {
+                manifest.items[existingIndex] = updated
                 try saveManifest()
             }
             return
         }
         let item = PendingSegmentUpload(
             segment: segment,
+            serverID: serverID,
+            spaceSlug: spaceSlug,
             remoteSessionID: remoteSessionID,
+            vfsFileID: nil,
             attemptCount: 0,
             nextAttemptAtEpochSeconds: 0,
             lastErrorDiagnostic: nil
@@ -283,12 +302,24 @@ public actor OfflineSegmentUploadQueue {
         try saveManifest()
     }
 
-    /// Binds a newly created remote `capture_session_id` to all queued offline segments of a local session.
-    public func attachRemoteSessionID(_ remoteSessionID: String, forLocalSessionID localSessionID: String) throws {
+    /// Binds a newly created remote `capture_session_id` (and optional resolved `spaceSlug`) to all queued segments of a local session.
+    public func attachRemoteSessionID(
+        _ remoteSessionID: String,
+        forLocalSessionID localSessionID: String,
+        serverID: String? = nil,
+        spaceSlug: String? = nil
+    ) throws {
         var modified = false
         for idx in manifest.items.indices where manifest.items[idx].segment.localSessionID == localSessionID {
-            if manifest.items[idx].remoteSessionID != remoteSessionID {
-                manifest.items[idx] = manifest.items[idx].withRemoteSessionID(remoteSessionID)
+            var next = manifest.items[idx]
+            if next.remoteSessionID != remoteSessionID {
+                next = next.withRemoteSessionID(remoteSessionID)
+            }
+            if serverID != nil || spaceSlug != nil {
+                next = next.withServerScope(serverID: serverID, spaceSlug: spaceSlug)
+            }
+            if next != manifest.items[idx] {
+                manifest.items[idx] = next
                 modified = true
             }
         }
@@ -297,19 +328,31 @@ public actor OfflineSegmentUploadQueue {
         }
     }
 
-    public func pendingItems() -> [PendingSegmentUpload] {
-        manifest.items
-    }
-
-    public func pendingCount(forLocalSessionID localSessionID: String? = nil) -> Int {
-        guard let localSessionID else {
-            return manifest.items.count
+    public func pendingItems(forServerID serverID: String? = nil) -> [PendingSegmentUpload] {
+        guard let serverID, !serverID.isEmpty else {
+            return manifest.items
         }
-        return manifest.items.filter { $0.segment.localSessionID == localSessionID }.count
+        return manifest.items.filter { $0.serverID == nil || $0.serverID == serverID }
     }
 
-    /// Flushes all due queued segments through `syncClient`, applying exponential backoff on failure
-    /// and treating `dedup_status == "dup_exact"` as an idempotent success.
+    public func pendingCount(forLocalSessionID localSessionID: String? = nil, serverID: String? = nil) -> Int {
+        manifest.items.filter { item in
+            if let localSessionID, item.segment.localSessionID != localSessionID {
+                return false
+            }
+            if let serverID, !serverID.isEmpty, let itemServer = item.serverID, !itemServer.isEmpty, itemServer != serverID {
+                return false
+            }
+            return true
+        }.count
+    }
+
+    /// Flushes all due queued segments through `syncClient`:
+    /// 1. Strictly skips items bound to a different `serverID` (preventing cross-server leakage).
+    /// 2. Reads real `.wav` bytes from `segmentStore`, verifies `SHA-256`, and uploads binary stream
+    ///    to `PUT /api/v1/ext/vfs-stream/{ticket}` to obtain a confirmed `vfsFileID`.
+    /// 3. Registers the segment at `/api/v1/ext/routes/workspace-meetings/capture-sessions/{id}/segments`.
+    /// 4. Removes the local `.wav` file ONLY after confirmed `2xx` across both steps.
     public func flush(
         endpoint: ServerEndpoint,
         syncClient: any CaptureSessionSyncClientProtocol,
@@ -327,6 +370,13 @@ public actor OfflineSegmentUploadQueue {
         updatedItems.reserveCapacity(snapshot.count)
 
         for var item in snapshot {
+            // Strict per-server isolation: never flush or delete segments belonging to another workspace
+            if let itemServer = item.serverID, !itemServer.isEmpty, itemServer != endpoint.serverID {
+                deferredCount += 1
+                updatedItems.append(item)
+                continue
+            }
+
             if item.attemptCount >= maxAttempts {
                 failedCount += 1
                 updatedItems.append(item)
@@ -352,13 +402,36 @@ public actor OfflineSegmentUploadQueue {
                     continue
                 }
 
+                // Upload real WAV payload to VFS stream before registering segment metadata
+                var resolvedVFSFileID = item.vfsFileID
+                if resolvedVFSFileID == nil, let segmentStore {
+                    let wavData = try await segmentStore.readSegmentData(for: item.segment)
+                    let actualDigest = SHA256.hash(data: wavData).map { String(format: "%02x", $0) }.joined()
+                    guard actualDigest == item.segment.sha256 else {
+                        throw FDBAppError.unexpected(
+                            typeName: "CorruptedAudioSegment",
+                            detail: "Local WAV SHA-256 mismatch for \(item.segment.fileName)"
+                        )
+                    }
+                    let uploadedID = try await syncClient.uploadSegmentAudioToVFS(
+                        endpoint: endpoint,
+                        spaceSlug: item.spaceSlug,
+                        sessionID: targetRemoteID,
+                        fileName: item.segment.fileName,
+                        sha256: item.segment.sha256,
+                        wavData: wavData
+                    )
+                    resolvedVFSFileID = uploadedID
+                    item = item.withVFSFileID(uploadedID)
+                }
+
                 let request = UploadCaptureSegmentRequest(
                     seqNo: item.segment.seqNo,
                     startMs: item.segment.startMs,
                     endMs: item.segment.endMs,
                     sha256: item.segment.sha256,
                     audioFingerprint: item.segment.audioFingerprint,
-                    vfsFileID: nil,
+                    vfsFileID: resolvedVFSFileID,
                     durationMs: item.segment.durationMs,
                     sizeBytes: item.segment.sizeBytes,
                     metadata: [
