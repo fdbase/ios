@@ -1,6 +1,6 @@
 import CryptoKit
 import FDBCore
-import FDBVoiceCapture
+@testable import FDBVoiceCapture
 import Foundation
 import Testing
 
@@ -113,18 +113,41 @@ private actor MockVoiceProcessingInput: VoiceProcessingAudioInputProtocol {
 
 private actor MockCaptureSyncClient: CaptureSessionSyncClientProtocol {
     var createCalls: [CreateCaptureSessionRequest] = []
+    var vfsUploads: [(sessionID: String, spaceSlug: String?, fileName: String, sha256: String, byteCount: Int)] = []
     var segmentCalls: [(sessionID: String, request: UploadCaptureSegmentRequest)] = []
     var finalizeCalls: [(sessionID: String, request: FinalizeCaptureSessionRequest)] = []
     var promoteCalls: [(meetingID: String, request: PromoteMeetingRequest)] = []
 
     var failCreate: Bool = false
+    var failVFSAttemptsRemaining: Int = 0
     var failSegmentAttemptsRemaining: Int = 0
     var duplicateSeqNos: Set<Int> = []
     var nextRemoteSessionID: String = "cs_remote_001"
 
     func setFailCreate(_ value: Bool) { failCreate = value }
+    func setFailVFSAttempts(_ count: Int) { failVFSAttemptsRemaining = count }
     func setFailSegmentAttempts(_ count: Int) { failSegmentAttemptsRemaining = count }
     func setDuplicateSeqNos(_ seqs: Set<Int>) { duplicateSeqNos = seqs }
+
+    func uploadSegmentAudioToVFS(
+        endpoint: ServerEndpoint,
+        spaceSlug: String?,
+        sessionID: String,
+        fileName: String,
+        sha256: String,
+        wavData: Data
+    ) async throws -> String {
+        vfsUploads.append((sessionID, spaceSlug, fileName, sha256, wavData.count))
+        if failVFSAttemptsRemaining > 0 {
+            failVFSAttemptsRemaining -= 1
+            throw FDBAppError.networkUnavailable(detail: "simulated_vfs_stream_failure")
+        }
+        return "vfs_file_\(fileName)"
+    }
+
+    func recordedVFSUploads() -> [(sessionID: String, spaceSlug: String?, fileName: String, sha256: String, byteCount: Int)] {
+        vfsUploads
+    }
 
     func createCaptureSession(
         endpoint: ServerEndpoint,
@@ -751,6 +774,177 @@ struct VoiceCaptureEngineTests {
         #expect(recoveredFlush.deduplicatedCount == 1)
         #expect(recoveredFlush.uploadedCount == 1)
         #expect(recoveredFlush.remainingCount == 0)
+
+        // Verify real WAV bytes were uploaded to VFS before segment metadata registration and local WAVs cleaned up after 2xx
+        let vfsUploads = await syncClient.recordedVFSUploads()
+        #expect(vfsUploads.count == 2)
+        #expect(vfsUploads.allSatisfy { $0.byteCount == 44 + 1_600 * 2 })
+        let registeredSegments = await syncClient.recordedSegments()
+        #expect(registeredSegments.last?.request.vfsFileID?.hasPrefix("vfs_file_") == true)
+        #expect(FileManager.default.fileExists(atPath: await store.fileURL(for: seg1).path) == false)
+        #expect(FileManager.default.fileExists(atPath: await store.fileURL(for: seg2).path) == false)
+    }
+
+    @Test("Layer 5 & Per-Server Isolation: Retains WAV on VFS failure and refuses cross-server flush leakage")
+    func retainsWAVOnFailureAndEnforcesServerIsolation() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = AtomicSegmentStore(baseDirectory: tempDir)
+        let segA = try await store.persistSegment(
+            localSessionID: "cap-srv-a",
+            seqNo: 1,
+            startMs: 0,
+            endMs: 10_000,
+            samples: makeSineWave(count: 800),
+            sampleRate: 16_000,
+            route: .builtInDefault,
+            speechRatio: 0.9
+        )
+
+        let queue = OfflineSegmentUploadQueue(directory: tempDir)
+        try await queue.enqueue(segA, remoteSessionID: "cs_a", serverID: "srv_a", spaceSlug: "personal-a")
+
+        let syncClient = MockCaptureSyncClient()
+        // 1. Flushing against srv_b MUST skip srv_a's queued item without uploading or deleting WAV
+        let wrongServerFlush = try await queue.flush(
+            endpoint: ServerEndpoint(serverID: "srv_b", baseURL: "https://b.example.com"),
+            syncClient: syncClient,
+            segmentStore: store
+        )
+        #expect(wrongServerFlush.deferredCount == 1)
+        #expect(wrongServerFlush.uploadedCount == 0)
+        #expect(await syncClient.recordedVFSUploads().isEmpty)
+        #expect(FileManager.default.fileExists(atPath: await store.fileURL(for: segA).path) == true)
+
+        // 2. VFS binary upload failure on srv_a MUST keep local WAV intact on disk
+        await syncClient.setFailVFSAttempts(1)
+        let failedVFSFlush = try await queue.flush(
+            endpoint: ServerEndpoint(serverID: "srv_a", baseURL: "https://a.example.com"),
+            syncClient: syncClient,
+            segmentStore: store
+        )
+        #expect(failedVFSFlush.failedCount == 1)
+        #expect(failedVFSFlush.remainingCount == 1)
+        #expect(FileManager.default.fileExists(atPath: await store.fileURL(for: segA).path) == true)
+    }
+
+    @Test("Hardware Pipeline Primitives: Lock-free SPSC ring buffer, 48kHz->16kHz AVAudioConverter, permission gate, NotificationCenter & live transcript")
+    func spscResamplerPermissionAndSystemNotifications() async throws {
+        // 1. Lock-free SPSC ring buffer wrap-around + stereo downmix + overflow counter
+        let ring = SPSCAudioRingBuffer(minimumCapacity: 256)
+        #expect(ring.capacity == 256)
+        let chunk1 = (0..<200).map { Float($0) / 200.0 }
+        #expect(ring.write(chunk1) == 200)
+        let read1 = ring.read(maxCount: 150)
+        #expect(read1.count == 150)
+        #expect(read1[0] == chunk1[0])
+        // Wrap around boundary
+        let chunk2 = (0..<180).map { Float($0) / 180.0 }
+        #expect(ring.write(chunk2) == 180)
+        #expect(ring.availableToRead == 230)
+        // Overflow accounting
+        let overflow = [Float](repeating: 0.5, count: 100)
+        let writtenOverflow = ring.write(overflow)
+        #expect(writtenOverflow == 26)
+        #expect(ring.droppedSampleCount == 74)
+        let drained = ring.read(maxCount: 512)
+        #expect(drained.count == 256)
+
+        // Non-interleaved stereo -> mono mixdown
+        ring.reset()
+        var left = [Float](repeating: 0.6, count: 64)
+        var right = [Float](repeating: 0.2, count: 64)
+        left.withUnsafeMutableBufferPointer { lBuf in
+            right.withUnsafeMutableBufferPointer { rBuf in
+                guard let lBase = lBuf.baseAddress, let rBase = rBuf.baseAddress else { return }
+                let ptrs: [UnsafeMutablePointer<Float>] = [lBase, rBase]
+                ptrs.withUnsafeBufferPointer { chanArray in
+                    guard let chBase = chanArray.baseAddress else { return }
+                    _ = ring.writeNonInterleavedMonoMix(channels: chBase, channelCount: 2, frameCount: 64)
+                }
+            }
+        }
+        let mixed = ring.read(maxCount: 64)
+        #expect(mixed.count == 64)
+        #expect(abs(mixed[0] - 0.4) < 1e-5)
+
+        // 2. Hardware AVAudioConverter 48kHz -> 16kHz resampler (~3:1 downsampling)
+        let resampler = MonoAudioResampler(sourceSampleRate: 48_000, targetSampleRate: 16_000)
+        let input48k = makeSineWave(frequencyHz: 440, amplitude: 0.5, sampleRate: 48_000, count: 4_800)
+        let output16k = resampler.convert(monoSamples: input48k)
+        #expect(output16k.count >= 1_500 && output16k.count <= 1_700)
+
+        // 3. Microphone permission denial maps cleanly to calm HumanError
+        let deniedSession = AVAudioSessionAdapter(permissionChecker: { false })
+        do {
+            _ = try await deniedSession.configureAndActivate(AudioSessionConfiguration())
+            Issue.record("Expected microphone permission denied error")
+        } catch {
+            let human = HumanError.present(anyError: error, locale: .zh)
+            #expect(human.title == "需要开启麦克风权限")
+            #expect(human.recoveryAction == .fixInput)
+        }
+
+        // 4. NotificationCenter interruption/route/reset observers + live transcript preview hook
+        actor StubLiveTranscriber: LiveSpeechTranscriberProtocol {
+            var handler: (@Sendable (String) -> Void)?
+            func startTranscribing(
+                sampleRate: Double,
+                onPartialTranscript: @escaping @Sendable (String) -> Void
+            ) async {
+                handler = onPartialTranscript
+            }
+            func appendAudioSamples(_ samples: [Float], sampleRate: Double) async {
+                if !samples.isEmpty {
+                    handler?("正在讨论架构方案")
+                }
+            }
+            func stopTranscribing() async {
+                handler = nil
+            }
+        }
+
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let center = NotificationCenter()
+        let engine = VoiceCaptureEngine(
+            config: VoiceCaptureConfig(sampleRate: 16_000, segmentDurationSeconds: 2.0),
+            serverID: "srv_notif",
+            sessionConfigurator: MockAudioSessionConfigurator(),
+            audioInput: MockVoiceProcessingInput(),
+            segmentStore: AtomicSegmentStore(baseDirectory: tempDir),
+            uploadQueue: OfflineSegmentUploadQueue(directory: tempDir),
+            syncClient: MockCaptureSyncClient(),
+            liveTranscriber: StubLiveTranscriber(),
+            notificationCenter: center
+        )
+
+        _ = try await engine.startSession(endpoint: nil, deviceID: "ios-notif")
+        _ = try await engine.ingestAudioBuffer(makeSineWave(count: 1_600))
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(await engine.snapshot().liveTranscriptPreview == "正在讨论架构方案")
+
+        center.post(
+            name: SystemAudioNotifications.interruptionName,
+            object: nil,
+            userInfo: [SystemAudioNotifications.interruptionTypeKey: "began"]
+        )
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(await engine.snapshot().state == .interrupted)
+
+        center.post(
+            name: SystemAudioNotifications.interruptionName,
+            object: nil,
+            userInfo: [
+                SystemAudioNotifications.interruptionTypeKey: "ended",
+                SystemAudioNotifications.interruptionShouldResumeKey: true,
+            ]
+        )
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(await engine.snapshot().state == .recording)
+
+        await engine.abortAndPurgeStorage()
     }
 }
 
@@ -768,7 +962,7 @@ struct CaptureSessionSyncClientTests {
 
         StubCaptureURLProtocol.state.reset { req in
             switch (req.method, req.path) {
-            case ("POST", "/api/v1/meetings/capture-sessions"):
+            case ("POST", "/api/v1/ext/routes/workspace-meetings/capture-sessions"):
                 return (
                     201,
                     "application/json",
@@ -790,7 +984,38 @@ struct CaptureSessionSyncClientTests {
                     """.utf8)
                 )
 
-            case ("POST", "/api/v1/meetings/capture-sessions/cs_01/segments"):
+            case ("POST", "/api/v1/spaces/personal-demo/files/scoped-ticket"):
+                return (
+                    200,
+                    "application/json",
+                    Data("""
+                    {
+                      "ticket": "fdft_v1.test_payload.test_sig",
+                      "mode": "write",
+                      "space_slug": "personal-demo",
+                      "rel_path": ".meetings/captures/cs_01/seg_00001.wav",
+                      "plugin_id": "workspace-meetings",
+                      "stream_url": "/api/v1/ext/vfs-stream/fdft_v1.test_payload.test_sig"
+                    }
+                    """.utf8)
+                )
+
+            case ("PUT", "/api/v1/ext/vfs-stream/fdft_v1.test_payload.test_sig"):
+                return (
+                    200,
+                    "application/json",
+                    Data("""
+                    {
+                      "vfs_file_id": "vfs_wav_01",
+                      "rel_path": ".meetings/captures/cs_01/seg_00001.wav",
+                      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "size_bytes": 128,
+                      "mime_type": "audio/wav"
+                    }
+                    """.utf8)
+                )
+
+            case ("POST", "/api/v1/ext/routes/workspace-meetings/capture-sessions/cs_01/segments"):
                 return (
                     201,
                     "application/json",
@@ -804,6 +1029,7 @@ struct CaptureSessionSyncClientTests {
                       "end_ms": 30000,
                       "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                       "audio_fingerprint": "env32:v1:0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
+                      "vfs_file_id": "vfs_wav_01",
                       "duration_ms": 30000,
                       "size_bytes": 960044,
                       "dedup_status": "dup_exact",
@@ -813,7 +1039,7 @@ struct CaptureSessionSyncClientTests {
                     """.utf8)
                 )
 
-            case ("POST", "/api/v1/meetings/capture-sessions/cs_01/finalize"):
+            case ("POST", "/api/v1/ext/routes/workspace-meetings/capture-sessions/cs_01/finalize"):
                 return (
                     200,
                     "application/json",
@@ -835,7 +1061,7 @@ struct CaptureSessionSyncClientTests {
                     """.utf8)
                 )
 
-            case ("GET", "/api/v1/meetings/capture-sessions/cs_01"):
+            case ("GET", "/api/v1/ext/routes/workspace-meetings/capture-sessions/cs_01"):
                 return (
                     200,
                     "application/json",
@@ -860,7 +1086,7 @@ struct CaptureSessionSyncClientTests {
                     """.utf8)
                 )
 
-            case ("POST", "/api/v1/meetings/mtg_01/promote"):
+            case ("POST", "/api/v1/ext/routes/workspace-meetings/meetings/mtg_01/promote"):
                 return (
                     201,
                     "application/json",
@@ -899,7 +1125,17 @@ struct CaptureSessionSyncClientTests {
         #expect(created.sourceType == "mobile_ios")
         #expect(created.channelLayout == "mono")
 
-        // 2. Upload segment
+        // 2. Upload WAV binary stream via VFS scoped ticket, then register segment
+        let vfsFileID = try await client.uploadSegmentAudioToVFS(
+            endpoint: endpoint,
+            spaceSlug: created.spaceSlug,
+            sessionID: created.id,
+            fileName: "seg_00001.wav",
+            sha256: String(repeating: "a", count: 64),
+            wavData: Data([0x52, 0x49, 0x46, 0x46])
+        )
+        #expect(vfsFileID == "vfs_wav_01")
+
         let seg = try await client.uploadSegment(
             endpoint: endpoint,
             sessionID: created.id,
@@ -909,12 +1145,14 @@ struct CaptureSessionSyncClientTests {
                 endMs: 30_000,
                 sha256: String(repeating: "a", count: 64),
                 audioFingerprint: AudioFingerprint.zeroFingerprint,
+                vfsFileID: vfsFileID,
                 durationMs: 30_000,
                 sizeBytes: 960_044
             )
         )
         #expect(seg.dedupStatus == "dup_exact")
         #expect(seg.duplicateOfSegmentID == "seg_00")
+        #expect(seg.vfsFileID == "vfs_wav_01")
         #expect(seg.isDuplicate)
 
         // 3. Finalize session
@@ -958,7 +1196,7 @@ struct CaptureSessionSyncClientTests {
 
         // Verify exact outgoing wire payloads & headers
         let recorded = StubCaptureURLProtocol.state.snapshot()
-        #expect(recorded.count == 5)
+        #expect(recorded.count == 7)
         #expect(recorded[0].authorization == "Bearer fdb_test_token_123")
         #expect(recorded[0].origin == "https://box.example.com")
 
@@ -967,19 +1205,32 @@ struct CaptureSessionSyncClientTests {
         #expect(createJSON["channel_layout"]?.stringValue == "mono")
         #expect(createJSON["device_id"]?.stringValue == "ios-dev-1")
 
-        let segmentJSON = try JSONDecoder().decode([String: AnyJSONValue].self, from: recorded[1].body)
+        // recorded[1] = POST scoped-ticket, recorded[2] = PUT vfs-stream, recorded[3] = POST segments
+        #expect(recorded[2].method == "PUT")
+        #expect(recorded[2].body == Data([0x52, 0x49, 0x46, 0x46]))
+
+        let segmentJSON = try JSONDecoder().decode([String: AnyJSONValue].self, from: recorded[3].body)
         #expect(segmentJSON["seq_no"]?.intValue == 1)
         #expect(segmentJSON["start_ms"]?.intValue == 0)
         #expect(segmentJSON["end_ms"]?.intValue == 30_000)
         #expect(segmentJSON["sha256"]?.stringValue?.count == 64)
+        #expect(segmentJSON["vfs_file_id"]?.stringValue == "vfs_wav_01")
         #expect(segmentJSON["audio_fingerprint"]?.stringValue == AudioFingerprint.zeroFingerprint)
 
-        let promoteJSON = try JSONDecoder().decode([String: AnyJSONValue].self, from: recorded[4].body)
+        let promoteJSON = try JSONDecoder().decode([String: AnyJSONValue].self, from: recorded[6].body)
         #expect(promoteJSON["target_space_id"]?.stringValue == "sp_team")
         #expect(promoteJSON["target_space_slug"]?.stringValue == "engineering")
         #expect(promoteJSON["strip_raw_audio"]?.boolValue == true)
         #expect(promoteJSON["redact_speakers"]?.boolValue == true)
         #expect(promoteJSON["include_voiceprint_matches"]?.boolValue == false)
+
+        // Verify path-traversal rejection on sessionID / meetingID locally before network
+        await #expect(throws: FDBAppError.self) {
+            _ = try await client.fetchCaptureSession(endpoint: endpoint, sessionID: "../admin")
+        }
+        await #expect(throws: FDBAppError.self) {
+            _ = try await client.fetchCaptureSession(endpoint: endpoint, sessionID: "cs%2f01")
+        }
     }
 
     @Test("Explicit promotion rejects empty target space locally without hitting network")
@@ -1009,5 +1260,152 @@ struct CaptureSessionSyncClientTests {
         } catch {
             Issue.record("Unexpected error type: \(error)")
         }
+    }
+
+    @Test("teardownHardwareEngine resamples residual 48kHz SPSC tail frames to 16kHz before delivering")
+    func teardownHardwareEngineResamplesResidualTailFrames() async throws {
+        actor FrameSink {
+            var chunks: [[Float]] = []
+            func append(_ frames: [Float]) {
+                chunks.append(frames)
+            }
+            func allSamples() -> [Float] {
+                chunks.flatMap { $0 }
+            }
+        }
+
+        let sink = FrameSink()
+        let adapter = AVAudioEngineVoiceProcessingAdapter(enableHardwareEngine: false)
+        await adapter.setCapturedFrameHandler { frames in
+            await sink.append(frames)
+        }
+        _ = try await adapter.startCapture(
+            sampleRate: 16_000,
+            enableVoiceProcessing: true,
+            mode: .voiceChat
+        )
+
+        // Stage 4,800 frames (100 ms at 48 kHz) of 440 Hz tone in the SPSC ring buffer
+        let hwRate = 48_000.0
+        let hwTail = (0..<4_800).map { i in
+            Float(0.4 * sin(2.0 * Double.pi * 440.0 * Double(i) / hwRate))
+        }
+        await adapter.stageHardwareFramesForTesting(hwTail, hardwareSampleRate: hwRate)
+
+        // stopCapture() invokes teardownHardwareEngine(), which MUST resample 4,800 @ 48kHz -> ~1,600 @ 16kHz
+        await adapter.stopCapture()
+
+        let delivered = await sink.allSamples()
+        #expect(delivered.count >= 1_550 && delivered.count <= 1_650)
+        let peak = delivered.map { abs($0) }.max() ?? 0
+        #expect(peak > 0.15)
+    }
+
+    @Test("Actor reentrancy: abortAndPurgeStorage while flushPendingUploads is suspended mid-network never resurrects purged directory or manifest")
+    func abortAndPurgeStorageDuringInFlightFlushNeverResurrectsDirectory() async throws {
+        actor GatedFailingSyncClient: CaptureSessionSyncClientProtocol {
+            private var createEntered = false
+            private var releaseRequested = false
+            private var createEnteredCont: CheckedContinuation<Void, Never>?
+            private var releaseCont: CheckedContinuation<Void, Never>?
+
+            func waitUntilCreateEntered() async {
+                if createEntered { return }
+                await withCheckedContinuation { cont in
+                    createEnteredCont = cont
+                }
+            }
+
+            func releaseWithNetworkFailure() {
+                releaseRequested = true
+                releaseCont?.resume()
+                releaseCont = nil
+            }
+
+            func createCaptureSession(
+                endpoint: ServerEndpoint,
+                request: CreateCaptureSessionRequest
+            ) async throws -> CaptureSessionDTO {
+                createEntered = true
+                createEnteredCont?.resume()
+                createEnteredCont = nil
+                if !releaseRequested {
+                    await withCheckedContinuation { cont in
+                        releaseCont = cont
+                    }
+                }
+                throw FDBAppError.networkUnavailable(detail: "Simulated instant NXDOMAIN on CI")
+            }
+
+            func uploadSegment(
+                endpoint: ServerEndpoint,
+                sessionID: String,
+                request: UploadCaptureSegmentRequest
+            ) async throws -> CaptureAudioSegmentDTO {
+                throw FDBAppError.networkUnavailable(detail: "unreachable")
+            }
+
+            func finalizeCaptureSession(
+                endpoint: ServerEndpoint,
+                sessionID: String,
+                request: FinalizeCaptureSessionRequest
+            ) async throws -> CaptureSessionDTO {
+                throw FDBAppError.networkUnavailable(detail: "unreachable")
+            }
+
+            func fetchCaptureSession(endpoint: ServerEndpoint, sessionID: String) async throws -> CaptureSessionDTO {
+                throw FDBAppError.networkUnavailable(detail: "unreachable")
+            }
+
+            func promoteMeeting(
+                endpoint: ServerEndpoint,
+                meetingID: String,
+                request: PromoteMeetingRequest
+            ) async throws -> PromotedMeetingDTO {
+                throw FDBAppError.networkUnavailable(detail: "unreachable")
+            }
+        }
+
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fdbase_flush_purge_race_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let serverDir = AtomicSegmentStore.serverDirectory(for: "srv_race", rootDirectory: rootDir)
+        let gatedSync = GatedFailingSyncClient()
+        let engine = VoiceCaptureEngine(
+            config: VoiceCaptureConfig(sampleRate: 16_000, segmentDurationSeconds: 1.0),
+            serverID: "srv_race",
+            sessionConfigurator: MockAudioSessionConfigurator(),
+            audioInput: MockVoiceProcessingInput(),
+            segmentStore: AtomicSegmentStore(baseDirectory: serverDir),
+            uploadQueue: OfflineSegmentUploadQueue(directory: serverDir),
+            syncClient: gatedSync
+        )
+
+        _ = try await engine.startSession(endpoint: nil, deviceID: "ios-race")
+        let seg = try await engine.ingestAudioBuffer([Float](repeating: 0.25, count: 16_000))
+        #expect(seg != nil)
+        #expect(FileManager.default.fileExists(atPath: serverDir.path) == true)
+
+        let endpoint = ServerEndpoint(serverID: "srv_race", baseURL: "https://nxdomain.example.com")
+        let flushTask = Task {
+            try await engine.flushPendingUploads(endpoint: endpoint)
+        }
+
+        // Wait until flushPendingUploads / uploadQueue.flush is suspended mid-HTTP request, then purge!
+        await gatedSync.waitUntilCreateEntered()
+        await engine.abortAndPurgeStorage(reason: "session_expired")
+        #expect(FileManager.default.fileExists(atPath: serverDir.path) == false)
+
+        // Release the failed HTTP request (just like instant CI NXDOMAIN) -> MUST NOT resurrect serverDir or manifest!
+        await gatedSync.releaseWithNetworkFailure()
+        _ = try? await flushTask.value
+
+        #expect(FileManager.default.fileExists(atPath: serverDir.path) == false)
+        #expect(await engine.snapshot().pendingUploadCount == 0)
+
+        // Flushing an empty queue after purge MUST ALSO leave zero directories on disk
+        _ = try await engine.flushPendingUploads(endpoint: endpoint)
+        #expect(FileManager.default.fileExists(atPath: serverDir.path) == false)
     }
 }

@@ -422,7 +422,7 @@ struct FDBCoreContractsTests {
 
     // MARK: - Version Skew Evaluator
 
-    @Test("Evaluates compatible, warn, and hardBlock version skew states")
+    @Test("Evaluates compatible, warn, hardBlock, and apiVersion skew states")
     func evaluatesVersionSkew() {
         let caps = ServerCapabilities(
             serverVersion: "1.4.0",
@@ -438,6 +438,16 @@ struct FDBCoreContractsTests {
             VersionSkewEvaluator.evaluate(clientVersion: "0.9.9", capabilities: caps)
                 == .hardBlock(clientVersion: "0.9.9", hardBlockBelow: "1.0.0")
         )
+
+        // Unsupported API version (e.g. v2) MUST hardBlock immediately regardless of semver
+        let v2Caps = ServerCapabilities(serverVersion: "2.0.0", apiVersion: "v2")
+        #expect(
+            VersionSkewEvaluator.evaluate(clientVersion: "2.0.0", capabilities: v2Caps)
+                == .hardBlock(clientVersion: "2.0.0", hardBlockBelow: "api:v2")
+        )
+
+        #expect(FDBVersion.current == "0.1.0")
+        #expect(FDBVersion.userAgent() == "FDBase-iOS/0.1.0 (iOS; Apple)")
     }
 
     // MARK: - HumanErrorPresenter L0 / L2 Separation
@@ -525,12 +535,125 @@ struct FDBCoreContractsTests {
         }
 
         #expect(FDBDeepLinkParser.parse("fdb://hub") == .hub)
+        #expect(FDBDeepLinkParser.parse("fdb://chat") == .chat(conversationID: nil))
         #expect(FDBDeepLinkParser.parse("fdb://chat/c_42") == .chat(conversationID: "c_42"))
         #expect(FDBDeepLinkParser.parse("fdb://approvals") == .approvals)
         #expect(FDBDeepLinkParser.parse("fdb://approvals/ap_7") == .approvalDetail(approvalID: "ap_7"))
         #expect(FDBDeepLinkParser.parse("fdb://sales/approvals/approval/ap_9") == .approvalDetail(approvalID: "ap_9"))
         #expect(FDBDeepLinkParser.parse("fdb://spaces/engineering") == .spaceDetail(slug: "engineering"))
         #expect(FDBDeepLinkParser.parse("fdb://settings") == .settings)
+
+        // IPv6 origin normalization & host canonicalization (zero double brackets)
+        #expect(FDBDeepLinkParser.canonicalizeHost("[::1]") == "::1")
+        #expect(FDBDeepLinkParser.canonicalizeHost("[2001:DB8::42]") == "2001:db8::42")
+        #expect(FDBDeepLinkParser.normalizePairOrigin("https://[::1]:8443/") == "https://[::1]:8443")
+        #expect(FDBDeepLinkParser.normalizePairOrigin("https://[2001:db8::1]:443") == "https://[2001:db8::1]")
+        #expect(FDBDeepLinkParser.normalizePairOrigin("http://[::1]:18080/") == "http://[::1]:18080")
+        #expect(FDBDeepLinkParser.normalizePairOrigin("http://[2001:db8::1]:8080") == nil)
+
+        // Space-scoped upstream URIs (vfs/file, kb, tables, ontology, chat, and space-name collision safety)
+        #expect(
+            FDBDeepLinkParser.parse("fdb://engineering/vfs/file/docs/arch.md")
+                == .spaceFile(slug: "engineering", path: "docs/arch.md")
+        )
+        #expect(
+            FDBDeepLinkParser.parse("fdb://spaces/engineering/vfs/file/docs/arch.md")
+                == .spaceFile(slug: "engineering", path: "docs/arch.md")
+        )
+        #expect(
+            FDBDeepLinkParser.parse("fdb://chat/vfs/file/notes/standup.md")
+                == .spaceFile(slug: "chat", path: "notes/standup.md")
+        )
+        #expect(
+            FDBDeepLinkParser.parse("fdb://sales/kb/playbooks/q4.md")
+                == .spaceKB(slug: "sales", path: "playbooks/q4.md")
+        )
+        #expect(
+            FDBDeepLinkParser.parse("fdb://sales/tables/tbl_orders")
+                == .spaceTable(slug: "sales", tableID: "tbl_orders")
+        )
+        #expect(
+            FDBDeepLinkParser.parse("fdb://sales/ontology/Order/ord_1")
+                == .spaceOntology(slug: "sales", subpath: "Order/ord_1")
+        )
+        #expect(
+            FDBDeepLinkParser.parse("fdb://sales/chat/conv_77")
+                == .chat(conversationID: "conv_77")
+        )
+    }
+
+    @Test("HumanErrorPresenter.redactDiagnostic satisfies 100% of contracts/diagnostics-redaction-golden.json plus iOS paths & cookies")
+    func redactsAllADR0009GoldenVectors() throws {
+        struct RedactionCase: Decodable {
+            let id: String
+            let category: String
+            let input: String
+            let expected: String
+            let mustNotContain: [String]
+
+            enum CodingKeys: String, CodingKey {
+                case id
+                case category
+                case input
+                case expected
+                case mustNotContain = "must_not_contain"
+            }
+        }
+        struct RedactionFixture: Decodable {
+            let schemaVersion: String
+            let cases: [RedactionCase]
+
+            enum CodingKeys: String, CodingKey {
+                case schemaVersion = "schema_version"
+                case cases
+            }
+        }
+
+        let fileURL = URL(fileURLWithPath: #filePath)
+        let repoRoot = fileURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let goldenURL = repoRoot
+            .appendingPathComponent("contracts")
+            .appendingPathComponent("diagnostics-redaction-golden.json")
+
+        let fixture = try decoder.decode(RedactionFixture.self, from: Data(contentsOf: goldenURL))
+        #expect(fixture.cases.count >= 8)
+
+        for vector in fixture.cases {
+            let redacted = HumanErrorPresenter.redactDiagnostic(vector.input)
+            #expect(redacted == vector.expected, "Golden redaction mismatch for case \(vector.id)")
+            for forbidden in vector.mustNotContain {
+                #expect(!redacted.contains(forbidden), "Redacted output leaked \(forbidden) in case \(vector.id)")
+            }
+        }
+
+        // Additional iOS sandbox container path, Cookie header, and fdb://pair one-time code checks
+        // (both code= after origin= AND code= as the very first query item, plus quoted URIs)
+        let iosExtra = "path=/var/mobile/Containers/Data/Application/12345678-ABCD-1234-ABCD-1234567890AB/Documents/db.sqlite "
+            + "link1=fdb://pair?origin=https%3A%2F%2Fbox.example.com&code=PAIR-ONE-TIME-777 "
+            + "link2=fdb://pair?code=PAIR-FIRST-111&origin=https%3A%2F%2Fbox.example.com "
+            + "quoted1=\"fdb://pair?code=PAIR-QUOTED-222\" "
+            + "quoted2='fdb://pair?origin=https%3A%2F%2Fbox.example.com&code=PAIR-QUOTED-333'\n"
+            + "Cookie: fdbase_session=sess_cookie_999; theme=dark"
+        let redactedExtra = HumanErrorPresenter.redactDiagnostic(iosExtra)
+        #expect(!redactedExtra.contains("12345678-ABCD"))
+        #expect(!redactedExtra.contains("PAIR-ONE-TIME-777"))
+        #expect(!redactedExtra.contains("PAIR-FIRST-111"))
+        #expect(!redactedExtra.contains("PAIR-QUOTED-222"))
+        #expect(!redactedExtra.contains("PAIR-QUOTED-333"))
+        #expect(redactedExtra.contains("link2=fdb://pair?code=[REDACTED]&origin=https%3A%2F%2Fbox.example.com"))
+        #expect(redactedExtra.contains("quoted1=\"fdb://pair?code=[REDACTED]\""))
+        #expect(redactedExtra.contains("quoted2='fdb://pair?origin=https%3A%2F%2Fbox.example.com&code=[REDACTED]'"))
+        #expect(!redactedExtra.contains("sess_cookie_999"))
+        #expect(redactedExtra.contains("/var/mobile/Containers/[REDACTED]/Documents/db.sqlite"))
+
+        // Verify workspace-meetings extension discovery helper
+        let manifest = UIManifest(
+            extensions: [UIManifestExtension(slug: FDBExtensionSlugs.workspaceMeetings, enabled: true, status: "ready")]
+        )
+        #expect(manifest.isWorkspaceMeetingsAvailable() == true)
     }
 
     // MARK: - HumanFormat

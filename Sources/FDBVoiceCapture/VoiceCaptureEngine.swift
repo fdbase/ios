@@ -15,6 +15,7 @@ public struct VoiceCaptureSnapshot: Sendable, Equatable, Hashable {
     public let isVoiceDetected: Bool
     public let voiceProcessingCapabilities: VoiceProcessingCapabilities
     public let lastError: HumanError?
+    public let liveTranscriptPreview: String?
 
     public init(
         state: CaptureSessionLifecycleState = .idle,
@@ -28,7 +29,8 @@ public struct VoiceCaptureSnapshot: Sendable, Equatable, Hashable {
         interruptionCount: Int = 0,
         isVoiceDetected: Bool = false,
         voiceProcessingCapabilities: VoiceProcessingCapabilities = VoiceProcessingCapabilities(),
-        lastError: HumanError? = nil
+        lastError: HumanError? = nil,
+        liveTranscriptPreview: String? = nil
     ) {
         self.state = state
         self.localSessionID = localSessionID
@@ -42,6 +44,7 @@ public struct VoiceCaptureSnapshot: Sendable, Equatable, Hashable {
         self.isVoiceDetected = isVoiceDetected
         self.voiceProcessingCapabilities = voiceProcessingCapabilities
         self.lastError = lastError
+        self.liveTranscriptPreview = liveTranscriptPreview
     }
 }
 
@@ -86,6 +89,9 @@ public actor VoiceCaptureEngine {
     private let segmentStore: AtomicSegmentStore
     private let uploadQueue: OfflineSegmentUploadQueue
     private let syncClient: any CaptureSessionSyncClientProtocol
+    private let liveTranscriber: (any LiveSpeechTranscriberProtocol)?
+    private let notificationCenter: NotificationCenter
+    private let scopedServerID: String?
     private let nowEpochMs: @Sendable () -> Int64
     private let idGenerator: @Sendable () -> String
 
@@ -94,6 +100,7 @@ public actor VoiceCaptureEngine {
     /// Monotonic generation token incremented on every new capture start or abort,
     /// eliminating actor-reentrancy races across `await` suspension points.
     private var captureGeneration: UInt64 = 0
+    private var notificationObserverTokens: [any NSObjectProtocol] = []
 
     private var activeEndpoint: ServerEndpoint?
     private var activeSpaceID: String?
@@ -103,6 +110,7 @@ public actor VoiceCaptureEngine {
     private var localSessionID: String?
     private var remoteSessionID: String?
     private var sessionStartedAtISO: String?
+    private var liveTranscriptPreview: String?
 
     private var currentRoute: AudioRouteDescriptor = .builtInDefault
     private var routeHistory: [AudioRouteTransition] = []
@@ -123,19 +131,23 @@ public actor VoiceCaptureEngine {
 
     public init(
         config: VoiceCaptureConfig = .production(),
+        serverID: String? = nil,
         sessionConfigurator: any AudioSessionConfiguring = AVAudioSessionAdapter(),
         audioInput: any VoiceProcessingAudioInputProtocol = AVAudioEngineVoiceProcessingAdapter(),
         segmentStore: AtomicSegmentStore? = nil,
         uploadQueue: OfflineSegmentUploadQueue? = nil,
         syncClient: any CaptureSessionSyncClientProtocol = CaptureSessionSyncClient(),
+        liveTranscriber: (any LiveSpeechTranscriberProtocol)? = nil,
+        notificationCenter: NotificationCenter = .default,
         vadConfig: LightweightVADConfig = LightweightVADConfig(),
         nowEpochMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
         idGenerator: @escaping @Sendable () -> String = { UUID().uuidString.lowercased() }
     ) {
         self.config = config
+        self.scopedServerID = serverID
         self.sessionConfigurator = sessionConfigurator
         self.audioInput = audioInput
-        let resolvedBaseDir = AtomicSegmentStore.defaultBaseDirectory()
+        let resolvedBaseDir = AtomicSegmentStore.serverDirectory(for: serverID ?? "default")
         self.segmentStore = segmentStore ?? AtomicSegmentStore(baseDirectory: resolvedBaseDir)
         self.uploadQueue = uploadQueue ?? OfflineSegmentUploadQueue(
             directory: resolvedBaseDir,
@@ -144,6 +156,8 @@ public actor VoiceCaptureEngine {
             maxAttempts: config.maxUploadAttempts
         )
         self.syncClient = syncClient
+        self.liveTranscriber = liveTranscriber
+        self.notificationCenter = notificationCenter
         self.vad = LightweightVAD(config: vadConfig)
         self.nowEpochMs = nowEpochMs
         self.idGenerator = idGenerator
@@ -171,8 +185,13 @@ public actor VoiceCaptureEngine {
         let startGeneration = captureGeneration
 
         do {
+            await audioInput.setCapturedFrameHandler { [weak self] samples in
+                guard let self else { return }
+                _ = try? await self.ingestAudioBuffer(samples)
+            }
             let route = try await sessionConfigurator.configureAndActivate(audioConfig)
             guard captureGeneration == startGeneration else {
+                await audioInput.setCapturedFrameHandler(nil)
                 try? await sessionConfigurator.deactivate()
                 return await snapshot()
             }
@@ -182,6 +201,7 @@ public actor VoiceCaptureEngine {
                 mode: config.sessionMode
             )
             guard captureGeneration == startGeneration else {
+                await audioInput.setCapturedFrameHandler(nil)
                 await audioInput.stopCapture()
                 try? await sessionConfigurator.deactivate()
                 return await snapshot()
@@ -203,6 +223,7 @@ public actor VoiceCaptureEngine {
             localSessionID = newLocalID
             remoteSessionID = nil
             sessionStartedAtISO = startedISO
+            liveTranscriptPreview = nil
             currentRoute = route
             routeHistory = []
             voiceProcessingCapabilities = caps
@@ -218,6 +239,14 @@ public actor VoiceCaptureEngine {
             sealedSegments = []
             sessionEnergyEnvelopeSamples = []
             vad.reset()
+            installSystemAudioObservers(forGeneration: startGeneration)
+
+            if let liveTranscriber {
+                await liveTranscriber.startTranscribing(sampleRate: config.sampleRate) { [weak self] partial in
+                    guard let self else { return }
+                    Task { await self.updateLiveTranscriptPreview(partial, expectedGeneration: startGeneration) }
+                }
+            }
 
             // Best-effort remote session registration (offline-first: failure never blocks recording).
             if let endpoint {
@@ -226,11 +255,15 @@ public actor VoiceCaptureEngine {
                    captureGeneration == startGeneration,
                    !remote.id.isEmpty {
                     remoteSessionID = remote.id
+                    if let resolvedSlug = remote.spaceSlug, !resolvedSlug.isEmpty {
+                        activeSpaceSlug = resolvedSlug
+                    }
                 }
             }
 
             return await snapshot()
         } catch {
+            await audioInput.setCapturedFrameHandler(nil)
             guard captureGeneration == startGeneration else {
                 return await snapshot()
             }
@@ -259,6 +292,9 @@ public actor VoiceCaptureEngine {
         activeSamplesBuffer.append(contentsOf: samples)
         totalCapturedSamples += Int64(samples.count)
         appendToSessionEnvelope(samples)
+        if let liveTranscriber {
+            await liveTranscriber.appendAudioSamples(samples, sampleRate: config.sampleRate)
+        }
 
         let targetSamplesPerSegment = max(1, Int(config.sampleRate * config.segmentDurationSeconds))
         if activeSamplesBuffer.count >= targetSamplesPerSegment {
@@ -372,6 +408,7 @@ public actor VoiceCaptureEngine {
     /// Flushes pending offline segments to the control plane, registering the remote session first
     /// if capture began while offline.
     public func flushPendingUploads(endpoint overrideEndpoint: ServerEndpoint? = nil) async throws -> SegmentQueueFlushSummary {
+        let flushGeneration = captureGeneration
         guard let endpoint = overrideEndpoint ?? activeEndpoint else {
             let remaining = await uploadQueue.pendingCount()
             return SegmentQueueFlushSummary(
@@ -383,15 +420,52 @@ public actor VoiceCaptureEngine {
             )
         }
 
+        let pendingForServer = await uploadQueue.pendingCount(serverID: endpoint.serverID)
+        guard captureGeneration == flushGeneration, pendingForServer > 0 else {
+            return SegmentQueueFlushSummary(
+                uploadedCount: 0,
+                deduplicatedCount: 0,
+                deferredCount: 0,
+                failedCount: 0,
+                remainingCount: 0
+            )
+        }
+
         if let localSessionID, remoteSessionID == nil {
             let startedISO = sessionStartedAtISO ?? Self.isoString(fromEpochMs: nowEpochMs())
             let created = try await syncClient.createCaptureSession(
                 endpoint: endpoint,
                 request: makeCreateSessionRequest(startedAtISO: startedISO)
             )
+            guard captureGeneration == flushGeneration else {
+                return SegmentQueueFlushSummary(
+                    uploadedCount: 0,
+                    deduplicatedCount: 0,
+                    deferredCount: 0,
+                    failedCount: 0,
+                    remainingCount: 0
+                )
+            }
             if !created.id.isEmpty {
                 remoteSessionID = created.id
-                try await uploadQueue.attachRemoteSessionID(created.id, forLocalSessionID: localSessionID)
+                if let resolvedSlug = created.spaceSlug, !resolvedSlug.isEmpty {
+                    activeSpaceSlug = resolvedSlug
+                }
+                try await uploadQueue.attachRemoteSessionID(
+                    created.id,
+                    forLocalSessionID: localSessionID,
+                    serverID: endpoint.serverID,
+                    spaceSlug: activeSpaceSlug
+                )
+                guard captureGeneration == flushGeneration else {
+                    return SegmentQueueFlushSummary(
+                        uploadedCount: 0,
+                        deduplicatedCount: 0,
+                        deferredCount: 0,
+                        failedCount: 0,
+                        remainingCount: 0
+                    )
+                }
             }
         }
 
@@ -428,9 +502,12 @@ public actor VoiceCaptureEngine {
 
         let nowMs = nowEpochMs()
         let finalizeGeneration = captureGeneration
+        removeSystemAudioObservers()
         try stateMachine.transition(to: .finalizing, reason: "user_finalized", timestampMs: nowMs)
 
         await audioInput.stopCapture()
+        await audioInput.setCapturedFrameHandler(nil)
+        await liveTranscriber?.stopTranscribing()
         guard captureGeneration == finalizeGeneration else {
             return VoiceCaptureFinalizeResult(
                 localSessionID: "cap-aborted",
@@ -523,6 +600,7 @@ public actor VoiceCaptureEngine {
     public func abortCapture(reason: String = "aborted") async {
         _ = reason
         captureGeneration &+= 1
+        removeSystemAudioObservers()
         stateMachine.reset()
         activeSamplesBuffer = []
         activeSegmentStartMs = 0
@@ -539,11 +617,14 @@ public actor VoiceCaptureEngine {
         localSessionID = nil
         remoteSessionID = nil
         sessionStartedAtISO = nil
+        liveTranscriptPreview = nil
         isVoiceDetected = false
         lastError = nil
         vad.reset()
 
+        await audioInput.setCapturedFrameHandler(nil)
         await audioInput.stopCapture()
+        await liveTranscriber?.stopTranscribing()
         try? await sessionConfigurator.deactivate()
     }
 
@@ -559,7 +640,8 @@ public actor VoiceCaptureEngine {
     // MARK: - Observability & Snapshots
 
     public func snapshot() async -> VoiceCaptureSnapshot {
-        let pending = await uploadQueue.pendingCount()
+        let targetServer = activeEndpoint?.serverID ?? scopedServerID
+        let pending = await uploadQueue.pendingCount(serverID: targetServer)
         return VoiceCaptureSnapshot(
             state: stateMachine.state,
             localSessionID: localSessionID,
@@ -572,7 +654,8 @@ public actor VoiceCaptureEngine {
             interruptionCount: interruptionCount,
             isVoiceDetected: isVoiceDetected,
             voiceProcessingCapabilities: voiceProcessingCapabilities,
-            lastError: lastError
+            lastError: lastError,
+            liveTranscriptPreview: liveTranscriptPreview
         )
     }
 
@@ -627,7 +710,12 @@ public actor VoiceCaptureEngine {
             }
             return nil
         }
-        try await uploadQueue.enqueue(persisted, remoteSessionID: targetRemoteID)
+        try await uploadQueue.enqueue(
+            persisted,
+            remoteSessionID: targetRemoteID,
+            serverID: activeEndpoint?.serverID ?? scopedServerID,
+            spaceSlug: activeSpaceSlug
+        )
         guard captureGeneration == sealGeneration else {
             await uploadQueue.purgeAllAndRemoveManifest()
             await segmentStore.removeSegmentFile(for: persisted)
@@ -711,8 +799,106 @@ public actor VoiceCaptureEngine {
     }
 
     private static func isoString(fromEpochMs epochMs: Int64) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.string(from: Date(timeIntervalSince1970: Double(epochMs) / 1000.0))
+        HumanFormat.formatISO8601(Date(timeIntervalSince1970: Double(epochMs) / 1000.0))
+    }
+
+    private func updateLiveTranscriptPreview(_ text: String, expectedGeneration: UInt64) {
+        guard captureGeneration == expectedGeneration, stateMachine.state == .recording else {
+            return
+        }
+        liveTranscriptPreview = text
+    }
+
+    /// Rebuilds the audio session & hardware input engine after an iOS `mediaServicesWereResetNotification`
+    /// without losing previously sealed segments or resetting the session identity.
+    public func handleMediaServicesWereReset() async {
+        guard stateMachine.state == .recording || stateMachine.state == .interrupted else {
+            return
+        }
+        let resetGeneration = captureGeneration
+        let nowMs = nowEpochMs()
+        _ = try? await sealCurrentSegment(reason: "media_services_reset")
+        guard captureGeneration == resetGeneration else { return }
+
+        if stateMachine.state == .recording {
+            _ = try? stateMachine.transition(to: .reconnecting, reason: "media_services_reset", timestampMs: nowMs)
+        }
+        await audioInput.stopCapture()
+        do {
+            let route = try await sessionConfigurator.configureAndActivate(AudioSessionConfiguration.from(config))
+            let caps = try await audioInput.startCapture(
+                sampleRate: config.sampleRate,
+                enableVoiceProcessing: config.enableVoiceProcessingIO,
+                mode: config.sessionMode
+            )
+            guard captureGeneration == resetGeneration else { return }
+            currentRoute = route
+            voiceProcessingCapabilities = caps
+            if stateMachine.state == .reconnecting || stateMachine.state == .interrupted {
+                _ = try? stateMachine.transition(to: .recording, reason: "media_services_rebuilt", timestampMs: nowEpochMs())
+            }
+        } catch {
+            lastError = HumanError.present(anyError: error)
+            _ = try? stateMachine.transition(to: .error, reason: "media_services_rebuild_failed", timestampMs: nowEpochMs())
+        }
+    }
+
+    private func installSystemAudioObservers(forGeneration generation: UInt64) {
+        removeSystemAudioObservers()
+
+        let interruptionToken = notificationCenter.addObserver(
+            forName: SystemAudioNotifications.interruptionName,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            guard let event = SystemAudioNotifications.parseInterruption(notification),
+                  let self else {
+                return
+            }
+            Task {
+                guard await self.matchesGeneration(generation) else { return }
+                _ = try? await self.handleInterruption(event)
+            }
+        }
+
+        let routeToken = notificationCenter.addObserver(
+            forName: SystemAudioNotifications.routeChangeName,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            guard let reason = SystemAudioNotifications.parseRouteChangeReason(notification),
+                  let self else {
+                return
+            }
+            Task {
+                guard await self.matchesGeneration(generation) else { return }
+                _ = try? await self.handleRouteChange(reason: reason)
+            }
+        }
+
+        let resetToken = notificationCenter.addObserver(
+            forName: SystemAudioNotifications.mediaServicesWereResetName,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            Task {
+                guard await self.matchesGeneration(generation) else { return }
+                await self.handleMediaServicesWereReset()
+            }
+        }
+
+        notificationObserverTokens = [interruptionToken, routeToken, resetToken]
+    }
+
+    private func removeSystemAudioObservers() {
+        for token in notificationObserverTokens {
+            notificationCenter.removeObserver(token)
+        }
+        notificationObserverTokens.removeAll(keepingCapacity: false)
+    }
+
+    private func matchesGeneration(_ expected: UInt64) -> Bool {
+        captureGeneration == expected
     }
 }

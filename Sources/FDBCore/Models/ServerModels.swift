@@ -184,10 +184,19 @@ public enum VersionSkewState: Sendable, Codable, Equatable, Hashable {
 }
 
 public enum VersionSkewEvaluator: Sendable {
+    public static let supportedAPIVersion = "v1"
+
     public static func evaluate(
         clientVersion: String,
         capabilities: ServerCapabilities
     ) -> VersionSkewState {
+        let normalizedAPI = capabilities.apiVersion
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if normalizedAPI != supportedAPIVersion {
+            let reportedAPI = normalizedAPI.isEmpty ? "unknown" : normalizedAPI
+            return .hardBlock(clientVersion: clientVersion, hardBlockBelow: "api:\(reportedAPI)")
+        }
         if let hardBlock = ResilientDecode.nonBlank(capabilities.hardBlockBelow),
            compareSemver(clientVersion, hardBlock) < 0 {
             return .hardBlock(clientVersion: clientVersion, hardBlockBelow: hardBlock)

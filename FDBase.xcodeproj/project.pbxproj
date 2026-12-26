@@ -9,8 +9,8 @@
 /* Begin PBXBuildFile section */
 		FDB000010000000000000001 /* FDBaseApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDB000020000000000000001 /* FDBaseApp.swift */; };
 		FDB000010000000000000002 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = FDB000020000000000000003 /* PrivacyInfo.xcprivacy */; };
-		FDB000010000000000000004 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = FDB000020000000000000005 /* Assets.xcassets */; };
 		FDB000010000000000000003 /* FDBAppShell in Frameworks */ = {isa = PBXBuildFile; productRef = FDB000090000000000000002 /* FDBAppShell */; };
+		FDB000010000000000000004 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = FDB000020000000000000005 /* Assets.xcassets */; };
 		FDB000010000000000000010 /* FDBaseUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDB000020000000000000010 /* FDBaseUITests.swift */; };
 /* End PBXBuildFile section */
 
@@ -28,8 +28,8 @@
 		FDB000020000000000000001 /* FDBaseApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FDBaseApp.swift; sourceTree = "<group>"; };
 		FDB000020000000000000002 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		FDB000020000000000000003 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
-		FDB000020000000000000005 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		FDB000020000000000000004 /* FDBase.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = FDBase.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		FDB000020000000000000005 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		FDB000020000000000000010 /* FDBaseUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FDBaseUITests.swift; sourceTree = "<group>"; };
 		FDB000020000000000000011 /* FDBaseUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = FDBaseUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -258,10 +258,12 @@
 				CLANG_ENABLE_MODULES = YES;
 				CLANG_ENABLE_OBJC_ARC = YES;
 				COPY_PHASE_STRIP = NO;
+				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LLVM_LTO = YES_THIN;
 				SDKROOT = iphoneos;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_STRICT_CONCURRENCY = complete;
@@ -306,6 +308,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
 				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = App/Resources/Info.plist;
@@ -314,6 +317,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+				LLVM_LTO = YES_THIN;
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.fdbase.mobile;
 				PRODUCT_NAME = "$(TARGET_NAME)";

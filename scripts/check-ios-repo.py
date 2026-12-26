@@ -98,6 +98,9 @@ LOCAL_HOME_PATH_RE = re.compile(
     r"(?:"
     + r"/Users"
     + r"/[A-Za-z0-9._-]{2,}/"
+    + r"|"
+    + r"/home"
+    + r"/(?!runner/)[A-Za-z0-9._-]{2,}/"
     + r"|(?<![A-Za-z0-9_])"
     + r"C:\\Users"
     + r"\\[A-Za-z0-9._-]{2,}\\"
@@ -156,6 +159,46 @@ def check_layout_and_agents(repo_root: Path, errors: list[str]) -> None:
             errors.append(f"AGENTS.md exceeds byte budget: {len(raw)} > {MAX_AGENTS_BYTES}")
         if len(lines) <= MAX_AGENTS_LINES and len(raw) <= MAX_AGENTS_BYTES:
             print(f"PASS: AGENTS.md budget ({len(lines)}/{MAX_AGENTS_LINES} lines, {len(raw)}/{MAX_AGENTS_BYTES} bytes)")
+
+    check_version_parity(repo_root, errors)
+
+
+def check_version_parity(repo_root: Path, errors: list[str]) -> None:
+    version_file = repo_root / "VERSION"
+    pbxproj_file = repo_root / "FDBase.xcodeproj" / "project.pbxproj"
+    fdb_version_file = repo_root / "Sources" / "FDBCore" / "Models" / "FDBVersion.swift"
+    if not version_file.is_file() or not pbxproj_file.is_file():
+        return
+
+    canonical_version = version_file.read_text(encoding="utf-8").strip()
+    if not re.match(r"^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$", canonical_version):
+        errors.append(f"VERSION must contain a valid semantic version (got: {canonical_version!r})")
+        return
+
+    pbx_text = pbxproj_file.read_text(encoding="utf-8")
+    marketing_versions = re.findall(r"MARKETING_VERSION\s*=\s*([^;\s]+)\s*;", pbx_text)
+    if not marketing_versions:
+        errors.append("FDBase.xcodeproj/project.pbxproj missing MARKETING_VERSION setting")
+    else:
+        drifted = sorted({v for v in marketing_versions if v != canonical_version})
+        if drifted:
+            errors.append(
+                f"Version drift: VERSION is {canonical_version!r} but project.pbxproj has MARKETING_VERSION {drifted}"
+            )
+
+    if not fdb_version_file.is_file():
+        errors.append("Missing Sources/FDBCore/Models/FDBVersion.swift single version SSOT")
+    else:
+        swift_ver_text = fdb_version_file.read_text(encoding="utf-8")
+        m = re.search(r'public\s+static\s+let\s+current\s*=\s*"([^"]+)"', swift_ver_text)
+        if not m or m.group(1) != canonical_version:
+            found = m.group(1) if m else None
+            errors.append(
+                f"Version drift: VERSION is {canonical_version!r} but FDBVersion.current is {found!r}"
+            )
+
+    if not any("Version drift" in e or "FDBVersion" in e for e in errors):
+        print(f"PASS: VERSION ({canonical_version}) synced across project.pbxproj & FDBVersion.current")
 
 
 def check_markdown_links(repo_root: Path, errors: list[str]) -> None:

@@ -9,9 +9,14 @@ import FeatureHub
 import FeatureOnboarding
 import FeatureSettings
 import FeatureSpaces
+import Network
 import SwiftUI
 import ToneIR
 import ToneUI
+#if canImport(SafariServices) && os(iOS)
+import SafariServices
+import UIKit
+#endif
 
 public enum FDBMainTab: String, Sendable, CaseIterable, Hashable {
     case hub
@@ -38,11 +43,43 @@ public enum FDBMainTab: String, Sendable, CaseIterable, Hashable {
     }
 }
 
+/// Space-scoped file deep-link destination (`fdb://<space>/vfs/file/<path>`).
+public struct DeepLinkedSpaceFileTarget: Sendable, Equatable, Hashable {
+    public let slug: String
+    public let path: String
+
+    public init(slug: String, path: String) {
+        self.slug = slug
+        self.path = path
+    }
+}
+
+/// Identifiable validated HTTPS URL presented inside an isolated in-app `SFSafariViewController`.
+public struct PresentedExternalURL: Identifiable, Sendable, Equatable, Hashable {
+    public var id: String { url.absoluteString }
+    public let url: URL
+
+    public init(url: URL) {
+        self.url = url
+    }
+}
+
+private struct OutboxChatDraftPayload: Codable, Sendable {
+    let conversationID: String
+    let content: String
+
+    enum CodingKeys: String, CodingKey {
+        case conversationID = "conversation_id"
+        case content
+    }
+}
+
 /// Composition root router & lifecycle coordinator for `FDBAppShell`.
 @Observable
 @MainActor
 public final class FDBAppShellRouter {
     public var activeDeepLink: FDBDeepLink?
+    public var pendingDeepLink: FDBDeepLink?
     public var isRestoringSession: Bool = true
     public var activeServer: ServerProfile?
     public var isAddingServer: Bool = false
@@ -50,13 +87,32 @@ public final class FDBAppShellRouter {
     public var activeChatConversationID: String?
     public var deepLinkedApprovalID: String?
     public var deepLinkedSpaceSlug: String?
+    public var deepLinkedSpaceFile: DeepLinkedSpaceFileTarget?
+    public var spacesSearchFocusTrigger: Int = 0
     public var brandConfig: BrandConfig?
     public var themeMode: ThemeMode = .system
     public var orgMode: String?
     public var pendingApprovalsCount: Int = 0
+    public var allowedEntryOrigins: [String] = []
+    public var activeVersionSkew: VersionSkewState?
+    public var skewWarningDismissed: Bool = false
+    public var mustChangePasswordRequired: Bool = false
+    public var workspaceMeetingsAvailable: Bool = false
+    public var presentedExternalURL: PresentedExternalURL?
     public var pendingCrashReport: PendingCrashReport?
     public var isSendingCrashReport: Bool = false
     public var crashRecoveryError: HumanError?
+
+    private var snoozedCrashReportIDs: Set<String> = []
+    private var isSceneActive: Bool = true
+    private var isReplayingOutbox: Bool = false
+    private var pendingReplayPassRequested: Bool = false
+    private var lastAuthEventID: String?
+    private var authEventStreamServerID: String?
+    private var authEventsTask: Task<Void, Never>?
+    private var workspaceBootstrapTask: Task<Void, Never>?
+    private var pathMonitor: NWPathMonitor?
+    private var wasNetworkSatisfied: Bool = true
 
     public var isPersonalMode: Bool {
         orgMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "opc"
@@ -78,6 +134,13 @@ public final class FDBAppShellRouter {
         }
     }
 
+    public var isHardBlockedByVersionSkew: Bool {
+        if case .hardBlock = activeVersionSkew {
+            return true
+        }
+        return false
+    }
+
     public func updateOrgMode(_ mode: String?) {
         orgMode = mode
         if !shouldShowApprovalsTab && selectedTab == .approvals {
@@ -92,8 +155,23 @@ public final class FDBAppShellRouter {
         }
     }
 
-    public init(activeDeepLink: FDBDeepLink? = nil) {
+    public init(
+        activeDeepLink: FDBDeepLink? = nil,
+        themeStore: (any ThemePreferenceStoreProtocol)? = nil
+    ) {
         self.activeDeepLink = activeDeepLink
+        if let themeStore {
+            self.themeMode = themeStore.loadThemeModeSync()
+            self.brandConfig = themeStore.loadCachedBrandSync(for: nil)
+        }
+    }
+
+    /// Creates a Frame-1 Zero-FOUC router pre-populated with saved `ThemeMode` and cached `BrandConfig`.
+    public static func bootstrapped(
+        activeDeepLink: FDBDeepLink? = nil,
+        themeStore: any ThemePreferenceStoreProtocol = UserDefaultsThemePreferenceStore()
+    ) -> FDBAppShellRouter {
+        FDBAppShellRouter(activeDeepLink: activeDeepLink, themeStore: themeStore)
     }
 
     @discardableResult
@@ -106,21 +184,44 @@ public final class FDBAppShellRouter {
     }
 
     public func restoreSession(using container: AppContainer) async {
+        // Synchronously apply cached appearance before awaiting disk/Keychain I/O
+        themeMode = container.themePreferenceStore.loadThemeModeSync()
+        if brandConfig == nil {
+            brandConfig = container.themePreferenceStore.loadCachedBrandSync(for: nil)
+        }
         themeMode = await container.themePreferenceStore.loadThemeMode()
 
         let storedActive = try? await container.offlineCacheStore.getActiveServerProfile()
-        let firstStored = (try? await container.offlineCacheStore.listServerProfiles())?.first
-        let candidate = storedActive ?? firstStored
+        let allProfiles = (try? await container.offlineCacheStore.listServerProfiles()) ?? []
 
-        if let server = candidate {
-            await container.hydrateSPKIPins(for: server.id, baseURL: server.baseURL)
-            let creds = try? await container.credentialVault.readCredentials(for: server.id)
+        var orderedCandidates: [ServerProfile] = []
+        if let storedActive {
+            orderedCandidates.append(storedActive)
+        }
+        for profile in allProfiles where !orderedCandidates.contains(where: { $0.id == profile.id }) {
+            orderedCandidates.append(profile)
+        }
+
+        var restoredServer: ServerProfile?
+        for candidate in orderedCandidates {
+            await container.hydrateSPKIPins(for: candidate.id, baseURL: candidate.baseURL)
+            let creds = try? await container.credentialVault.readCredentials(for: candidate.id)
             if creds?.hasAuthSecret == true {
-                activeServer = server
-                brandConfig = try? await container.offlineCacheStore.readBrand(for: server.id)
-            } else {
-                activeServer = nil
-                brandConfig = nil
+                restoredServer = candidate
+                break
+            }
+        }
+
+        if let server = restoredServer {
+            if storedActive?.id != server.id {
+                try? await container.offlineCacheStore.setActiveServer(serverID: server.id)
+            }
+            activeServer = server
+            let cachedBrand = (try? await container.offlineCacheStore.readBrand(for: server.id))
+                ?? container.themePreferenceStore.loadCachedBrandSync(for: server.id)
+            brandConfig = cachedBrand
+            if let cachedBrand {
+                container.themePreferenceStore.saveCachedBrandSync(cachedBrand, for: server.id)
             }
         } else {
             activeServer = nil
@@ -128,14 +229,23 @@ public final class FDBAppShellRouter {
         }
 
         let pendingCrashes = await container.diagnosticsService.listPendingCrashes()
-        pendingCrashReport = pendingCrashes.first
+        pendingCrashReport = pendingCrashes.first { !snoozedCrashReportIDs.contains($0.id) }
         isRestoringSession = false
 
-        let diagnostics = container.diagnosticsService
-        let version = container.clientVersion
-        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
-        Task {
-            _ = await diagnostics.sendTelemetryIfDue(appVersion: version, osVersion: osVersion)
+        // P0-5 Privacy Gate: NEVER fire telemetry before user completes Onboarding & records consent.
+        if let server = activeServer {
+            startWorkspaceBackgroundMonitors(for: server, using: container)
+            let diagnostics = container.diagnosticsService
+            let version = container.clientVersion
+            let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+            Task {
+                let prefs = await diagnostics.loadPreferences()
+                guard prefs.telemetryEnabled else { return }
+                _ = await diagnostics.sendTelemetryIfDue(appVersion: version, osVersion: osVersion)
+            }
+            scheduleWorkspaceBootstrapAndReplay(for: server.id, using: container)
+        } else {
+            stopWorkspaceBackgroundMonitors()
         }
     }
 
@@ -145,21 +255,46 @@ public final class FDBAppShellRouter {
         crashRecoveryError = nil
         do {
             try await container.diagnosticsService.sendPendingCrash(id: report.id, userNote: userNote)
+            snoozedCrashReportIDs.remove(report.id)
             isSendingCrashReport = false
             let remaining = await container.diagnosticsService.listPendingCrashes()
-            pendingCrashReport = remaining.first
+            pendingCrashReport = remaining.first { !snoozedCrashReportIDs.contains($0.id) }
         } catch {
             isSendingCrashReport = false
             crashRecoveryError = HumanError.present(anyError: error)
         }
     }
 
+    /// Explicitly discards and deletes the pending crash report from disk (invoked ONLY by the「忽略」CTA).
     public func discardPendingCrash(using container: AppContainer) async {
         guard let report = pendingCrashReport else { return }
+        snoozedCrashReportIDs.remove(report.id)
         await container.diagnosticsService.discardPendingCrash(id: report.id)
         crashRecoveryError = nil
         let remaining = await container.diagnosticsService.listPendingCrashes()
-        pendingCrashReport = remaining.first
+        pendingCrashReport = remaining.first { !snoozedCrashReportIDs.contains($0.id) }
+    }
+
+    /// Snoozes the crash recovery sheet for the current app session when dismissed via swipe-down,
+    /// keeping the report safely on disk for future opt-in submission.
+    public func snoozePendingCrashSheet() {
+        guard let report = pendingCrashReport else { return }
+        snoozedCrashReportIDs.insert(report.id)
+        crashRecoveryError = nil
+        pendingCrashReport = nil
+    }
+
+    public func beginAddingServer(
+        onboardingViewModel: OnboardingViewModel? = nil,
+        using container: AppContainer? = nil
+    ) async {
+        if let current = activeServer, let container {
+            await container.abortActiveVoiceCapture(for: current.id, reason: "adding_server")
+        }
+        if let onboardingViewModel {
+            Self.resetOnboardingState(onboardingViewModel)
+        }
+        isAddingServer = true
     }
 
     public func handleAuthenticated(_ profile: ServerProfile) {
@@ -167,32 +302,79 @@ public final class FDBAppShellRouter {
         brandConfig = nil
         orgMode = nil
         pendingApprovalsCount = 0
+        allowedEntryOrigins = []
+        activeVersionSkew = nil
+        skewWarningDismissed = false
+        mustChangePasswordRequired = false
+        workspaceMeetingsAvailable = false
         isAddingServer = false
         activeChatConversationID = nil
         deepLinkedApprovalID = nil
         deepLinkedSpaceSlug = nil
+        deepLinkedSpaceFile = nil
         selectedTab = .hub
     }
 
+    public func completeAuthentication(
+        _ profile: ServerProfile,
+        previousServerID: String?,
+        onboardingViewModel: OnboardingViewModel,
+        using container: AppContainer
+    ) async {
+        if let previousServerID, previousServerID != profile.id {
+            await container.abortActiveVoiceCapture(for: previousServerID, reason: "authenticated_new_server")
+        }
+        Self.resetOnboardingState(onboardingViewModel)
+        handleAuthenticated(profile)
+        await container.hydrateSPKIPins(for: profile.id, baseURL: profile.baseURL)
+        brandConfig = (try? await container.offlineCacheStore.readBrand(for: profile.id))
+            ?? container.themePreferenceStore.loadCachedBrandSync(for: profile.id)
+        startWorkspaceBackgroundMonitors(for: profile, using: container)
+
+        if let queuedLink = pendingDeepLink {
+            pendingDeepLink = nil
+            await consumeDeepLink(queuedLink, onboardingViewModel: onboardingViewModel)
+        }
+
+        scheduleWorkspaceBootstrapAndReplay(for: profile.id, using: container)
+    }
+
     public func handleServerSwitched(_ server: ServerProfile, using container: AppContainer) async {
+        workspaceBootstrapTask?.cancel()
+        workspaceBootstrapTask = nil
         if let previous = activeServer, previous.id != server.id {
             await container.abortActiveVoiceCapture(for: previous.id, reason: "server_switched")
         }
         await container.hydrateSPKIPins(for: server.id, baseURL: server.baseURL)
-        brandConfig = try? await container.offlineCacheStore.readBrand(for: server.id)
+        let cachedBrand = (try? await container.offlineCacheStore.readBrand(for: server.id))
+            ?? container.themePreferenceStore.loadCachedBrandSync(for: server.id)
+        brandConfig = cachedBrand
+        if let cachedBrand {
+            container.themePreferenceStore.saveCachedBrandSync(cachedBrand, for: server.id)
+        }
         orgMode = nil
         pendingApprovalsCount = 0
+        allowedEntryOrigins = []
+        activeVersionSkew = nil
+        skewWarningDismissed = false
+        mustChangePasswordRequired = false
+        workspaceMeetingsAvailable = false
         activeChatConversationID = nil
         deepLinkedApprovalID = nil
         deepLinkedSpaceSlug = nil
+        deepLinkedSpaceFile = nil
         activeServer = server
         selectedTab = .hub
+        startWorkspaceBackgroundMonitors(for: server, using: container)
+        scheduleWorkspaceBootstrapAndReplay(for: server.id, using: container)
     }
 
     /// Clears revoked auth secrets (preserving SPKI pins if present) BEFORE selecting any
     /// remaining valid server or falling back cleanly to Onboarding.
     public func handleSessionExpired(using container: AppContainer) async {
         guard let endedServer = activeServer else { return }
+        workspaceBootstrapTask?.cancel()
+        workspaceBootstrapTask = nil
 
         await container.abortAndPurgeVoiceCapture(for: endedServer.id, reason: "session_expired")
 
@@ -216,11 +398,19 @@ public final class FDBAppShellRouter {
         await transitionAfterServerEnded(endedServer, clearInMemorySPKIPins: false, using: container)
     }
 
-    /// Full user-initiated logout: evicts in-memory SPKI pins for the logged-out server and
-    /// transitions to any remaining authenticated workspace or Onboarding.
+    /// Full user-initiated logout: clears stored auth secrets, SQLite cache & ServerProfile
+    /// (idempotent when invoked after `SettingsViewModel.logout()`, and self-sufficient when
+    /// invoked directly from `VersionHardBlockView`), evicts SPKI pins for the logged-out server,
+    /// and transitions to any remaining authenticated workspace or Onboarding.
     public func handleLoggedOut(using container: AppContainer) async {
         guard let endedServer = activeServer else { return }
+        workspaceBootstrapTask?.cancel()
+        workspaceBootstrapTask = nil
         await container.abortAndPurgeVoiceCapture(for: endedServer.id, reason: "logout")
+        container.themePreferenceStore.saveCachedBrandSync(nil, for: endedServer.id)
+        try? await container.credentialVault.clearServer(endedServer.id)
+        try? await container.offlineCacheStore.clearServerCache(serverID: endedServer.id)
+        try? await container.offlineCacheStore.removeServerProfile(serverID: endedServer.id)
         await transitionAfterServerEnded(endedServer, clearInMemorySPKIPins: true, using: container)
     }
 
@@ -246,62 +436,272 @@ public final class FDBAppShellRouter {
             }
 
         case .hub:
-            guard activeServer != nil else { return }
+            guard activeServer != nil else {
+                pendingDeepLink = link
+                return
+            }
             isAddingServer = false
             activeChatConversationID = nil
             deepLinkedApprovalID = nil
             deepLinkedSpaceSlug = nil
+            deepLinkedSpaceFile = nil
             selectedTab = .hub
 
         case let .chat(conversationID):
-            guard activeServer != nil else { return }
+            guard activeServer != nil else {
+                pendingDeepLink = link
+                return
+            }
             isAddingServer = false
-            activeChatConversationID = conversationID ?? "default"
+            if let validConvID = Self.nonBlank(conversationID) {
+                activeChatConversationID = validConvID
+            } else {
+                // Bare `fdb://chat` has no conversation ID; open Hub conversation list rather than a 404 "default" ID.
+                activeChatConversationID = nil
+                selectedTab = .hub
+            }
 
         case .approvals:
-            guard activeServer != nil else { return }
+            guard activeServer != nil else {
+                pendingDeepLink = link
+                return
+            }
             isAddingServer = false
             activeChatConversationID = nil
             deepLinkedApprovalID = nil
             selectedTab = .approvals
 
         case let .approvalDetail(approvalID):
-            guard activeServer != nil else { return }
+            guard activeServer != nil else {
+                pendingDeepLink = link
+                return
+            }
             isAddingServer = false
             activeChatConversationID = nil
             deepLinkedApprovalID = approvalID
+            if !shouldShowApprovalsTab {
+                pendingApprovalsCount = max(1, pendingApprovalsCount)
+            }
             selectedTab = .approvals
 
         case .spaces:
-            guard activeServer != nil else { return }
+            guard activeServer != nil else {
+                pendingDeepLink = link
+                return
+            }
             isAddingServer = false
             activeChatConversationID = nil
             deepLinkedSpaceSlug = nil
+            deepLinkedSpaceFile = nil
             selectedTab = .spaces
 
         case let .spaceDetail(slug):
-            guard activeServer != nil else { return }
+            guard activeServer != nil else {
+                pendingDeepLink = link
+                return
+            }
             isAddingServer = false
             activeChatConversationID = nil
+            deepLinkedSpaceFile = nil
+            deepLinkedSpaceSlug = slug
+            selectedTab = .spaces
+
+        case let .spaceFile(slug, path):
+            guard activeServer != nil else {
+                pendingDeepLink = link
+                return
+            }
+            isAddingServer = false
+            activeChatConversationID = nil
+            deepLinkedSpaceSlug = slug
+            deepLinkedSpaceFile = DeepLinkedSpaceFileTarget(slug: slug, path: path)
+            selectedTab = .spaces
+
+        case let .spaceKB(slug, path):
+            guard activeServer != nil else {
+                pendingDeepLink = link
+                return
+            }
+            isAddingServer = false
+            activeChatConversationID = nil
+            deepLinkedSpaceSlug = slug
+            if let cleanPath = Self.nonBlank(path), Self.looksLikePreviewableFilePath(cleanPath) {
+                deepLinkedSpaceFile = DeepLinkedSpaceFileTarget(slug: slug, path: cleanPath)
+            } else {
+                deepLinkedSpaceFile = nil
+            }
+            selectedTab = .spaces
+
+        case let .spaceTable(slug, _), let .spaceOntology(slug, _):
+            guard activeServer != nil else {
+                pendingDeepLink = link
+                return
+            }
+            isAddingServer = false
+            activeChatConversationID = nil
+            deepLinkedSpaceFile = nil
             deepLinkedSpaceSlug = slug
             selectedTab = .spaces
 
         case .settings:
-            guard activeServer != nil else { return }
+            guard activeServer != nil else {
+                pendingDeepLink = link
+                return
+            }
             isAddingServer = false
             activeChatConversationID = nil
             selectedTab = .settings
         }
     }
 
-    public func handleScenePhase(isActive: Bool, using container: AppContainer) async {
-        await container.sseLifecycleController.setForeground(isActive)
+    public func clearDeepLinkedSpaceSelection() {
+        deepLinkedSpaceSlug = nil
+        deepLinkedSpaceFile = nil
     }
 
-    /// Strictly sanitizes external URLs from `ui-manifest` / Tone IR callbacks before handing
-    /// them to SwiftUI `openURL`. Rejects protocol-relative `//`, userinfo `@`, backslashes,
-    /// control characters, path traversal (`..` raw or percent-encoded), and non-HTTPS schemes.
-    public static func resolveExternalURL(serverBaseURL: String, candidate: String) -> URL? {
+    public func focusSpacesSearch() {
+        activeChatConversationID = nil
+        selectedTab = .spaces
+        spacesSearchFocusTrigger &+= 1
+    }
+
+    public func handleScenePhase(isActive: Bool, using container: AppContainer) async {
+        isSceneActive = isActive
+        await container.sseLifecycleController.setForeground(isActive)
+        if isActive {
+            if let server = activeServer {
+                startWorkspaceBackgroundMonitors(for: server, using: container)
+                await replayPendingOutboxAndVoiceUploads(using: container)
+            }
+        } else {
+            stopAuthEventStream()
+        }
+    }
+
+    /// Refreshes `/api/v1/capabilities` (version skew & API major version gate) and
+    /// `/api/v1/shell/bootstrap` (`mustChangePassword`, `allowedEntryOrigins`, `workspace-meetings`, `BrandConfig`).
+    public func refreshWorkspaceControlPlane(using container: AppContainer) async {
+        guard let server = activeServer else { return }
+        let targetServerID = server.id
+        let endpoint = ServerEndpoint(serverID: server.id, baseURL: server.baseURL)
+
+        if let capsResp = try? await container.apiClient.fetchCapabilities(baseURL: server.baseURL, ifNoneMatch: nil),
+           let caps = capsResp.value,
+           activeServer?.id == targetServerID {
+            activeVersionSkew = VersionSkewEvaluator.evaluate(
+                clientVersion: container.clientVersion,
+                capabilities: caps
+            )
+        }
+
+        do {
+            let bootResp = try await container.apiClient.fetchShellBootstrap(endpoint: endpoint, ifNoneMatch: nil)
+            guard activeServer?.id == targetServerID, let bootstrap = bootResp.value else { return }
+            brandConfig = bootstrap.brand
+            container.themePreferenceStore.saveCachedBrandSync(bootstrap.brand, for: server.id)
+            try? await container.offlineCacheStore.cacheBrand(bootstrap.brand, etag: bootResp.etag, for: server.id)
+            updateOrgMode(bootstrap.me?.org?.mode ?? bootstrap.setup.mode)
+            updatePendingApprovalsCount(bootstrap.pendingApprovalsCount)
+            mustChangePasswordRequired = (bootstrap.me?.mustChangePassword == true)
+            allowedEntryOrigins = bootstrap.uiManifest.allowedEntryOrigins
+            workspaceMeetingsAvailable = bootstrap.uiManifest.isWorkspaceMeetingsAvailable(
+                additionalCapabilities: bootstrap.capabilities
+            )
+        } catch {
+            let presented = HumanError.present(anyError: error)
+            if presented.recoveryAction == .signInAgain, activeServer?.id == targetServerID {
+                await handleSessionExpired(using: container)
+            }
+        }
+    }
+
+    /// Replays queued low-risk SQLite `OutboxMutation` drafts and flushes pending per-server
+    /// offline voice capture segments whenever connectivity or foreground state is restored.
+    public func replayPendingOutboxAndVoiceUploads(using container: AppContainer) async {
+        guard activeServer != nil else { return }
+        if isReplayingOutbox {
+            pendingReplayPassRequested = true
+            while isReplayingOutbox {
+                await Task.yield()
+            }
+            return
+        }
+        isReplayingOutbox = true
+        defer {
+            isReplayingOutbox = false
+            pendingReplayPassRequested = false
+        }
+
+        repeat {
+            pendingReplayPassRequested = false
+            await performSingleOutboxAndVoiceReplayPass(using: container)
+        } while pendingReplayPassRequested && activeServer != nil
+    }
+
+    private func performSingleOutboxAndVoiceReplayPass(using container: AppContainer) async {
+        guard let server = activeServer else { return }
+        let targetServerID = server.id
+        let endpoint = ServerEndpoint(serverID: server.id, baseURL: server.baseURL)
+
+        let pendingMutations = (try? await container.offlineCacheStore.listPendingOutboxMutations(for: targetServerID)) ?? []
+        for mutation in pendingMutations {
+            guard activeServer?.id == targetServerID else { return }
+            do {
+                switch mutation.mutationType {
+                case .chatMessageDraft:
+                    guard let payloadData = mutation.payloadJSON.data(using: .utf8),
+                          let draft = try? JSONDecoder().decode(OutboxChatDraftPayload.self, from: payloadData),
+                          !draft.conversationID.isEmpty,
+                          !draft.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        try? await container.offlineCacheStore.removeOutboxMutation(idempotencyKey: mutation.idempotencyKey)
+                        continue
+                    }
+                    _ = try await container.apiClient.sendMessage(
+                        endpoint: endpoint,
+                        conversationID: draft.conversationID,
+                        request: SendMessageRequest(content: draft.content)
+                    )
+                    try? await container.offlineCacheStore.removeOutboxMutation(idempotencyKey: mutation.idempotencyKey)
+
+                case .meetingAudioChunk:
+                    let engine = container.voiceCaptureEngine(for: targetServerID)
+                    let summary = try await engine.flushPendingUploads(endpoint: endpoint)
+                    if summary.remainingCount == 0 {
+                        try? await container.offlineCacheStore.removeOutboxMutation(idempotencyKey: mutation.idempotencyKey)
+                    }
+
+                case .noteDraft, .commentDraft:
+                    // Retained in SQLite outbox until dedicated mutation endpoints acknowledge delivery.
+                    continue
+                }
+            } catch {
+                let presented = HumanError.present(anyError: error)
+                if presented.recoveryAction == .signInAgain {
+                    await handleSessionExpired(using: container)
+                    return
+                }
+                try? await container.offlineCacheStore.recordOutboxFailure(
+                    idempotencyKey: mutation.idempotencyKey,
+                    lastError: presented.diagnostic
+                )
+            }
+        }
+
+        if activeServer?.id == targetServerID {
+            let voiceEngine = container.voiceCaptureEngine(for: targetServerID)
+            _ = try? await voiceEngine.flushPendingUploads(endpoint: endpoint)
+        }
+    }
+
+    /// Strictly sanitizes external URLs from `ui-manifest` / Tone IR callbacks against
+    /// `serverBaseURL` and `UIManifest.allowedEntryOrigins` (`P0-1`).
+    /// Never self-allowlists an arbitrary candidate origin; rejects protocol-relative `//`,
+    /// userinfo `@`, backslashes, control characters, path traversal, and non-HTTPS schemes.
+    public static func resolveExternalURL(
+        serverBaseURL: String,
+        candidate: String,
+        allowedEntryOrigins: [String] = []
+    ) -> URL? {
         let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 4096 else { return nil }
         guard !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
@@ -331,32 +731,194 @@ public final class FDBAppShellRouter {
               comps.scheme?.lowercased() == "https",
               comps.user == nil,
               comps.password == nil,
-              let host = comps.host?.lowercased(),
-              !host.isEmpty else {
+              let rawHost = comps.host,
+              !rawHost.isEmpty else {
             return nil
         }
         if let port = comps.port, !(1...65_535).contains(port) {
             return nil
         }
-        let origin: String
-        if let port = comps.port, port != 443 {
-            origin = "https://\(host):\(port)"
-        } else {
-            origin = "https://\(host)"
+
+        // Build strict trusted HTTPS origin set from serverBaseURL + explicit ui-manifest allowed_entry_origins.
+        var trustedOrigins: [String] = []
+        if let normalizedServerOrigin = FDBDeepLinkParser.normalizePairOrigin(serverBaseURL),
+           normalizedServerOrigin.lowercased().hasPrefix("https://") {
+            trustedOrigins.append(normalizedServerOrigin)
         }
-        guard case let .valid(normalized) = SlotDegrader.validateUIEntryURL(trimmed, allowedEntryOrigins: [origin]) else {
+        for rawAllowed in allowedEntryOrigins {
+            if let normalizedAllowed = FDBDeepLinkParser.normalizePairOrigin(rawAllowed),
+               normalizedAllowed.lowercased().hasPrefix("https://"),
+               !trustedOrigins.contains(normalizedAllowed) {
+                trustedOrigins.append(normalizedAllowed)
+            }
+        }
+        guard !trustedOrigins.isEmpty else {
+            return nil
+        }
+
+        guard case let .valid(normalized) = SlotDegrader.validateUIEntryURL(
+            trimmed,
+            allowedEntryOrigins: trustedOrigins
+        ) else {
             return nil
         }
         return URL(string: normalized)
     }
 
-    // MARK: - Private Helpers
+    public static func resetOnboardingState(_ viewModel: OnboardingViewModel) {
+        viewModel.passwordInput = ""
+        viewModel.pairCodeInput = ""
+        viewModel.isPresentingQRScanner = false
+        viewModel.qrScannerError = nil
+        viewModel.pairConfirmation = nil
+        viewModel.untrustedCertificate = nil
+        viewModel.authenticatedProfile = nil
+        viewModel.error = nil
+    }
+
+    // MARK: - Private Control-Plane Monitors & Helpers
+
+    private func startWorkspaceBackgroundMonitors(for server: ServerProfile, using container: AppContainer) {
+        if isSceneActive {
+            startAuthEventStream(for: server, using: container)
+        }
+        startNetworkMonitorIfNeeded(using: container)
+    }
+
+    private func stopWorkspaceBackgroundMonitors() {
+        workspaceBootstrapTask?.cancel()
+        workspaceBootstrapTask = nil
+        stopAuthEventStream()
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
+    private func scheduleWorkspaceBootstrapAndReplay(for serverID: String, using container: AppContainer) {
+        workspaceBootstrapTask?.cancel()
+        workspaceBootstrapTask = Task { [weak self] in
+            guard let self, !Task.isCancelled, self.activeServer?.id == serverID else { return }
+            await self.refreshWorkspaceControlPlane(using: container)
+            guard !Task.isCancelled, self.activeServer?.id == serverID else { return }
+            await self.replayPendingOutboxAndVoiceUploads(using: container)
+        }
+    }
+
+    private func startAuthEventStream(for server: ServerProfile, using container: AppContainer) {
+        if authEventStreamServerID == server.id, authEventsTask != nil {
+            return
+        }
+        stopAuthEventStream()
+        authEventStreamServerID = server.id
+        lastAuthEventID = nil
+        let endpoint = ServerEndpoint(serverID: server.id, baseURL: server.baseURL)
+        let targetServerID = server.id
+
+        authEventsTask = Task { [weak self] in
+            var backoffMs: UInt64 = 1_000
+            while !Task.isCancelled {
+                guard let self, self.isSceneActive, self.activeServer?.id == targetServerID else {
+                    break
+                }
+                let resumeID = self.lastAuthEventID
+                do {
+                    let stream = container.sseClient.streamAuthEvents(endpoint: endpoint, lastEventID: resumeID)
+                    for try await frame in stream {
+                        if Task.isCancelled { break }
+                        if let eventID = frame.id, !eventID.isEmpty {
+                            self.lastAuthEventID = eventID
+                        }
+                        backoffMs = 1_000
+                        if Self.isSessionRevocationAuthEvent(frame) {
+                            await self.handleSessionExpired(using: container)
+                            return
+                        }
+                    }
+                } catch {
+                    if Task.isCancelled { break }
+                    let presented = HumanError.present(anyError: error)
+                    if presented.recoveryAction == .signInAgain, self.activeServer?.id == targetServerID {
+                        await self.handleSessionExpired(using: container)
+                        return
+                    }
+                }
+                if Task.isCancelled { break }
+                try? await Task.sleep(for: .milliseconds(backoffMs))
+                backoffMs = min(30_000, backoffMs * 2)
+            }
+        }
+    }
+
+    private func stopAuthEventStream() {
+        authEventsTask?.cancel()
+        authEventsTask = nil
+        authEventStreamServerID = nil
+    }
+
+    private func startNetworkMonitorIfNeeded(using container: AppContainer) {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let isSatisfied = (path.status == .satisfied)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let transitionedOnline = !self.wasNetworkSatisfied && isSatisfied
+                self.wasNetworkSatisfied = isSatisfied
+                if transitionedOnline, self.activeServer != nil {
+                    await self.replayPendingOutboxAndVoiceUploads(using: container)
+                }
+            }
+        }
+        let queue = DispatchQueue(label: "com.fdbase.mobile.shell.path-monitor")
+        monitor.start(queue: queue)
+        pathMonitor = monitor
+    }
+
+    private static func isSessionRevocationAuthEvent(_ frame: SSEFrame) -> Bool {
+        let revocationTokens: Set<String> = [
+            "session_revoked",
+            "auth_revoked",
+            "token_revoked",
+            "session_expired",
+            "user_disabled",
+            "kill_switch",
+            "force_logout",
+        ]
+        let rawEvent = frame.event.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if revocationTokens.contains(rawEvent) {
+            return true
+        }
+        let trimmedData = frame.data.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedData.isEmpty,
+           let jsonData = trimmedData.data(using: .utf8),
+           let payload = try? JSONDecoder().decode([String: AnyJSONValue].self, from: jsonData) {
+            for field in ["type", "event", "action", "reason"] {
+                if let val = payload[field]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   revocationTokens.contains(val) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func looksLikePreviewableFilePath(_ path: String) -> Bool {
+        guard let lastComponent = path.split(separator: "/").last else { return false }
+        return lastComponent.contains(".")
+    }
+
+    private static func nonBlank(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
 
     private func transitionAfterServerEnded(
         _ endedServer: ServerProfile,
         clearInMemorySPKIPins: Bool,
         using container: AppContainer
     ) async {
+        stopAuthEventStream()
         if clearInMemorySPKIPins {
             await container.evictSPKIPins(for: endedServer.id)
         }
@@ -364,6 +926,7 @@ public final class FDBAppShellRouter {
         let profiles = (try? await container.offlineCacheStore.listServerProfiles()) ?? []
         var nextServer: ServerProfile?
         for candidate in profiles where candidate.id != endedServer.id {
+            await container.hydrateSPKIPins(for: candidate.id, baseURL: candidate.baseURL)
             let creds = try? await container.credentialVault.readCredentials(for: candidate.id)
             if creds?.hasAuthSecret == true {
                 nextServer = candidate
@@ -371,64 +934,52 @@ public final class FDBAppShellRouter {
             }
         }
 
-        if let nextServer {
-            try? await container.offlineCacheStore.setActiveServer(serverID: nextServer.id)
-            await container.hydrateSPKIPins(for: nextServer.id, baseURL: nextServer.baseURL)
-            brandConfig = try? await container.offlineCacheStore.readBrand(for: nextServer.id)
-            activeServer = nextServer
-        } else {
-            brandConfig = nil
-            activeServer = nil
-        }
-
         orgMode = nil
         pendingApprovalsCount = 0
+        allowedEntryOrigins = []
+        activeVersionSkew = nil
+        skewWarningDismissed = false
+        mustChangePasswordRequired = false
+        workspaceMeetingsAvailable = false
         isAddingServer = false
         activeChatConversationID = nil
         deepLinkedApprovalID = nil
         deepLinkedSpaceSlug = nil
+        deepLinkedSpaceFile = nil
         selectedTab = .hub
+
+        if let nextServer {
+            try? await container.offlineCacheStore.setActiveServer(serverID: nextServer.id)
+            brandConfig = (try? await container.offlineCacheStore.readBrand(for: nextServer.id))
+                ?? container.themePreferenceStore.loadCachedBrandSync(for: nextServer.id)
+            activeServer = nextServer
+            startWorkspaceBackgroundMonitors(for: nextServer, using: container)
+            scheduleWorkspaceBootstrapAndReplay(for: nextServer.id, using: container)
+        } else {
+            brandConfig = nil
+            activeServer = nil
+            stopWorkspaceBackgroundMonitors()
+        }
     }
 }
 
 /// Top-level SwiftUI root hosted by `App/FDBaseApp.swift`.
-/// System `.onOpenURL` is handled once by `FDBaseApp` to avoid duplicate deep-link dispatch.
+/// System `.onOpenURL` is handled once per window scene to avoid duplicate deep-link dispatch.
 public struct FDBAppRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
 
     private let router: FDBAppShellRouter
-    @State private var container: AppContainer
-    @State private var onboardingViewModel: OnboardingViewModel
+    private let injectedContainer: AppContainer?
+    @State private var onboardingViewModel: OnboardingViewModel?
 
     public init(router: FDBAppShellRouter, container: AppContainer? = nil) {
-        let resolvedContainer = container ?? AppContainer.live()
         self.router = router
-        self._container = State(initialValue: resolvedContainer)
-        self._onboardingViewModel = State(
-            initialValue: OnboardingViewModel(
-                apiClient: resolvedContainer.apiClient,
-                credentialVault: resolvedContainer.credentialVault,
-                offlineCacheStore: resolvedContainer.offlineCacheStore,
-                oidcLauncher: resolvedContainer.oidcAuthenticator,
-                spkiPinRegistrar: resolvedContainer.spkiPinningDelegate,
-                diagnosticsService: resolvedContainer.diagnosticsService,
-                pairURIValidator: { rawURI, allowLoopback in
-                    switch PairCodeURIValidator.validate(rawURI, allowDebugLoopbackHTTP: allowLoopback) {
-                    case let .valid(parsed):
-                        return .valid(origin: parsed.origin, code: parsed.code, spkiPin: parsed.spkiPin)
-                    case let .invalid(reason):
-                        return .invalid(reason: reason.rawValue)
-                    }
-                },
-                clientVersion: resolvedContainer.clientVersion,
-                allowLoopbackHTTP: resolvedContainer.allowLoopbackHTTP,
-                deviceName: resolvedContainer.deviceName,
-                onAuthenticated: { profile in
-                    router.handleAuthenticated(profile)
-                }
-            )
-        )
+        self.injectedContainer = container
+    }
+
+    private var activeContainer: AppContainer {
+        injectedContainer ?? AppContainer.sharedLive
     }
 
     public var body: some View {
@@ -438,20 +989,24 @@ public struct FDBAppRootView: View {
             .toneTheme(toneTheme)
             .preferredColorScheme(preferredColorScheme(for: router.themeMode))
             .task {
+                let container = activeContainer
+                let vm = ensureOnboardingViewModel(using: container)
                 await router.restoreSession(using: container)
                 if let pending = router.activeDeepLink {
                     router.activeDeepLink = nil
-                    await router.consumeDeepLink(pending, onboardingViewModel: onboardingViewModel)
+                    await router.consumeDeepLink(pending, onboardingViewModel: vm)
                 }
             }
             .onChange(of: router.activeDeepLink) { _, nextLink in
                 guard !router.isRestoringSession, let nextLink else { return }
                 router.activeDeepLink = nil
+                let vm = ensureOnboardingViewModel(using: activeContainer)
                 Task {
-                    await router.consumeDeepLink(nextLink, onboardingViewModel: onboardingViewModel)
+                    await router.consumeDeepLink(nextLink, onboardingViewModel: vm)
                 }
             }
             .onChange(of: scenePhase) { _, newPhase in
+                let container = activeContainer
                 Task {
                     await router.handleScenePhase(isActive: newPhase == .active, using: container)
                 }
@@ -461,11 +1016,12 @@ public struct FDBAppRootView: View {
                     get: { router.pendingCrashReport },
                     set: { next in
                         if next == nil {
-                            Task { await router.discardPendingCrash(using: container) }
+                            router.snoozePendingCrashSheet()
                         }
                     }
                 )
             ) { report in
+                let container = activeContainer
                 CrashRecoverySheet(
                     report: report,
                     isSending: router.isSendingCrashReport,
@@ -477,19 +1033,32 @@ public struct FDBAppRootView: View {
                         Task { await router.discardPendingCrash(using: container) }
                     }
                 )
+                .id(report.id)
                 .presentationDetents([.medium, .large])
+            }
+            .sheet(
+                item: Binding(
+                    get: { router.presentedExternalURL },
+                    set: { router.presentedExternalURL = $0 }
+                )
+            ) { item in
+                ExternalWebContainerView(url: item.url)
+                    .ignoresSafeArea()
             }
     }
 
     @ViewBuilder
     private var rootContent: some View {
+        let container = activeContainer
         if router.isRestoringSession {
             RestoringCanvasView()
         } else if router.activeServer == nil || router.isAddingServer {
+            let vm = ensureOnboardingViewModel(using: container)
             OnboardingRootView(
-                viewModel: onboardingViewModel,
+                viewModel: vm,
                 canNavigateBack: router.isAddingServer && router.activeServer != nil,
                 onNavigateBack: {
+                    FDBAppShellRouter.resetOnboardingState(vm)
                     router.isAddingServer = false
                 }
             )
@@ -498,21 +1067,88 @@ public struct FDBAppRootView: View {
                 server: server,
                 router: router,
                 container: container,
+                onRequestAddServer: {
+                    let vm = ensureOnboardingViewModel(using: container)
+                    Task {
+                        await router.beginAddingServer(onboardingViewModel: vm, using: container)
+                    }
+                },
                 onOpenDeepLinkURI: { uri in
                     if let parsed = FDBDeepLinkParser.parse(uri) {
+                        let vm = ensureOnboardingViewModel(using: container)
                         Task {
-                            await router.consumeDeepLink(parsed, onboardingViewModel: onboardingViewModel)
+                            await router.consumeDeepLink(parsed, onboardingViewModel: vm)
                         }
                     }
                 },
                 onOpenExternalCandidate: { candidate in
-                    if let resolved = FDBAppShellRouter.resolveExternalURL(serverBaseURL: server.baseURL, candidate: candidate) {
-                        openURL(resolved)
-                    }
+                    openValidatedExternalCandidate(candidate, serverBaseURL: server.baseURL)
                 }
             )
             .id(server.id)
         }
+    }
+
+    private func ensureOnboardingViewModel(using container: AppContainer) -> OnboardingViewModel {
+        if let existing = onboardingViewModel {
+            return existing
+        }
+        let routerRef = router
+        let created = OnboardingViewModel(
+            apiClient: container.apiClient,
+            credentialVault: container.credentialVault,
+            offlineCacheStore: container.offlineCacheStore,
+            oidcLauncher: container.oidcAuthenticator,
+            spkiPinRegistrar: container.spkiPinningDelegate,
+            diagnosticsService: container.diagnosticsService,
+            pairURIValidator: { rawURI, allowLoopback in
+                switch PairCodeURIValidator.validate(rawURI, allowDebugLoopbackHTTP: allowLoopback) {
+                case let .valid(parsed):
+                    return .valid(origin: parsed.origin, code: parsed.code, spkiPin: parsed.spkiPin)
+                case let .invalid(reason):
+                    return .invalid(reason: reason.rawValue)
+                }
+            },
+            clientVersion: container.clientVersion,
+            allowLoopbackHTTP: container.allowLoopbackHTTP,
+            deviceName: container.deviceName,
+            onAuthenticated: { [weak routerRef] profile in
+                guard let routerRef else { return }
+                let previousID = routerRef.activeServer?.id
+                routerRef.handleAuthenticated(profile)
+                Task { @MainActor in
+                    if let vm = self.onboardingViewModel {
+                        await routerRef.completeAuthentication(
+                            profile,
+                            previousServerID: previousID,
+                            onboardingViewModel: vm,
+                            using: container
+                        )
+                    }
+                }
+            }
+        )
+        Task { @MainActor in
+            if self.onboardingViewModel == nil {
+                self.onboardingViewModel = created
+            }
+        }
+        return created
+    }
+
+    private func openValidatedExternalCandidate(_ candidate: String, serverBaseURL: String) {
+        guard let resolved = FDBAppShellRouter.resolveExternalURL(
+            serverBaseURL: serverBaseURL,
+            candidate: candidate,
+            allowedEntryOrigins: router.allowedEntryOrigins
+        ) else {
+            return
+        }
+        #if canImport(SafariServices) && os(iOS)
+        router.presentedExternalURL = PresentedExternalURL(url: resolved)
+        #else
+        openURL(resolved)
+        #endif
     }
 
     private func preferredColorScheme(for mode: ThemeMode) -> ColorScheme? {
@@ -534,161 +1170,314 @@ private struct RestoringCanvasView: View {
     }
 }
 
-private struct AuthenticatedShellView: View {
-    @Environment(\.toneTheme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
+#if canImport(SafariServices) && os(iOS)
+private struct ExternalWebContainerView: UIViewControllerRepresentable {
+    let url: URL
 
-    let server: ServerProfile
-    @Bindable var router: FDBAppShellRouter
-    let container: AppContainer
-    let onOpenDeepLinkURI: @MainActor (String) -> Void
-    let onOpenExternalCandidate: @MainActor (String) -> Void
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let config = SFSafariViewController.Configuration()
+        config.entersReaderIfAvailable = false
+        config.barCollapsingEnabled = true
+        let controller = SFSafariViewController(url: url, configuration: config)
+        controller.dismissButtonStyle = .close
+        return controller
+    }
 
-    @State private var hubViewModel: HubViewModel
-    @State private var approvalsViewModel: ApprovalsViewModel
-    @State private var spacesViewModel: SpacesViewModel
-    @State private var settingsViewModel: SettingsViewModel
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
+}
+#else
+private struct ExternalWebContainerView: View {
+    let url: URL
+    var body: some View {
+        Text(url.absoluteString)
+    }
+}
+#endif
+
+/// Per-server tab ViewModel holder created once per `server.id` so SwiftUI `View.init`
+/// re-evaluations never allocate or reset any of the 4 feature ViewModels.
+@MainActor
+private final class WorkspaceTabCoordinator {
+    let serverID: String
+    let hubViewModel: HubViewModel
+    let approvalsViewModel: ApprovalsViewModel
+    let spacesViewModel: SpacesViewModel
+    let settingsViewModel: SettingsViewModel
+    let voiceController: VoiceCaptureShellController
 
     init(
         server: ServerProfile,
         router: FDBAppShellRouter,
         container: AppContainer,
+        onRequestAddServer: @escaping @MainActor () -> Void,
         onOpenDeepLinkURI: @escaping @MainActor (String) -> Void,
         onOpenExternalCandidate: @escaping @MainActor (String) -> Void
     ) {
-        self.server = server
-        self.router = router
-        self.container = container
-        self.onOpenDeepLinkURI = onOpenDeepLinkURI
-        self.onOpenExternalCandidate = onOpenExternalCandidate
-
+        self.serverID = server.id
         let endpoint = ServerEndpoint(serverID: server.id, baseURL: server.baseURL)
         let sessionExpiredHandler: @MainActor () -> Void = {
             Task { await router.handleSessionExpired(using: container) }
         }
 
-        self._hubViewModel = State(
-            initialValue: HubViewModel(
-                endpoint: endpoint,
-                apiClient: container.apiClient,
-                offlineCacheStore: container.offlineCacheStore,
-                fallbackWorkspaceName: server.name,
-                onOpenConversation: { convID in
-                    router.activeChatConversationID = convID
-                },
-                onOpenApprovals: {
-                    router.selectedTab = .approvals
-                },
-                onOpenSpace: { slug in
-                    router.deepLinkedSpaceSlug = slug
-                    router.selectedTab = .spaces
-                },
-                onOpenDeepLink: onOpenDeepLinkURI,
-                onOpenExternalURL: onOpenExternalCandidate,
-                onBrandUpdated: { brand in
-                    router.brandConfig = brand
-                },
-                onPendingApprovalsCountChanged: { count in
-                    router.updatePendingApprovalsCount(count)
-                },
-                onSessionExpired: sessionExpiredHandler,
-                onOrgModeChanged: { mode in
-                    router.updateOrgMode(mode)
-                }
-            )
+        self.hubViewModel = HubViewModel(
+            endpoint: endpoint,
+            apiClient: container.apiClient,
+            offlineCacheStore: container.offlineCacheStore,
+            fallbackWorkspaceName: server.name,
+            onOpenConversation: { convID in
+                router.activeChatConversationID = convID
+            },
+            onOpenApprovals: {
+                router.selectedTab = .approvals
+            },
+            onOpenSpace: { slug in
+                router.deepLinkedSpaceFile = nil
+                router.deepLinkedSpaceSlug = slug
+                router.selectedTab = .spaces
+            },
+            onOpenDeepLink: onOpenDeepLinkURI,
+            onOpenExternalURL: onOpenExternalCandidate,
+            onBrandUpdated: { brand in
+                router.brandConfig = brand
+                container.themePreferenceStore.saveCachedBrandSync(brand, for: server.id)
+            },
+            onPendingApprovalsCountChanged: { count in
+                router.updatePendingApprovalsCount(count)
+            },
+            onSessionExpired: sessionExpiredHandler,
+            onOrgModeChanged: { mode in
+                router.updateOrgMode(mode)
+            }
         )
 
-        self._approvalsViewModel = State(
-            initialValue: ApprovalsViewModel(
-                endpoint: endpoint,
-                apiClient: container.apiClient,
-                offlineCacheStore: container.offlineCacheStore,
-                biometricAuth: container.biometricAuth,
-                onPendingCountChanged: { count in
-                    router.updatePendingApprovalsCount(count)
-                },
-                onSessionExpired: sessionExpiredHandler
-            )
+        self.approvalsViewModel = ApprovalsViewModel(
+            endpoint: endpoint,
+            apiClient: container.apiClient,
+            offlineCacheStore: container.offlineCacheStore,
+            biometricAuth: container.biometricAuth,
+            onPendingCountChanged: { count in
+                router.updatePendingApprovalsCount(count)
+            },
+            onSessionExpired: sessionExpiredHandler
         )
 
-        self._spacesViewModel = State(
-            initialValue: SpacesViewModel(
-                endpoint: endpoint,
-                apiClient: container.apiClient,
-                offlineCacheStore: container.offlineCacheStore,
-                onOpenExternalURL: onOpenExternalCandidate,
-                onSessionExpired: sessionExpiredHandler,
-                onOpenDeepLink: onOpenDeepLinkURI
-            )
+        self.spacesViewModel = SpacesViewModel(
+            endpoint: endpoint,
+            apiClient: container.apiClient,
+            offlineCacheStore: container.offlineCacheStore,
+            onOpenExternalURL: onOpenExternalCandidate,
+            onSessionExpired: sessionExpiredHandler,
+            onOpenDeepLink: onOpenDeepLinkURI
         )
 
-        self._settingsViewModel = State(
-            initialValue: SettingsViewModel(
-                endpoint: endpoint,
-                apiClient: container.apiClient,
-                credentialVault: container.credentialVault,
-                offlineCacheStore: container.offlineCacheStore,
-                themePreferenceStore: container.themePreferenceStore,
-                diagnosticsService: container.diagnosticsService,
-                appVersion: container.clientVersion,
-                onThemeModeChanged: { mode in
-                    router.themeMode = mode
-                },
-                onServerSwitched: { switched in
-                    Task { await router.handleServerSwitched(switched, using: container) }
-                },
-                onAddServerRequested: {
-                    router.isAddingServer = true
-                },
-                onLoggedOut: {
-                    Task { await router.handleLoggedOut(using: container) }
-                },
-                onSessionExpired: sessionExpiredHandler
-            )
+        self.settingsViewModel = SettingsViewModel(
+            endpoint: endpoint,
+            apiClient: container.apiClient,
+            credentialVault: container.credentialVault,
+            offlineCacheStore: container.offlineCacheStore,
+            themePreferenceStore: container.themePreferenceStore,
+            diagnosticsService: container.diagnosticsService,
+            appVersion: container.clientVersion,
+            onThemeModeChanged: { mode in
+                router.themeMode = mode
+            },
+            onServerSwitched: { switched in
+                Task { await router.handleServerSwitched(switched, using: container) }
+            },
+            onAddServerRequested: {
+                onRequestAddServer()
+            },
+            onLoggedOut: {
+                Task { await router.handleLoggedOut(using: container) }
+            },
+            onSessionExpired: sessionExpiredHandler
+        )
+
+        self.voiceController = VoiceCaptureShellController()
+    }
+}
+
+private struct AuthenticatedShellView: View {
+    @Environment(\.toneTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    let server: ServerProfile
+    @Bindable var router: FDBAppShellRouter
+    let container: AppContainer
+    let onRequestAddServer: @MainActor () -> Void
+    let onOpenDeepLinkURI: @MainActor (String) -> Void
+    let onOpenExternalCandidate: @MainActor (String) -> Void
+
+    @State private var coordinator: WorkspaceTabCoordinator?
+
+    private var activeCoordinator: WorkspaceTabCoordinator {
+        if let coordinator, coordinator.serverID == server.id {
+            return coordinator
+        }
+        return WorkspaceTabCoordinator(
+            server: server,
+            router: router,
+            container: container,
+            onRequestAddServer: onRequestAddServer,
+            onOpenDeepLinkURI: onOpenDeepLinkURI,
+            onOpenExternalCandidate: onOpenExternalCandidate
         )
     }
 
     var body: some View {
-        if let conversationID = router.activeChatConversationID {
-            ChatHostView(
-                endpoint: ServerEndpoint(serverID: server.id, baseURL: server.baseURL),
-                conversationID: conversationID,
-                container: container,
-                onNavigateBack: {
-                    router.activeChatConversationID = nil
-                },
-                onSessionRevoked: {
-                    Task { await router.handleSessionExpired(using: container) }
-                },
-                onOpenDeepLink: onOpenDeepLinkURI,
-                onOpenExternalURL: onOpenExternalCandidate
-            )
-            .id("\(server.id)::\(conversationID)")
-        } else {
-            VStack(spacing: 0) {
-                Group {
-                    switch router.selectedTab {
-                    case .hub:
-                        HubRootView(viewModel: hubViewModel)
-                    case .approvals:
-                        ApprovalsRootView(
-                            viewModel: approvalsViewModel,
-                            initialApprovalID: router.deepLinkedApprovalID,
-                            onBackFromDeepLink: {
-                                router.deepLinkedApprovalID = nil
-                            }
-                        )
-                    case .spaces:
-                        SpacesRootView(
-                            viewModel: spacesViewModel,
-                            initialSpaceSlug: router.deepLinkedSpaceSlug
-                        )
-                    case .settings:
-                        SettingsRootView(viewModel: settingsViewModel)
+        let tabs = activeCoordinator
+
+        Group {
+            if router.isHardBlockedByVersionSkew,
+               case let .hardBlock(clientVer, requiredVer) = router.activeVersionSkew {
+                VersionHardBlockView(
+                    workspaceName: server.name,
+                    clientVersion: clientVer,
+                    requiredVersion: requiredVer,
+                    onSwitchWorkspace: onRequestAddServer,
+                    onSignOut: {
+                        Task { await router.handleLoggedOut(using: container) }
+                    }
+                )
+            } else {
+                NavigationStack(path: chatNavigationBinding) {
+                    adaptiveWorkspaceLayout(tabs: tabs)
+                        .navigationDestination(for: String.self) { conversationID in
+                            ChatHostView(
+                                endpoint: ServerEndpoint(serverID: server.id, baseURL: server.baseURL),
+                                conversationID: conversationID,
+                                container: container,
+                                onNavigateBack: {
+                                    router.activeChatConversationID = nil
+                                },
+                                onSessionRevoked: {
+                                    Task { await router.handleSessionExpired(using: container) }
+                                },
+                                onOpenDeepLink: onOpenDeepLinkURI,
+                                onOpenExternalURL: onOpenExternalCandidate
+                            )
+                            .id("\(server.id)::\(conversationID)")
+                            .hidePlatformNavigationBar()
+                        }
+                }
+            }
+        }
+        .background( keyboardShortcutsOverlay(tabs: tabs) )
+        .task(id: server.id) {
+            if coordinator?.serverID != server.id {
+                coordinator = tabs
+            }
+            await tabs.voiceController.refresh(for: server.id, using: container)
+            if let fileTarget = router.deepLinkedSpaceFile {
+                await openDeepLinkedFile(fileTarget, spacesViewModel: tabs.spacesViewModel)
+            }
+        }
+        .onChange(of: router.deepLinkedSpaceFile) { _, nextTarget in
+            guard let nextTarget else { return }
+            Task {
+                await openDeepLinkedFile(nextTarget, spacesViewModel: tabs.spacesViewModel)
+            }
+        }
+        .onChange(of: tabs.spacesViewModel.pane) { oldPane, newPane in
+            if oldPane != .list && newPane == .list && router.deepLinkedSpaceSlug != nil {
+                router.clearDeepLinkedSpaceSelection()
+            }
+        }
+        .onChange(of: router.selectedTab) { oldTab, newTab in
+            if oldTab == .spaces && newTab != .spaces && tabs.spacesViewModel.pane == .list {
+                router.clearDeepLinkedSpaceSelection()
+            }
+        }
+        .onDisappear {
+            tabs.voiceController.stopPolling()
+        }
+        .sheet(
+            item: Binding(
+                get: { tabs.voiceController.pendingPromotion },
+                set: { next in
+                    if next == nil {
+                        tabs.voiceController.dismissPromotion()
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            )
+        ) { context in
+            ToneSheet(
+                title: "分享录音纪要",
+                onClose: { tabs.voiceController.dismissPromotion() }
+            ) {
+                ScrollView {
+                    ToneMeetingPromotionCard(
+                        model: ToneMeetingPromotionCardModel(
+                            meetingTitle: context.meetingTitle,
+                            sourceSpaceName: "个人空间",
+                            targetSpaces: context.targetSpaces,
+                            isSubmitting: tabs.voiceController.isPromoting,
+                            error: tabs.voiceController.promotionError.map { err in
+                                ToneErrorUiModel(
+                                    title: err.title,
+                                    message: err.message,
+                                    diagnostic: err.diagnostic
+                                )
+                            }
+                        ),
+                        draft: Binding(
+                            get: { tabs.voiceController.promotionDraft },
+                            set: { tabs.voiceController.promotionDraft = $0 }
+                        ),
+                        onConfirm: {
+                            Task {
+                                await tabs.voiceController.confirmPromotion(
+                                    server: server,
+                                    using: container
+                                )
+                            }
+                        },
+                        onCancel: {
+                            tabs.voiceController.dismissPromotion()
+                        }
+                    )
+                    .padding(ToneTokens.Spacing.space4)
+                }
+            }
+            .presentationDetents([.medium, .large])
+        }
+    }
 
+    private var chatNavigationBinding: Binding<[String]> {
+        Binding(
+            get: {
+                if let convID = router.activeChatConversationID, !convID.isEmpty {
+                    return [convID]
+                }
+                return []
+            },
+            set: { nextPath in
+                router.activeChatConversationID = nextPath.last
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func adaptiveWorkspaceLayout(tabs: WorkspaceTabCoordinator) -> some View {
+        if horizontalSizeClass == .regular {
+            NavigationSplitView {
+                regularSidebar(tabs: tabs)
+                    .navigationSplitViewColumnWidth(min: 220, ideal: 248, max: 280)
+                    .hidePlatformNavigationBar()
+            } detail: {
+                VStack(spacing: 0) {
+                    controlPlaneBannersAndVoiceBar(tabs: tabs)
+                    keepAliveTabContent(tabs: tabs)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(theme.colors.bg.color(for: colorScheme))
+                .hidePlatformNavigationBar()
+            }
+        } else {
+            VStack(spacing: 0) {
+                controlPlaneBannersAndVoiceBar(tabs: tabs)
+                keepAliveTabContent(tabs: tabs)
                 ToneTabBar(
                     items: tabItems,
                     selectedID: Binding(
@@ -703,7 +1492,239 @@ private struct AuthenticatedShellView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(theme.colors.bg.color(for: colorScheme))
+            .hidePlatformNavigationBar()
         }
+    }
+
+    private func regularSidebar(tabs: WorkspaceTabCoordinator) -> some View {
+        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
+            VStack(alignment: .leading, spacing: ToneTokens.Spacing.space0_5) {
+                Text(tabs.hubViewModel.workspaceName.isEmpty ? server.name : tabs.hubViewModel.workspaceName)
+                    .toneFont(.lg, weight: .semibold)
+                    .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                    .lineLimit(1)
+                if !tabs.hubViewModel.userDisplayName.isEmpty {
+                    Text(tabs.hubViewModel.userDisplayName)
+                        .toneFont(.xs, weight: .regular)
+                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, ToneTokens.Spacing.space3)
+            .padding(.top, ToneTokens.Spacing.space4)
+
+            let visible = router.visibleTabs
+            VStack(spacing: ToneTokens.Spacing.space1) {
+                ForEach(visible, id: \.rawValue) { tab in
+                    let isSelected = router.selectedTab == tab
+                    Button {
+                        router.selectedTab = tab
+                    } label: {
+                        HStack(spacing: ToneTokens.Spacing.space2) {
+                            Image(systemName: tab.systemImage)
+                                .font(.system(size: ToneTokens.TouchTargets.iconMd, weight: .medium))
+                                .frame(width: ToneTokens.TouchTargets.iconLg)
+                            Text(tab.title)
+                                .toneFont(.sm, weight: isSelected ? .semibold : .regular)
+                            Spacer()
+                            if tab == .approvals && router.pendingApprovalsCount > 0 {
+                                ToneBadge("\(router.pendingApprovalsCount)", tone: .warning)
+                            }
+                        }
+                        .foregroundStyle(
+                            isSelected
+                                ? theme.colors.ink.color(for: colorScheme)
+                                : theme.colors.inkSecondary.color(for: colorScheme)
+                        )
+                        .padding(.horizontal, ToneTokens.Spacing.space3)
+                        .frame(minHeight: ToneTokens.TouchTargets.iosMinPt)
+                        .background(
+                            isSelected
+                                ? theme.colors.bgCard.color(for: colorScheme)
+                                : Color.clear
+                        )
+                        .clipShape(.rect(cornerRadius: ToneTokens.Radii.md, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("tab_\(tab.rawValue)")
+                }
+            }
+            .padding(.horizontal, ToneTokens.Spacing.space2)
+
+            Spacer()
+
+            voiceQuickTriggerButton(tabs: tabs)
+                .padding(.horizontal, ToneTokens.Spacing.space3)
+                .padding(.bottom, ToneTokens.Spacing.space4)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(theme.colors.bgSurface.color(for: colorScheme))
+    }
+
+    @ViewBuilder
+    private func controlPlaneBannersAndVoiceBar(tabs: WorkspaceTabCoordinator) -> some View {
+        let voice = tabs.voiceController
+        let showVoiceSection = router.workspaceMeetingsAvailable
+            || voice.isActiveOrHasPendingWork
+            || voice.isPanelExpanded
+            || router.selectedTab == .hub
+
+        VStack(spacing: ToneTokens.Spacing.space2) {
+            if router.mustChangePasswordRequired {
+                ToneInlineBanner(
+                    title: "需要更新初始登录密码",
+                    message: "管理员要求首次登录后修改初始密码，以确保工作区账号安全。",
+                    tone: .warning,
+                    actionTitle: "前往修改"
+                ) {
+                    onOpenExternalCandidate("/settings/security")
+                }
+                .padding(.horizontal, ToneTokens.Spacing.space4)
+                .padding(.top, ToneTokens.Spacing.space2)
+            }
+
+            if !router.skewWarningDismissed,
+               case let .warn(_, recommendedMin) = router.activeVersionSkew {
+                ToneInlineBanner(
+                    title: "建议升级至 v\(recommendedMin) 或更高版本",
+                    message: "当前版本仍可正常使用，更新后可获得完整工作区新特性。",
+                    tone: .info,
+                    actionTitle: "知道了"
+                ) {
+                    router.skewWarningDismissed = true
+                }
+                .padding(.horizontal, ToneTokens.Spacing.space4)
+                .padding(.top, ToneTokens.Spacing.space2)
+            }
+
+            if showVoiceSection {
+                if voice.isPanelExpanded || voice.isActiveOrHasPendingWork {
+                    VStack(spacing: ToneTokens.Spacing.space2) {
+                        ToneVoiceCaptureStatusBar(
+                            model: VoiceCaptureToneBridge.statusBarModel(from: voice.snapshot),
+                            onStart: {
+                                Task {
+                                    await voice.startRecording(
+                                        server: server,
+                                        preferredSpaceSlug: tabs.spacesViewModel.activeSpace?.slug,
+                                        using: container
+                                    )
+                                }
+                            },
+                            onStop: {
+                                Task {
+                                    let knownSpaces = tabs.spacesViewModel.spaces.isEmpty
+                                        ? tabs.hubViewModel.spaces
+                                        : tabs.spacesViewModel.spaces
+                                    await voice.stopAndFinalize(
+                                        server: server,
+                                        availableSpaces: knownSpaces,
+                                        using: container
+                                    )
+                                }
+                            },
+                            onResume: {
+                                Task {
+                                    await voice.resumeRecording(server: server, using: container)
+                                }
+                            },
+                            onRetryUploads: {
+                                Task {
+                                    await voice.retryPendingUploads(server: server, using: container)
+                                }
+                            }
+                        )
+
+                        if voice.snapshot.state == .idle && voice.snapshot.pendingUploadCount == 0 {
+                            HStack {
+                                Spacer()
+                                ToneButton(
+                                    "收起录音面板",
+                                    variant: .ghost,
+                                    accessibilityIdentifier: "voice_capture_collapse_btn"
+                                ) {
+                                    voice.isPanelExpanded = false
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, ToneTokens.Spacing.space4)
+                    .padding(.top, ToneTokens.Spacing.space2)
+                } else if horizontalSizeClass != .regular && router.selectedTab == .hub {
+                    HStack {
+                        voiceQuickTriggerButton(tabs: tabs)
+                        if let feedback = voice.statusFeedbackMessage {
+                            Text(feedback)
+                                .toneFont(.xs, weight: .regular)
+                                .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, ToneTokens.Spacing.space4)
+                    .padding(.top, ToneTokens.Spacing.space2)
+                }
+            }
+        }
+    }
+
+    private func voiceQuickTriggerButton(tabs: WorkspaceTabCoordinator) -> some View {
+        ToneButton(
+            "随手录音",
+            systemImage: "mic",
+            variant: .secondary,
+            accessibilityIdentifier: "voice_capture_open_panel_btn"
+        ) {
+            tabs.voiceController.statusFeedbackMessage = nil
+            tabs.voiceController.isPanelExpanded = true
+        }
+    }
+
+    /// Keeps all 4 Tab RootViews mounted in memory so switching tabs or pushing Chat never
+    /// destroys scroll offsets, directory drill-down state, or loaded lists, while keeping
+    /// inactive tabs strictly hidden from hit-testing and accessibility / XCUITest queries.
+    private func keepAliveTabContent(tabs: WorkspaceTabCoordinator) -> some View {
+        ZStack {
+            tabLayer(for: .hub) {
+                HubRootView(viewModel: tabs.hubViewModel)
+            }
+
+            if router.shouldShowApprovalsTab {
+                tabLayer(for: .approvals) {
+                    ApprovalsRootView(
+                        viewModel: tabs.approvalsViewModel,
+                        initialApprovalID: router.deepLinkedApprovalID,
+                        onBackFromDeepLink: {
+                            router.deepLinkedApprovalID = nil
+                        }
+                    )
+                }
+            }
+
+            tabLayer(for: .spaces) {
+                SpacesRootView(
+                    viewModel: tabs.spacesViewModel,
+                    initialSpaceSlug: router.deepLinkedSpaceSlug
+                )
+            }
+
+            tabLayer(for: .settings) {
+                SettingsRootView(viewModel: tabs.settingsViewModel)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func tabLayer<Content: View>(
+        for tab: FDBMainTab,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let isActive = router.selectedTab == tab
+        return content()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .opacity(isActive ? 1.0 : 0.0)
+            .allowsHitTesting(isActive)
+            .accessibilityHidden(!isActive)
     }
 
     private var tabItems: [ToneTabItem] {
@@ -715,6 +1736,104 @@ private struct AuthenticatedShellView: View {
                 badgeCount: tab == .approvals ? router.pendingApprovalsCount : 0
             )
         }
+    }
+
+    private func keyboardShortcutsOverlay(tabs: WorkspaceTabCoordinator) -> some View {
+        ZStack {
+            Button("搜索空间文档") {
+                router.focusSpacesSearch()
+                tabs.spacesViewModel.pane = .search
+            }
+            .keyboardShortcut("k", modifiers: .command)
+
+            Button("新建对话") {
+                router.activeChatConversationID = nil
+                router.selectedTab = .hub
+                Task { await tabs.hubViewModel.createNewConversation() }
+            }
+            .keyboardShortcut("n", modifiers: .command)
+
+            Button("返回") {
+                if router.activeChatConversationID != nil {
+                    router.activeChatConversationID = nil
+                } else if tabs.voiceController.isPanelExpanded && tabs.voiceController.snapshot.state == .idle {
+                    tabs.voiceController.isPanelExpanded = false
+                }
+            }
+            .keyboardShortcut(.cancelAction)
+        }
+        .opacity(0.0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func openDeepLinkedFile(
+        _ target: DeepLinkedSpaceFileTarget,
+        spacesViewModel: SpacesViewModel
+    ) async {
+        let syntheticHit = SearchHit(
+            id: "deeplink:\(target.slug):\(target.path)",
+            spaceSlug: target.slug,
+            path: target.path,
+            title: target.path,
+            snippet: ""
+        )
+        await spacesViewModel.openSearchHit(syntheticHit)
+        if router.deepLinkedSpaceFile == target {
+            router.deepLinkedSpaceFile = nil
+        }
+    }
+}
+
+private struct VersionHardBlockView: View {
+    @Environment(\.toneTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    let workspaceName: String
+    let clientVersion: String
+    let requiredVersion: String
+    let onSwitchWorkspace: () -> Void
+    let onSignOut: () -> Void
+
+    var body: some View {
+        VStack(spacing: ToneTokens.Spacing.space6) {
+            Spacer()
+            ToneCard(elevation: .elevated) {
+                VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
+                    ToneBadge("需要更新版本", tone: .warning)
+
+                    Text("请升级 FDBase 后继续访问「\(workspaceName)」")
+                        .toneFont(.lg, weight: .semibold)
+                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+
+                    Text("当前应用版本（v\(clientVersion)）低于此工作区要求的兼容标准（\(requiredVersion)）。升级应用后即可恢复连接，您也可以先切换至其他工作区。")
+                        .toneFont(.sm, weight: .regular)
+                        .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
+
+                    VStack(spacing: ToneTokens.Spacing.space2) {
+                        ToneButton(
+                            "连接或切换其他工作区",
+                            variant: .primary,
+                            fullWidth: true,
+                            accessibilityIdentifier: "skew_switch_workspace_btn",
+                            action: onSwitchWorkspace
+                        )
+
+                        ToneButton(
+                            "退出当前工作区",
+                            variant: .secondary,
+                            fullWidth: true,
+                            accessibilityIdentifier: "skew_logout_btn",
+                            action: onSignOut
+                        )
+                    }
+                }
+            }
+            .padding(.horizontal, ToneTokens.Spacing.space5)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.colors.bg.color(for: colorScheme))
     }
 }
 
@@ -751,9 +1870,35 @@ private struct ChatHostView: View {
             viewModel: viewModel,
             onNavigateBack: onNavigateBack
         )
+        .overlay(alignment: .leading) {
+            // Preserves native iOS left-edge swipe-back gesture when custom ToneHeaderBar hides UINavigationBar
+            Color.clear
+                .frame(width: 20)
+                .contentShape(.rect)
+                .gesture(
+                    DragGesture(minimumDistance: 24, coordinateSpace: .local)
+                        .onEnded { value in
+                            if value.translation.width > 64 && abs(value.translation.height) < 80 {
+                                viewModel.disconnectStream()
+                                onNavigateBack()
+                            }
+                        }
+                )
+                .accessibilityHidden(true)
+        }
     }
 }
 
+private extension View {
+    @ViewBuilder
+    func hidePlatformNavigationBar() -> some View {
+        #if os(iOS)
+        toolbarVisibility(.hidden, for: .navigationBar)
+        #else
+        self
+        #endif
+    }
+}
 
 private struct CrashRecoverySheet: View {
     @Environment(\.toneTheme) private var theme

@@ -1,19 +1,51 @@
 import Foundation
+import os
 
 /// Calm, human-readable formatters following HCI v2.0 & Tone UI v1.3 (`P0-07`):
-/// zero raw machine dot-codes, zero 3-segment `·` machine chains.
+/// zero raw machine dot-codes, zero 3-segment `·` machine chains, and zero per-call ICU allocations.
 public enum HumanFormat: Sendable {
+    private struct FormatterKey: Hashable, Sendable {
+        let locale: ErrorLocale
+        let timeZoneID: String
+    }
+
+    // safety-audit: Foundation DateFormatter & ISO8601DateFormatter instances are exclusively accessed under OSAllocatedUnfairLock.
+    private final class FormatterVault: @unchecked Sendable {
+        let isoWithFraction: ISO8601DateFormatter
+        let isoStandard: ISO8601DateFormatter
+        var shortDateFormatters: [FormatterKey: DateFormatter] = [:]
+
+        init() {
+            let fraction = ISO8601DateFormatter()
+            fraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            self.isoWithFraction = fraction
+
+            let standard = ISO8601DateFormatter()
+            standard.formatOptions = [.withInternetDateTime]
+            self.isoStandard = standard
+        }
+    }
+
+    private static let formatterLock = OSAllocatedUnfairLock<FormatterVault>(
+        initialState: FormatterVault()
+    )
+
     /// Parses standard ISO 8601 timestamps (with or without fractional seconds).
     public static func parseISO8601(_ raw: String?) -> Date? {
         guard let text = ResilientDecode.nonBlank(raw) else { return nil }
-        let withFraction = ISO8601DateFormatter()
-        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFraction.date(from: text) {
-            return date
+        return formatterLock.withLock { vault in
+            if let date = vault.isoWithFraction.date(from: text) {
+                return date
+            }
+            return vault.isoStandard.date(from: text)
         }
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        return standard.date(from: text)
+    }
+
+    /// Formats a `Date` into canonical ISO 8601 UTC with fractional seconds using the shared formatter cache.
+    public static func formatISO8601(_ date: Date) -> String {
+        formatterLock.withLock { vault in
+            vault.isoWithFraction.string(from: date)
+        }
     }
 
     /// Formats an ISO 8601 timestamp relative to `referenceDate` using calm, short copy.
@@ -60,11 +92,18 @@ public enum HumanFormat: Sendable {
         locale: ErrorLocale = .zh,
         timeZone: TimeZone = .current
     ) -> String {
-        let formatter = DateFormatter()
-        formatter.timeZone = timeZone
-        formatter.locale = Locale(identifier: locale == .zh ? "zh_CN" : "en_US_POSIX")
-        formatter.dateFormat = locale == .zh ? "MM-dd HH:mm" : "MMM d, HH:mm"
-        return formatter.string(from: date)
+        let key = FormatterKey(locale: locale, timeZoneID: timeZone.identifier)
+        return formatterLock.withLock { vault in
+            if let cached = vault.shortDateFormatters[key] {
+                return cached.string(from: date)
+            }
+            let formatter = DateFormatter()
+            formatter.timeZone = timeZone
+            formatter.locale = Locale(identifier: locale == .zh ? "zh_CN" : "en_US_POSIX")
+            formatter.dateFormat = locale == .zh ? "MM-dd HH:mm" : "MMM d, HH:mm"
+            vault.shortDateFormatters[key] = formatter
+            return formatter.string(from: date)
+        }
     }
 
     public static func byteSize(_ bytes: Int64) -> String {

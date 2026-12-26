@@ -345,19 +345,105 @@ public enum HumanErrorPresenter: Sendable {
         )
     }
 
-    public static func redactDiagnostic(_ raw: String) -> String {
-        var result = raw
-        let patterns: [(String, String)] = [
-            (#"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+"#, "$1[REDACTED]"),
-            (#"\bfdb_[A-Za-z0-9._~-]+"#, "[REDACTED]"),
-            (#"(?i)(fdbase_session=)[^;\s]+"#, "$1[REDACTED]"),
-            (#"(?i)("?(?:password|token|secret|code_verifier|desktop_token|session_cookie)"?\s*[:=]\s*"?)[^",;\s}]+"#, "$1[REDACTED]"),
+    private struct RedactionRule: Sendable {
+        let regex: NSRegularExpression
+        let template: String
+    }
+
+    private static let redactionRules: [RedactionRule] = {
+        let specs: [(pattern: String, template: String)] = [
+            // 1. PEM private keys (multiline)
+            (
+                #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#,
+                "[REDACTED_PRIVATE_KEY]"
+            ),
+            // 2. PostgreSQL connection DSNs (supports passwords containing '@')
+            (
+                #"(?i)\b(postgres(?:ql)?://)([^\s/?#]+)@"#,
+                "$1[REDACTED]@"
+            ),
+            // 3. HTTP/HTTPS URL userinfo credentials
+            (
+                #"(?i)\b(https?://)([^\s/?#]+)@"#,
+                "$1[REDACTED]@"
+            ),
+            // 4. Vault enc:v1 ciphertext envelopes
+            (
+                #"\benc:v1:[A-Za-z0-9+/=:-]+"#,
+                "enc:v1:[REDACTED]"
+            ),
+            // 5. Authorization Bearer tokens (must run before standalone JWT & API key rules)
+            (
+                #"(?i)\b(Bearer\s+)(?!\[REDACTED)[A-Za-z0-9._~+/=-]+"#,
+                "$1[REDACTED]"
+            ),
+            // 6. Standalone three-segment JWTs
+            (
+                #"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b"#,
+                "[REDACTED_JWT]"
+            ),
+            // 7. High-confidence API keys & PATs (OpenAI sk-, FDBase fdb_, GitHub ghp_/gho_/github_pat_, AWS AKIA)
+            (
+                #"\b(?:sk-[A-Za-z0-9_-]{16,}|fdb_[A-Za-z0-9._~-]{8,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|gho_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b"#,
+                "[REDACTED_KEY]"
+            ),
+            // 8. JSON secret fields
+            (
+                #"(?i)("(?:password|passwd|secret|token|access_token|refresh_token|api_key|apikey|authorization|cookie|private_key|client_secret|code_verifier|desktop_token|session_cookie)"\s*:\s*")(?!\[REDACTED)([^"]*)(")"#,
+                "$1[REDACTED]$3"
+            ),
+            // 9. fdb://pair deep-link one-time pairing codes (matches code= as first or subsequent query parameter)
+            (
+                #"(?i)(fdb://pair\?(?:[^\s#'"]*?&)?code=)(?!\[REDACTED)[^&\s#'"]+"#,
+                "$1[REDACTED]"
+            ),
+            // 10. HTTP Cookie headers & fdbase_session cookie values
+            (
+                #"(?i)\b(Cookie\s*:\s*)(?!\[REDACTED)[^\r\n]+"#,
+                "$1[REDACTED]"
+            ),
+            (
+                #"(?i)\b(fdbase_session=)(?!\[REDACTED)[^;\s&"]+"#,
+                "$1[REDACTED]"
+            ),
+            // 11. Unquoted key=value secret parameters (preserves values already redacted by JWT/API key rules)
+            (
+                #"(?i)\b((?:password|passwd|secret|token|access_token|refresh_token|api_key|apikey|private_key|client_secret|code_verifier|desktop_token|session_cookie)\s*=\s*)(?!\[REDACTED)[^",;\s&}]+"#,
+                "$1[REDACTED]"
+            ),
+            // 12. Local workstation & iOS sandbox container paths
+            (
+                #"/(Users|home)/(?!\[REDACTED\])[^/\s"']+/"#,
+                "/$1/[REDACTED]/"
+            ),
+            (
+                #"(?i)([A-Z]:\\Users\\)(?!\[REDACTED\])[^\\\s"']+\\"#,
+                #"$1[REDACTED]\\"#
+            ),
+            (
+                #"/var/mobile/Containers/(?:Data|Bundle)/Application/[0-9A-Fa-f-]+/"#,
+                "/var/mobile/Containers/[REDACTED]/"
+            ),
         ]
-        for (pattern, replacement) in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(result.startIndex..<result.endIndex, in: result)
-                result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: replacement)
+        return specs.compactMap { spec in
+            guard let regex = try? NSRegularExpression(pattern: spec.pattern) else {
+                return nil
             }
+            return RedactionRule(regex: regex, template: spec.template)
+        }
+    }()
+
+    public static func redactDiagnostic(_ raw: String) -> String {
+        guard !raw.isEmpty else { return raw }
+        var result = raw
+        for rule in redactionRules {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = rule.regex.stringByReplacingMatches(
+                in: result,
+                options: [],
+                range: range,
+                withTemplate: rule.template
+            )
         }
         return result
     }
@@ -435,6 +521,19 @@ public enum HumanErrorPresenter: Sendable {
                     en: "The latest status is already recorded, so no further action is needed."
                 ),
                 recoveryAction: .dismiss,
+                diagnostic: diagnostic,
+                isRetryable: false
+            )
+
+        case "audio.permission_denied", "microphone_permission_denied":
+            return HumanError(
+                title: pick(locale, zh: "需要开启麦克风权限", en: "Microphone access required"),
+                message: pick(
+                    locale,
+                    zh: "请在系统设置中允许 FDBase 使用麦克风后再开始录音。",
+                    en: "Allow microphone access for FDBase in System Settings before starting a recording."
+                ),
+                recoveryAction: .fixInput,
                 diagnostic: diagnostic,
                 isRetryable: false
             )

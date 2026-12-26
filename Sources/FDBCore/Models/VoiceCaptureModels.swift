@@ -13,12 +13,19 @@ public enum CaptureSourceType: String, Sendable, Codable, Equatable, Hashable, C
     case webhook = "webhook"
 }
 
-/// Canonical audio channel layouts accepted by `POST /api/v1/meetings/capture-sessions`.
+/// Canonical audio channel layouts accepted by `POST /api/v1/ext/routes/workspace-meetings/capture-sessions`.
 public enum CaptureChannelLayout: String, Sendable, Codable, Equatable, Hashable, CaseIterable {
     case mono = "mono"
     case stereo = "stereo"
     case dualTrack = "dual_track"
     case dualTrackLR = "dual_track_lr"
+}
+
+/// Canonical upstream route segments for the `workspace-meetings` extension and host VFS binary stream upload.
+public enum FDBMeetingsRoutes: Sendable {
+    public static let extensionRouteSegments: [String] = ["api", "v1", "ext", "routes", FDBExtensionSlugs.workspaceMeetings]
+    public static let captureSessionsSegments: [String] = extensionRouteSegments + ["capture-sessions"]
+    public static let vfsStreamSegments: [String] = ["api", "v1", "ext", "vfs-stream"]
 }
 
 /// Layer 1 anti-interference recording lifecycle state machine states.
@@ -296,20 +303,29 @@ public struct PersistedAudioSegment: Sendable, Codable, Equatable, Hashable, Ide
 public struct PendingSegmentUpload: Sendable, Codable, Equatable, Hashable, Identifiable {
     public var id: String { segment.id }
     public let segment: PersistedAudioSegment
+    public let serverID: String?
+    public let spaceSlug: String?
     public let remoteSessionID: String?
+    public let vfsFileID: String?
     public let attemptCount: Int
     public let nextAttemptAtEpochSeconds: Double
     public let lastErrorDiagnostic: String?
 
     public init(
         segment: PersistedAudioSegment,
+        serverID: String? = nil,
+        spaceSlug: String? = nil,
         remoteSessionID: String? = nil,
+        vfsFileID: String? = nil,
         attemptCount: Int = 0,
         nextAttemptAtEpochSeconds: Double = 0,
         lastErrorDiagnostic: String? = nil
     ) {
         self.segment = segment
+        self.serverID = serverID
+        self.spaceSlug = spaceSlug
         self.remoteSessionID = remoteSessionID
+        self.vfsFileID = vfsFileID
         self.attemptCount = attemptCount
         self.nextAttemptAtEpochSeconds = nextAttemptAtEpochSeconds
         self.lastErrorDiagnostic = lastErrorDiagnostic
@@ -318,7 +334,36 @@ public struct PendingSegmentUpload: Sendable, Codable, Equatable, Hashable, Iden
     public func withRemoteSessionID(_ sessionID: String) -> PendingSegmentUpload {
         PendingSegmentUpload(
             segment: segment,
+            serverID: serverID,
+            spaceSlug: spaceSlug,
             remoteSessionID: sessionID,
+            vfsFileID: vfsFileID,
+            attemptCount: attemptCount,
+            nextAttemptAtEpochSeconds: nextAttemptAtEpochSeconds,
+            lastErrorDiagnostic: lastErrorDiagnostic
+        )
+    }
+
+    public func withServerScope(serverID: String?, spaceSlug: String?) -> PendingSegmentUpload {
+        PendingSegmentUpload(
+            segment: segment,
+            serverID: serverID ?? self.serverID,
+            spaceSlug: spaceSlug ?? self.spaceSlug,
+            remoteSessionID: remoteSessionID,
+            vfsFileID: vfsFileID,
+            attemptCount: attemptCount,
+            nextAttemptAtEpochSeconds: nextAttemptAtEpochSeconds,
+            lastErrorDiagnostic: lastErrorDiagnostic
+        )
+    }
+
+    public func withVFSFileID(_ resolvedVFSFileID: String) -> PendingSegmentUpload {
+        PendingSegmentUpload(
+            segment: segment,
+            serverID: serverID,
+            spaceSlug: spaceSlug,
+            remoteSessionID: remoteSessionID,
+            vfsFileID: resolvedVFSFileID,
             attemptCount: attemptCount,
             nextAttemptAtEpochSeconds: nextAttemptAtEpochSeconds,
             lastErrorDiagnostic: lastErrorDiagnostic
@@ -328,7 +373,10 @@ public struct PendingSegmentUpload: Sendable, Codable, Equatable, Hashable, Iden
     public func recordingFailure(nextAttemptAt: Double, diagnostic: String?) -> PendingSegmentUpload {
         PendingSegmentUpload(
             segment: segment,
+            serverID: serverID,
+            spaceSlug: spaceSlug,
             remoteSessionID: remoteSessionID,
+            vfsFileID: vfsFileID,
             attemptCount: attemptCount + 1,
             nextAttemptAtEpochSeconds: nextAttemptAt,
             lastErrorDiagnostic: diagnostic
@@ -337,16 +385,142 @@ public struct PendingSegmentUpload: Sendable, Codable, Equatable, Hashable, Iden
 
     enum CodingKeys: String, CodingKey {
         case segment
+        case serverID = "server_id"
+        case spaceSlug = "space_slug"
         case remoteSessionID = "remote_session_id"
+        case vfsFileID = "vfs_file_id"
         case attemptCount = "attempt_count"
         case nextAttemptAtEpochSeconds = "next_attempt_at_epoch_seconds"
         case lastErrorDiagnostic = "last_error_diagnostic"
     }
 }
 
-// MARK: - Step 2 Control-Plane Wire DTOs (100% Aligned with FDBase Huma Flat JSON)
+// MARK: - Step 2 Control-Plane Wire DTOs (100% Aligned with workspace-meetings & VFS Scoped Ticket)
 
-/// Request body for `POST /api/v1/meetings/capture-sessions`.
+/// Request body for `POST /api/v1/spaces/{slug}/files/scoped-ticket`.
+public struct VFSScopedTicketRequest: Sendable, Codable, Equatable, Hashable {
+    public let relPath: String
+    public let pluginID: String
+    public let mode: String
+    public let ttlSeconds: Int
+
+    public init(
+        relPath: String,
+        pluginID: String = FDBExtensionSlugs.workspaceMeetings,
+        mode: String = "write",
+        ttlSeconds: Int = 300
+    ) {
+        self.relPath = relPath
+        self.pluginID = pluginID
+        self.mode = mode
+        self.ttlSeconds = ttlSeconds
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case relPath = "rel_path"
+        case pluginID = "plugin_id"
+        case mode
+        case ttlSeconds = "ttl_seconds"
+    }
+}
+
+/// Response body returned by `POST /api/v1/spaces/{slug}/files/scoped-ticket`.
+public struct VFSScopedTicketResponse: Sendable, Codable, Equatable, Hashable, CustomStringConvertible {
+    public let ticket: String
+    public let mode: String?
+    public let spaceSlug: String?
+    public let relPath: String?
+    public let pluginID: String?
+    public let streamURL: String?
+
+    public init(
+        ticket: String,
+        mode: String? = "write",
+        spaceSlug: String? = nil,
+        relPath: String? = nil,
+        pluginID: String? = nil,
+        streamURL: String? = nil
+    ) {
+        self.ticket = ticket
+        self.mode = mode
+        self.spaceSlug = spaceSlug
+        self.relPath = relPath
+        self.pluginID = pluginID
+        self.streamURL = streamURL
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ticket
+        case mode
+        case spaceSlug = "space_slug"
+        case relPath = "rel_path"
+        case pluginID = "plugin_id"
+        case streamURL = "stream_url"
+    }
+
+    public var description: String {
+        "VFSScopedTicketResponse(ticket=[REDACTED], spaceSlug=\(spaceSlug ?? "nil"), relPath=\(relPath ?? "nil"))"
+    }
+}
+
+/// Response body returned by `PUT /api/v1/ext/vfs-stream/{ticket}`.
+public struct VFSStreamWriteResponse: Sendable, Codable, Equatable, Hashable {
+    public let id: String?
+    public let vfsFileID: String?
+    public let relPath: String?
+    public let sha256: String?
+    public let sizeBytes: Int64?
+    public let mimeType: String?
+
+    public init(
+        id: String? = nil,
+        vfsFileID: String? = nil,
+        relPath: String? = nil,
+        sha256: String? = nil,
+        sizeBytes: Int64? = nil,
+        mimeType: String? = nil
+    ) {
+        self.id = id
+        self.vfsFileID = vfsFileID
+        self.relPath = relPath
+        self.sha256 = sha256
+        self.sizeBytes = sizeBytes
+        self.mimeType = mimeType
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case fileID = "file_id"
+        case vfsFileID = "vfs_file_id"
+        case relPath = "rel_path"
+        case sha256
+        case sizeBytes = "size_bytes"
+        case mimeType = "mime_type"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = ResilientDecode.stringOrInt(from: container, forKey: .id)
+            ?? ResilientDecode.stringOrInt(from: container, forKey: .fileID)
+        vfsFileID = ResilientDecode.stringOrInt(from: container, forKey: .vfsFileID)
+        relPath = try container.decodeIfPresent(String.self, forKey: .relPath)
+        sha256 = try container.decodeIfPresent(String.self, forKey: .sha256)
+        sizeBytes = try container.decodeIfPresent(Int64.self, forKey: .sizeBytes)
+        mimeType = try container.decodeIfPresent(String.self, forKey: .mimeType)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(id, forKey: .id)
+        try container.encodeIfPresent(vfsFileID, forKey: .vfsFileID)
+        try container.encodeIfPresent(relPath, forKey: .relPath)
+        try container.encodeIfPresent(sha256, forKey: .sha256)
+        try container.encodeIfPresent(sizeBytes, forKey: .sizeBytes)
+        try container.encodeIfPresent(mimeType, forKey: .mimeType)
+    }
+}
+
+/// Request body for `POST /api/v1/ext/routes/workspace-meetings/capture-sessions`.
 public struct CreateCaptureSessionRequest: Sendable, Codable, Equatable, Hashable {
     public let spaceID: String?
     public let spaceSlug: String?
@@ -921,4 +1095,27 @@ public protocol CaptureSessionSyncClientProtocol: Sendable {
         meetingID: String,
         request: PromoteMeetingRequest
     ) async throws -> PromotedMeetingDTO
+
+    func uploadSegmentAudioToVFS(
+        endpoint: ServerEndpoint,
+        spaceSlug: String?,
+        sessionID: String,
+        fileName: String,
+        sha256: String,
+        wavData: Data
+    ) async throws -> String
+}
+
+public extension CaptureSessionSyncClientProtocol {
+    func uploadSegmentAudioToVFS(
+        endpoint: ServerEndpoint,
+        spaceSlug: String?,
+        sessionID: String,
+        fileName: String,
+        sha256: String,
+        wavData: Data
+    ) async throws -> String {
+        _ = (endpoint, spaceSlug, sha256, wavData)
+        return ".meetings/captures/\(sessionID)/\(fileName)"
+    }
 }
