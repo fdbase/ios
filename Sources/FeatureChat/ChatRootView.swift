@@ -55,6 +55,12 @@ private struct ChatContentView: View {
 
     var body: some View {
         let callbacks = viewModel.makeToneIRCallbacks()
+        let mediaLoader: ToneMarkdownView.MediaLoader = { reference in
+            await viewModel.loadInlineMarkdownMedia(
+                rawSource: reference.source,
+                altText: reference.alt
+            )
+        }
 
         VStack(spacing: 0) {
             ToneHeaderBar(
@@ -147,6 +153,7 @@ private struct ChatContentView: View {
                                 ChatMessageBubbleView(
                                     item: item,
                                     callbacks: callbacks,
+                                    onLoadMedia: mediaLoader,
                                     onRetryOfflineDraft: {
                                         Task { await viewModel.flushPendingOutboxDrafts() }
                                     },
@@ -160,7 +167,8 @@ private struct ChatContentView: View {
                             if let activeTurn = viewModel.streamingTurn {
                                 ActiveStreamingTurnBubbleView(
                                     buffer: activeTurn,
-                                    callbacks: callbacks
+                                    callbacks: callbacks,
+                                    onLoadMedia: mediaLoader
                                 )
                                 .id(activeTurn.turnUUID)
                             }
@@ -325,6 +333,7 @@ private struct ActiveStreamingTurnBubbleView: View {
 
     let buffer: StreamingTurnBuffer
     let callbacks: ToneIRCallbacks
+    let onLoadMedia: ToneMarkdownView.MediaLoader
 
     var body: some View {
         HStack {
@@ -338,8 +347,11 @@ private struct ActiveStreamingTurnBubbleView: View {
                 }
 
                 if !buffer.content.isEmpty {
-                    ToneMarkdownView(blocks: buffer.markdownAccumulator.blocks)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ToneMarkdownView(
+                        blocks: buffer.markdownAccumulator.blocks,
+                        onLoadMedia: onLoadMedia
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     HStack(spacing: ToneTokens.Spacing.space2) {
                         ToneSpinner(size: ToneTokens.TouchTargets.iconSm)
@@ -386,6 +398,7 @@ private struct ChatMessageBubbleView: View {
 
     let item: ChatMessageUIItem
     let callbacks: ToneIRCallbacks
+    let onLoadMedia: ToneMarkdownView.MediaLoader?
     let onRetryOfflineDraft: (() -> Void)?
     let onCancelOfflineDraft: ((String) -> Void)?
 
@@ -414,8 +427,11 @@ private struct ChatMessageBubbleView: View {
                                 .foregroundStyle(theme.colors.inkOnPrimary.color(for: colorScheme))
                                 .textSelection(.enabled)
                         } else {
-                            ToneMarkdownView(blocks: item.markdownBlocks)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            ToneMarkdownView(
+                                blocks: item.markdownBlocks,
+                                onLoadMedia: onLoadMedia
+                            )
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     } else if item.message.isStreaming {
                         HStack(spacing: ToneTokens.Spacing.space2) {

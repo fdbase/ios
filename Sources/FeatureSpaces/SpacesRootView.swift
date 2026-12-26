@@ -99,6 +99,12 @@ private struct SpacesContentView: View {
         .onChange(of: viewModel.previewFile?.path) { _, _ in
             syncStackFromViewModel()
         }
+        .onChange(of: viewModel.previewMedia?.filename) { _, _ in
+            syncStackFromViewModel()
+        }
+        .onChange(of: viewModel.unsupportedPreviewMetadata?.path) { _, _ in
+            syncStackFromViewModel()
+        }
         .onChange(of: navigationStack) { oldStack, newStack in
             guard !isSyncingStack else { return }
             if newStack.count < oldStack.count {
@@ -142,7 +148,10 @@ private struct SpacesContentView: View {
                 stack.append(
                     .filePreview(
                         spaceSlug: space.slug,
-                        path: viewModel.previewFile?.path ?? ""
+                        path: viewModel.previewFile?.path
+                            ?? viewModel.unsupportedPreviewMetadata?.path
+                            ?? viewModel.previewMedia?.filename
+                            ?? ""
                     )
                 )
             }
@@ -230,7 +239,10 @@ private struct SpacesContentView: View {
         case .tree:
             return viewModel.activeSpace?.name ?? "目录"
         case .filePreview:
-            return viewModel.previewFile?.name ?? "文档预览"
+            return viewModel.previewFile?.name
+                ?? viewModel.previewMedia?.title
+                ?? viewModel.unsupportedPreviewMetadata?.name
+                ?? "文档预览"
         case .search:
             return "搜索结果"
         }
@@ -242,6 +254,8 @@ private struct SpacesContentView: View {
             return viewModel.currentPath.isEmpty ? nil : viewModel.currentPath
         case .filePreview:
             return viewModel.previewFile?.path
+                ?? viewModel.previewMedia?.filename
+                ?? viewModel.unsupportedPreviewMetadata?.path
         default:
             return nil
         }
@@ -412,7 +426,7 @@ private struct SpacesContentView: View {
                             Task { await viewModel.openTreeNode(node) }
                         } label: {
                             HStack(spacing: ToneTokens.Spacing.space3) {
-                                Image(systemName: node.kind == .directory ? "folder" : "doc.text")
+                                Image(systemName: treeNodeIcon(for: node))
                                     .font(.system(size: ToneTokens.TouchTargets.iconMd, weight: .regular))
                                     .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
                                     .accessibilityHidden(true)
@@ -456,6 +470,55 @@ private struct SpacesContentView: View {
     private var filePreviewContent: some View {
         if viewModel.isLoading {
             ToneSkeletonCard(lineCount: 5)
+        } else if let media = viewModel.previewMedia {
+            ToneCard {
+                VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
+                    HStack(spacing: ToneTokens.Spacing.space2) {
+                        Text(HumanFormat.byteSize(media.sizeBytes))
+                            .toneFont(.xs, weight: .medium, monospacedDigits: true)
+                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
+                        if let mimeLabel = HumanFormat.mimeTypeLabel(media.mimeType) {
+                            ToneBadge(mimeLabel, tone: .neutral)
+                        }
+                        Spacer()
+                        ToneBadge("只读预览", tone: .neutral)
+                    }
+
+                    ToneDivider(subtle: true)
+
+                    switch media.kind {
+                    case .image:
+                        ToneImagePreviewView(media: media)
+                    case .pdf:
+                        TonePDFPreviewView(media: media, compactInline: false)
+                    }
+                }
+            }
+        } else if let meta = viewModel.unsupportedPreviewMetadata {
+            ToneCard {
+                VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
+                    HStack(spacing: ToneTokens.Spacing.space2) {
+                        Text(HumanFormat.byteSize(meta.sizeBytes))
+                            .toneFont(.xs, weight: .medium, monospacedDigits: true)
+                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
+                        if let mimeLabel = HumanFormat.mimeTypeLabel(meta.mimeType) {
+                            ToneBadge(mimeLabel, tone: .neutral)
+                        }
+                        Spacer()
+                        ToneBadge("只读安全保护", tone: .neutral)
+                    }
+
+                    ToneDivider(subtle: true)
+
+                    ToneEmptyState(
+                        systemImage: meta.isBlockedActiveType ? "shield.slash" : "doc",
+                        title: meta.isBlockedActiveType ? "不支持内联渲染此文件类型" : "暂不支持移动端内联预览",
+                        message: meta.isBlockedActiveType
+                            ? "为防范脚本风险，此类活动文档不会在移动端内联执行，请在桌面端受控环境中查看。"
+                            : "此二进制文件暂不支持移动端直接预览，请在电脑端打开查看。"
+                    )
+                }
+            }
         } else if let file = viewModel.previewFile {
             ToneCard {
                 VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
@@ -478,8 +541,17 @@ private struct SpacesContentView: View {
                             .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
                             .frame(maxWidth: .infinity, alignment: .leading)
                     } else if isMarkdownFile(file) {
-                        ToneMarkdownView(file.content, isLazy: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        ToneMarkdownView(
+                            content: file.content,
+                            isLazy: true,
+                            onLoadMedia: { reference in
+                                await viewModel.loadInlineMarkdownMedia(
+                                    rawSource: reference.source,
+                                    altText: reference.alt
+                                )
+                            }
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
                         Text(file.content)
                             .toneFont(.code, weight: .regular)
@@ -552,9 +624,20 @@ private struct SpacesContentView: View {
     }
 
     private func isMarkdownFile(_ file: FileContent) -> Bool {
-        if let mime = file.mimeType?.lowercased(), mime.contains("markdown") {
-            return true
+        SpaceMediaSafetyPolicy.classify(path: file.path, mimeType: file.mimeType) == .markdown
+    }
+
+    private func treeNodeIcon(for node: FileTreeNode) -> String {
+        guard node.kind == .file else { return "folder" }
+        switch SpaceMediaSafetyPolicy.classify(path: node.path, mimeType: node.mimeType) {
+        case .image:
+            return "photo"
+        case .pdf:
+            return "doc.richtext"
+        case .markdown, .text:
+            return "doc.text"
+        case .unsupportedBinary:
+            return "doc"
         }
-        return file.path.lowercased().hasSuffix(".md")
     }
 }

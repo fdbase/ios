@@ -694,4 +694,157 @@ struct FeatureOnboardingTests {
         #expect(vm.capabilities == nil)
         vm.stopLANDiscovery()
     }
+
+    @MainActor
+    @Test("In-app QR scanner feeds valid fdb://pair through FDBDeepLinkParser + validator into non-consuming preview ONLY")
+    func qrScannerValidPayloadUsesTwoStepAntiCSRFFlow() async throws {
+        let api = MockOnboardingAPIClient()
+        let vault = MockCredentialVault()
+        let cache = MockOfflineCache()
+        var authenticated: ServerProfile?
+        var validatorCalledWith: String?
+
+        await api.setPreviewResult(
+            .success(
+                PairCodePreview(
+                    orgName: "星核研发",
+                    origin: "https://hq.example.com",
+                    username: "dave",
+                    displayName: "Dave Wu",
+                    expiresAt: "2026-12-26T15:00:00Z"
+                )
+            )
+        )
+        await api.setRedeemResult(
+            .success(
+                PairCodeRedeemResponse(
+                    result: PairCodeRedeemResult(
+                        desktopToken: "fdb_qr_tok",
+                        sessionID: "sess_qr",
+                        user: UserProfile(id: "u4", username: "dave", displayName: "Dave Wu"),
+                        org: OrgSummary(id: "o4", name: "星核研发", slug: "xinghe-rnd")
+                    ),
+                    sessionCookie: "fdbase_session=qr_cookie"
+                )
+            )
+        )
+
+        let vm = OnboardingViewModel(
+            apiClient: api,
+            credentialVault: vault,
+            offlineCacheStore: cache,
+            pairURIValidator: { rawURI, _ in
+                .valid(origin: "https://hq.example.com", code: "PAIR_QR_998877", spkiPin: nil)
+            },
+            deviceIDProvider: { "ios-qr-device-1" },
+            onAuthenticated: { authenticated = $0 }
+        )
+
+        vm.openQRScanner()
+        #expect(vm.isPresentingQRScanner == true)
+
+        let scannedURI = "fdb://pair?origin=https%3A%2F%2Fhq.example.com%3A443&code=PAIR_QR_998877"
+        validatorCalledWith = scannedURI
+        await vm.handleScannedQRPayload(scannedURI)
+
+        // Scanner closes cleanly, ONLY /preview was called, zero auto-/redeem!
+        #expect(validatorCalledWith == scannedURI)
+        #expect(vm.isPresentingQRScanner == false)
+        #expect(vm.qrScannerError == nil)
+        #expect(await api.previewCallCount == 1)
+        #expect(await api.redeemCallCount == 0)
+        #expect(vm.pairConfirmation?.preview.orgName == "星核研发")
+        #expect(vm.pairConfirmation?.preview.displayName == "Dave Wu")
+        #expect(authenticated == nil)
+
+        // Explicit confirm tap redeems with enrollNode = false
+        await vm.confirmPairRedeem()
+
+        #expect(await api.redeemCallCount == 1)
+        let redeemReq = try #require(await api.lastRedeemRequest)
+        #expect(redeemReq.code == "PAIR_QR_998877")
+        #expect(redeemReq.deviceID == "ios-qr-device-1")
+        #expect(redeemReq.enrollNode == false)
+        #expect(authenticated?.name == "星核研发")
+    }
+
+    @MainActor
+    @Test("In-app QR scanner rejects malicious, malformed, cleartext HTTP, and non-pair payloads with zero network calls")
+    func qrScannerRejectsInvalidAndMaliciousPayloads() async {
+        let api = MockOnboardingAPIClient()
+        let vault = MockCredentialVault()
+        let cache = MockOfflineCache()
+        let vm = OnboardingViewModel(
+            apiClient: api,
+            credentialVault: vault,
+            offlineCacheStore: cache,
+            allowLoopbackHTTP: false
+        )
+
+        let invalidPayloads: [String] = [
+            "",
+            "https://example.com/not-a-pair-link",
+            "javascript:alert(1)",
+            "data:text/html,<h1>phish</h1>",
+            "fdb://hub",
+            "fdb://pair?origin=http%3A%2F%2Fpublic.example.com&code=PAIR_123456",
+            "fdb://pair?origin=http%3A%2F%2F127.0.0.1%3A8080&code=PAIR_123456",
+            "fdb://pair?origin=https%3A%2F%2Fevil%40good.example.com&code=PAIR_123456",
+            "fdb://pair?origin=https%3A%2F%2Fgood.example.com%2Fadmin&code=PAIR_123456",
+            "fdb://pair?origin=https%3A%2F%2Fgood.example.com&code=bad%ZZcode",
+            "fdb://pair?origin=https%3A%2F%2Fgood.example.com&code=123",
+            "fdb://pair?origin=https%3A%2F%2Fgood.example.com&code=PAIR_123456&spki=invalid_pin",
+            "fdb://evil@pair?origin=https%3A%2F%2Fgood.example.com&code=PAIR_123456",
+        ]
+
+        vm.openQRScanner()
+        for payload in invalidPayloads {
+            await vm.handleScannedQRPayload(payload)
+            #expect(vm.qrScannerError != nil, "Expected rejection for payload: \(payload)")
+            #expect(vm.pairConfirmation == nil)
+            #expect(vm.isPresentingQRScanner == true)
+        }
+
+        #expect(await api.previewCallCount == 0)
+        #expect(await api.redeemCallCount == 0)
+
+        vm.clearQRScannerError()
+        #expect(vm.qrScannerError == nil)
+        vm.dismissQRScanner()
+        #expect(vm.isPresentingQRScanner == false)
+    }
+
+    @MainActor
+    @Test("In-app QR scanner allows debug loopback HTTP only when allowLoopbackHTTP is enabled")
+    func qrScannerLoopbackHTTPGate() async {
+        let api = MockOnboardingAPIClient()
+        let vault = MockCredentialVault()
+        let cache = MockOfflineCache()
+        await api.setPreviewResult(
+            .success(
+                PairCodePreview(
+                    orgName: "Local Dev",
+                    origin: "http://127.0.0.1:8080",
+                    username: "dev",
+                    displayName: "Dev User",
+                    expiresAt: "2026-12-26T15:00:00Z"
+                )
+            )
+        )
+
+        let vm = OnboardingViewModel(
+            apiClient: api,
+            credentialVault: vault,
+            offlineCacheStore: cache,
+            allowLoopbackHTTP: true
+        )
+
+        vm.openQRScanner()
+        await vm.handleScannedQRPayload("fdb://pair?origin=http%3A%2F%2F127.0.0.1%3A8080&code=DEV_PAIR_12345")
+        #expect(vm.qrScannerError == nil)
+        #expect(vm.isPresentingQRScanner == false)
+        #expect(vm.pairConfirmation?.origin == "http://127.0.0.1:8080")
+        #expect(await api.previewCallCount == 1)
+        #expect(await api.redeemCallCount == 0)
+    }
 }

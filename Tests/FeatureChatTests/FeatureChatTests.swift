@@ -19,6 +19,12 @@ private actor MockChatAPIClient: FDBAPIClientProtocol {
     var sendPayloads: [String] = []
     var triggerRunPrompts: [String] = []
     var canceledRunIDs: [String] = []
+    var binaryByKey: [String: SpaceBinaryFile] = [:]
+    var downloadedPaths: [String] = []
+
+    func setBinaryFiles(_ map: [String: SpaceBinaryFile]) {
+        binaryByKey = map
+    }
 
     func setMessagesResult(_ result: Result<[ChatMessage], any Error>) {
         messagesResult = result
@@ -62,6 +68,18 @@ private actor MockChatAPIClient: FDBAPIClientProtocol {
     func listSpaces(endpoint: ServerEndpoint) async throws -> [SpaceSummary] { [] }
     func fetchSpaceTree(endpoint: ServerEndpoint, spaceSlug: String, path: String?) async throws -> [FileTreeNode] { [] }
     func fetchSpaceFile(endpoint: ServerEndpoint, spaceSlug: String, path: String) async throws -> FileContent { FileContent() }
+    func downloadSpaceFile(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        path: String,
+        maxBytes: Int
+    ) async throws -> SpaceBinaryFile {
+        downloadedPaths.append("\(spaceSlug)::\(path)")
+        if let file = binaryByKey["\(spaceSlug)::\(path)"] {
+            return file
+        }
+        throw FDBAppError.httpStatus(404, rawBody: nil)
+    }
     func search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?) async throws -> [SearchHit] { [] }
     func listConversations(endpoint: ServerEndpoint, spaceSlug: String?, limit: Int?, offset: Int?) async throws -> [ConversationSummary] { [] }
     func createConversation(endpoint: ServerEndpoint, request: CreateConversationRequest) async throws -> ConversationSummary {
@@ -597,13 +615,13 @@ struct FeatureChatTests {
         #expect(finalizedItem.message.thinking == "先整理结构，再输出代码示例。")
         #expect(finalizedItem.validatedToneIR != nil)
         #expect(finalizedItem.markdownBlocks.contains {
-            if case .codeBlock(language: "swift", code: "let status = 200", isClosed: true) = $0.kind {
+            if case .codeBlock(language: "swift", code: "let status = 200") = $0.block {
                 return true
             }
             return false
         })
         #expect(finalizedItem.markdownBlocks.contains {
-            if case .table = $0.kind { return true }
+            if case .table = $0.block { return true }
             return false
         })
 
@@ -690,5 +708,60 @@ struct FeatureChatTests {
         #expect(await api.sendPayloads.suffix(2) == ["草稿二：联网后自动发送", "草稿三：跨模块格式兼容"])
         #expect(vm.messages.last?.message.id == "srv_msg_99")
         #expect(vm.messages.last?.isPendingOfflineOutbox == false)
+    }
+
+    @MainActor
+    @Test("ChatViewModel loads same-origin authenticated inline Markdown media and blocks unsafe origins/payloads")
+    func chatInlineMarkdownMediaSecurity() async {
+        let api = MockChatAPIClient()
+        let cache = MockChatOfflineCache()
+
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D])
+        let spoofedHTML = Data("<!DOCTYPE html><html><script>alert(1)</script></html>".utf8)
+        await api.setBinaryFiles([
+            "eng::charts/q4.png": SpaceBinaryFile(path: "charts/q4.png", name: "q4.png", data: pngBytes, mimeType: "image/png"),
+            "eng::charts/evil.png": SpaceBinaryFile(path: "charts/evil.png", name: "evil.png", data: spoofedHTML, mimeType: "image/png"),
+        ])
+
+        let vm = ChatViewModel(
+            endpoint: endpoint,
+            conversationID: "conv_media",
+            apiClient: api,
+            sseClient: MockChatSSEClient(),
+            offlineCacheStore: cache
+        )
+
+        let allowed = await vm.loadInlineMarkdownMedia(
+            rawSource: "/api/v1/spaces/eng/download?path=charts%2Fq4.png",
+            altText: "Q4 Chart"
+        )
+        if case let .loaded(media) = allowed {
+            #expect(media.kind == .image)
+            #expect(media.title == "Q4 Chart")
+            #expect(media.data == pngBytes)
+        } else {
+            Issue.record("Expected same-origin chart PNG to load")
+        }
+
+        // Spoofed HTML bytes returned for a PNG path must be blocked
+        let spoofed = await vm.loadInlineMarkdownMedia(
+            rawSource: "https://team.example.com/api/v1/spaces/eng/download?path=charts%2Fevil.png",
+            altText: "Fake"
+        )
+        #expect(spoofed == .blocked)
+
+        // Third-party host, file://, javascript:, data:, and SVG must be blocked with zero requests
+        let countBefore = await api.downloadedPaths.count
+        for bad in [
+            "https://attacker.example.net/api/v1/spaces/eng/download?path=charts/q4.png",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:image/png;base64,AAA",
+            "/api/v1/spaces/eng/download?path=evil.svg",
+        ] {
+            let outcome = await vm.loadInlineMarkdownMedia(rawSource: bad, altText: "Bad")
+            #expect(outcome == .blocked, "Expected \(bad) to be blocked")
+        }
+        #expect(await api.downloadedPaths.count == countBefore)
     }
 }

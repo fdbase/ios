@@ -35,6 +35,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>FDBase 需要使用相机扫描电脑端显示的配对二维码，以快速安全地连接工作区。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>FDBase 需要使用麦克风进行会议录音，并支持弱网离线分段保存与防打断续录。</string>
 	<key>NSAppTransportSecurity</key>
@@ -48,7 +50,10 @@
 		<true/>
 	</dict>
 	<key>UILaunchScreen</key>
-	<dict/>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchBackground</string>
+	</dict>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>

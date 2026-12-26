@@ -1,3 +1,4 @@
+import CoreText
 import SwiftUI
 
 /// Tone UI v1.3 typography scale (`>= 12pt` hard floor; weights strictly 400 / 500 / 600).
@@ -94,6 +95,7 @@ public enum ToneFontWeight: Int, Sendable, Hashable, CaseIterable {
 public enum ToneTypography: Sendable {
     public static let minimumPointSize: CGFloat = 12.0
     public static let minimumInputPointSize: CGFloat = 16.0
+    public static let preferredCodeFontFamily: String = "IBM Plex Mono"
 
     public static func spec(for style: ToneTextStyle) -> ToneTypeScaleSpec {
         style.spec
@@ -103,14 +105,30 @@ public enum ToneTypography: Sendable {
         ToneFontWeight.clamped(style.spec.weight)
     }
 
+    /// Resolves `IBM Plex Mono` when registered in the app bundle/system font catalog,
+    /// falling back seamlessly to the native system monospaced font (`SF Mono`).
+    public static func resolvedCodeFont(
+        size: CGFloat,
+        weight: ToneFontWeight = .regular
+    ) -> Font {
+        let effectiveSize = max(size, minimumPointSize)
+        if let customName = registeredIBMPlexMonoName(for: weight) {
+            return Font.custom(customName, size: effectiveSize)
+        }
+        return Font.system(size: effectiveSize, weight: weight.swiftUIWeight, design: .monospaced)
+    }
+
     public static func font(
         for style: ToneTextStyle,
         weight overrideWeight: ToneFontWeight? = nil
     ) -> Font {
         let s = style.spec
         let effectiveSize = max(s.size, minimumPointSize)
-        let resolvedWeight = (overrideWeight ?? weight(for: style)).swiftUIWeight
-        return Font.system(size: effectiveSize, weight: resolvedWeight, design: style.design)
+        let toneWeight = overrideWeight ?? weight(for: style)
+        if style == .code {
+            return resolvedCodeFont(size: effectiveSize, weight: toneWeight)
+        }
+        return Font.system(size: effectiveSize, weight: toneWeight.swiftUIWeight, design: style.design)
     }
 
     /// Input font strictly `>= 16pt` (P1-11 / mobile form readability floor).
@@ -129,6 +147,28 @@ public enum ToneTypography: Sendable {
         let ratio = resolvedSize / baseSize
         let scaledLineHeight = s.lineHeight * ratio
         return max(0.0, scaledLineHeight - resolvedSize)
+    }
+
+    private static func registeredIBMPlexMonoName(for weight: ToneFontWeight) -> String? {
+        let candidates: [String]
+        switch weight {
+        case .regular:
+            candidates = ["IBMPlexMono", "IBMPlexMono-Regular", preferredCodeFontFamily]
+        case .medium:
+            candidates = ["IBMPlexMono-Medium", "IBMPlexMono", preferredCodeFontFamily]
+        case .semibold:
+            candidates = ["IBMPlexMono-SemiBold", "IBMPlexMono-Medium", "IBMPlexMono", preferredCodeFontFamily]
+        }
+        for name in candidates {
+            let descriptor = CTFontDescriptorCreateWithNameAndSize(name as CFString, minimumPointSize)
+            if let matched = CTFontDescriptorCreateMatchingFontDescriptor(descriptor, nil) {
+                let matchedFamily = CTFontDescriptorCopyAttribute(matched, kCTFontFamilyNameAttribute) as? String
+                if matchedFamily?.lowercased().contains("ibm plex mono") == true {
+                    return name
+                }
+            }
+        }
+        return nil
     }
 }
 
@@ -150,10 +190,12 @@ private struct ToneTextStyleModifier: ViewModifier {
     func body(content: Content) -> some View {
         let s = style.spec
         let effectiveSize = max(scaledSize, ToneTypography.minimumPointSize)
-        let resolvedWeight = (overrideWeight ?? ToneTypography.weight(for: style)).swiftUIWeight
+        let toneWeight = overrideWeight ?? ToneTypography.weight(for: style)
         let tracking = s.letterSpacingEm * effectiveSize
         let lineSpacing = ToneTypography.scaledLineSpacing(for: style, effectiveSize: effectiveSize)
-        let baseFont = Font.system(size: effectiveSize, weight: resolvedWeight, design: style.design)
+        let baseFont: Font = style == .code
+            ? ToneTypography.resolvedCodeFont(size: effectiveSize, weight: toneWeight)
+            : Font.system(size: effectiveSize, weight: toneWeight.swiftUIWeight, design: style.design)
         let finalFont = monospacedDigits ? baseFont.monospacedDigit() : baseFont
 
         content

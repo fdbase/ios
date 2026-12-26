@@ -71,11 +71,13 @@ private struct OnboardingContentView: View {
                     }
                 },
                 trailing: {
-                    ToneIconButton(
-                        systemImage: "qrcode.viewfinder",
-                        accessibilityLabel: "扫码连接工作区"
-                    ) {
-                        viewModel.presentQRScanner()
+                    if !viewModel.isHardBlocked {
+                        ToneIconButton(
+                            systemImage: "qrcode.viewfinder",
+                            accessibilityLabel: "扫码连接工作区"
+                        ) {
+                            viewModel.openQRScanner()
+                        }
                     }
                 }
             )
@@ -135,10 +137,15 @@ private struct OnboardingContentView: View {
         .onDisappear {
             viewModel.stopLANDiscovery()
         }
-        .sheet(isPresented: $viewModel.isShowingQRScanner) {
-            OnboardingQRScannerSheet(
-                onPairLinkDetected: { pairURI in
-                    Task { await viewModel.handleScannedOrPastedPairInput(pairURI) }
+        .sheet(isPresented: $viewModel.isPresentingQRScanner) {
+            PairQRScannerSheet(
+                error: viewModel.qrScannerError,
+                isProcessing: viewModel.isPreviewingPair,
+                onClearError: {
+                    viewModel.clearQRScannerError()
+                },
+                onScannedPayload: { payload in
+                    Task { await viewModel.handleScannedQRPayload(payload) }
                 },
                 onClose: {
                     viewModel.dismissQRScanner()
@@ -363,7 +370,7 @@ private struct OnboardingContentView: View {
                     Spacer()
                 }
 
-                Text("直接扫描电脑端生成的配对二维码，或输入一次性配对码与完整配对链接。")
+                Text("扫描电脑端显示的配对二维码，或输入一次性配对码与完整配对链接，核对工作区信息后即可安全连接。")
                     .toneFont(.caption, weight: .regular)
                     .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
 
@@ -371,11 +378,14 @@ private struct OnboardingContentView: View {
                     "扫描配对二维码",
                     systemImage: "qrcode.viewfinder",
                     variant: .secondary,
+                    isLoading: viewModel.isPreviewingPair && viewModel.isPresentingQRScanner,
                     fullWidth: true,
                     accessibilityIdentifier: "onboarding_scan_qr_btn"
                 ) {
-                    viewModel.presentQRScanner()
+                    viewModel.openQRScanner()
                 }
+
+                ToneDivider(subtle: true)
 
                 ToneTextField(
                     label: "一次性配对码或配对链接",

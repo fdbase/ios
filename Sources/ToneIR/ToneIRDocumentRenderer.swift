@@ -228,39 +228,67 @@ private struct OptionalToneIRSurfaceStyleModifier: ViewModifier {
 }
 
 /// Resolves a `UIManifestSlot` via `SlotDegrader` and renders either native L1 blocks,
-/// a graceful mobile fallback summary card, or hides the slot cleanly.
+/// live dynamic/compact Tone IR (`tone_ir_compact` / `tone_ir_endpoint`) via `DynamicToneIRSlotView`,
+/// a graceful mobile fallback summary card when offline, or hides the slot cleanly.
 public struct ToneIRSlotView: View {
+    public typealias DynamicControllerProvider = @MainActor (
+        UIManifestSlot,
+        String,
+        MobileFallbackPolicy?,
+        String?
+    ) -> DynamicToneIRSlotController
+
     private let slot: UIManifestSlot
     private let allowedEntryOrigins: [String]
     private let locale: ErrorLocale
     private let callbacks: ToneIRCallbacks
+    private let dynamicControllerProvider: DynamicControllerProvider?
+    private let onOpenApproval: ((String?) -> Void)?
 
     public init(
         slot: UIManifestSlot,
         allowedEntryOrigins: [String] = [],
         locale: ErrorLocale = .zh,
-        callbacks: ToneIRCallbacks = ToneIRCallbacks()
+        callbacks: ToneIRCallbacks = ToneIRCallbacks(),
+        dynamicControllerProvider: DynamicControllerProvider? = nil,
+        onOpenApproval: ((String?) -> Void)? = nil
     ) {
         self.slot = slot
         self.allowedEntryOrigins = allowedEntryOrigins
         self.locale = locale
         self.callbacks = callbacks
+        self.dynamicControllerProvider = dynamicControllerProvider
+        self.onOpenApproval = onOpenApproval
     }
 
     public var body: some View {
         switch SlotDegrader.resolve(slot: slot, allowedEntryOrigins: allowedEntryOrigins) {
         case let .renderNativeL1(_, document):
             ToneIRDocumentView(document: document, callbacks: callbacks)
-        case let .renderDynamicToneIR(resolvedSlot, _, fallback, safeEntryURL):
-            UIManifestFallbackCard(
-                slot: resolvedSlot,
-                fallback: fallback ?? MobileFallbackPolicy(mode: .summaryCard),
-                safeEntryURL: safeEntryURL,
-                locale: locale,
-                onOpenInBrowser: safeEntryURL == nil ? nil : { url in
-                    callbacks.onOpenExternalURL(url)
-                }
-            )
+        case let .renderDynamicToneIR(resolvedSlot, endpointPath, fallback, safeEntryURL):
+            if let dynamicControllerProvider {
+                DynamicToneIRSlotView(
+                    controller: dynamicControllerProvider(resolvedSlot, endpointPath, fallback, safeEntryURL),
+                    locale: locale,
+                    onOpenApproval: onOpenApproval,
+                    onOpenExternalURL: safeEntryURL == nil ? nil : { url in
+                        callbacks.onOpenExternalURL(url)
+                    }
+                )
+            } else if let embedded = resolvedSlot.meta?.toneIR,
+                      DefaultToneIRValidator.shared.validate(embedded).isValid {
+                ToneIRDocumentView(document: embedded, callbacks: callbacks)
+            } else {
+                UIManifestFallbackCard(
+                    slot: resolvedSlot,
+                    fallback: fallback ?? MobileFallbackPolicy(mode: .toneIRCompact),
+                    safeEntryURL: safeEntryURL,
+                    locale: locale,
+                    onOpenInBrowser: safeEntryURL == nil ? nil : { url in
+                        callbacks.onOpenExternalURL(url)
+                    }
+                )
+            }
         case let .renderSummaryCard(resolvedSlot, fallback, safeEntryURL):
             UIManifestFallbackCard(
                 slot: resolvedSlot,

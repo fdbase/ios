@@ -185,7 +185,7 @@ let package = Package(
         ),
         .testTarget(
             name: "FeatureChatTests",
-            dependencies: ["FeatureChat", "FDBCore", "ToneIR"],
+            dependencies: ["FeatureChat", "FDBCore", "ToneIR", "ToneUI"],
             swiftSettings: swift6Settings
         ),
         .testTarget(
@@ -195,7 +195,7 @@ let package = Package(
         ),
         .testTarget(
             name: "FeatureSpacesTests",
-            dependencies: ["FeatureSpaces", "FDBCore", "ToneIR"],
+            dependencies: ["FeatureSpaces", "FDBCore", "ToneIR", "ToneUI"],
             swiftSettings: swift6Settings
         ),
         .testTarget(

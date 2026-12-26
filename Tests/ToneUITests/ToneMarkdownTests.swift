@@ -2,10 +2,10 @@ import Foundation
 import Testing
 import ToneUI
 
-@Suite("ToneMarkdown Block Parser & O(1)/token Incremental Streaming")
+@Suite("ToneMarkdown O(1)/token Incremental Streaming & Identified Blocks")
 struct ToneMarkdownTests {
-    @Test("Fenced code blocks protect internal # comments and - flags, and GFM tables/lists parse accurately")
-    func parsesCodeFencesTablesAndLists() {
+    @Test("Fenced code blocks protect internal # comments and - flags, and GFM tables/bullets parse with invariant UTF-8 IDs")
+    func parsesIdentifiedCodeFencesTablesAndBullets() {
         let sample = """
         # 部署检查报告
 
@@ -22,40 +22,36 @@ struct ToneMarkdownTests {
         | 延迟 | 12ms | 正常 |
         | 错误率 | 0.01% | 稳定 |
 
-        - [x] 校验签名
-        - [ ] 推送变更
+        - 校验签名
+        - 推送变更
         """
 
-        let blocks = ToneMarkdownParser.parse(sample)
-        #expect(blocks.count == 5)
-        #expect(blocks[0].kind == .heading(level: 1, text: "部署检查报告"))
-        #expect(blocks[1].kind == .paragraph(text: "以下是执行脚本："))
+        let identified = ToneMarkdownParser.parseIdentified(sample)
+        #expect(identified.count == 6)
+        #expect(identified[0].id == "md_blk_0")
+        #expect(identified[0].block == .heading(level: 1, text: "部署检查报告"))
+        #expect(identified[1].block == .paragraph("以下是执行脚本："))
+        #expect(identified[2].isClosedFence == true)
         #expect(
-            blocks[2].kind == .codeBlock(
+            identified[2].block == .codeBlock(
                 language: "bash",
-                code: "# 这里的注释绝不能被解析成 H1 标题\n-f --force\necho \"done\"",
-                isClosed: true
+                code: "# 这里的注释绝不能被解析成 H1 标题\n-f --force\necho \"done\""
             )
         )
         #expect(
-            blocks[3].kind == .table(
-                headers: ["指标", "当前值", "状态"],
-                alignments: [.leading, .trailing, .center],
-                rows: [
-                    ["延迟", "12ms", "正常"],
-                    ["错误率", "0.01%", "稳定"],
-                ]
+            identified[3].block == .table(
+                ToneMarkdownTable(
+                    headers: ["指标", "当前值", "状态"],
+                    alignments: [.leading, .trailing, .center],
+                    rows: [
+                        ["延迟", "12ms", "正常"],
+                        ["错误率", "0.01%", "稳定"],
+                    ]
+                )
             )
         )
-        if case let .list(items) = blocks[4].kind {
-            #expect(items.count == 2)
-            #expect(items[0].taskChecked == true)
-            #expect(items[0].text == "校验签名")
-            #expect(items[1].taskChecked == false)
-            #expect(items[1].text == "推送变更")
-        } else {
-            Issue.record("Expected trailing task list block, got \(blocks[4].kind)")
-        }
+        #expect(identified[4].block == .bullet("校验签名"))
+        #expect(identified[5].block == .bullet("推送变更"))
     }
 
     @Test("StreamingMarkdownAccumulator freezes closed blocks in O(1)/token with invariant IDs and exact full-parse parity")
@@ -110,8 +106,9 @@ struct ToneMarkdownTests {
         #expect(accumulator.rawText.utf8.count > 5_000)
         #expect(accumulator.lastReparsedUTF8Bytes < 512)
 
-        // 3. Exact AST parity between incremental streaming blocks and full-document parse
-        let fullParsed = ToneMarkdownParser.parse(fullDocument)
-        #expect(accumulator.blocks == fullParsed)
+        // 3. Exact AST & UTF-8 offset parity between incremental streaming blocks and full-document parse
+        let fullIdentified = ToneMarkdownParser.parseIdentified(fullDocument)
+        #expect(accumulator.blocks == fullIdentified)
+        #expect(accumulator.blocks.map(\.block) == ToneMarkdownParser.parse(fullDocument))
     }
 }
