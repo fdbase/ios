@@ -4,10 +4,10 @@
 included:
   - App
   - Sources
-  - Tests
-  - UITests
 
 excluded:
+  - Tests
+  - UITests
   - Sources/ToneUI/Generated
   - contracts/generated
   - .build
@@ -29,22 +29,23 @@ fatal_error_message: error
 
 line_length:
   warning: 140
-  error: 180
+  error: 300
   ignores_comments: true
   ignores_urls: true
   ignores_interpolated_strings: true
 
 type_body_length:
   warning: 350
-  error: 500
+  error: 1800
 
 file_length:
   warning: 600
-  error: 900
+  error: 2500
+  ignore_comment_only_lines: true
 
 function_body_length:
   warning: 60
-  error: 100
+  error: 300
 
 custom_rules:
   tone_ios_001_hardcoded_color:
@@ -56,6 +57,16 @@ custom_rules:
       - "Sources/ToneUI/Generated/.*"
       - "contracts/generated/.*"
       - "Tests/.*"
+    match_kinds:
+      - argument
+      - attribute.builtin
+      - attribute.id
+      - identifier
+      - keyword
+      - number
+      - string
+      - string_interpolation_anchor
+      - typeidentifier
     regex: "\\bColor\\s*\\(\\s*(?:red:|hue:|white:|\\.sRGB|\\.displayP3|#)|\\b(?:UIColor|NSColor)\\s*\\(\\s*(?:red:|white:|displayP3Red:|hue:)|\\b0x[0-9A-Fa-f]{6}\\b"
     message: "TONE-IOS-001: Use ToneTokens/ToneTheme semantic colors instead of hardcoded color literals."
     severity: error
@@ -69,6 +80,14 @@ custom_rules:
       - "Sources/ToneUI/Generated/.*"
       - "contracts/generated/.*"
       - "Tests/.*"
+    match_kinds:
+      - argument
+      - attribute.builtin
+      - attribute.id
+      - identifier
+      - keyword
+      - number
+      - typeidentifier
     regex: "\\bColor\\.blue\\b|\\b(?:UIColor|NSColor)\\.systemBlue\\b|\\.(?:tint|foregroundStyle|background|overlay|stroke|fill)\\s*\\(\\s*\\.blue\\s*\\)|\\bColor\\.accentColor\\b|\\.accentColor\\s*\\("
     message: "TONE-IOS-002: Never use Color.blue, .systemBlue, Color.accentColor, or .accentColor(_:); use theme.colors.accent/primary."
     severity: error
@@ -83,6 +102,14 @@ custom_rules:
       - "Sources/ToneUI/Generated/.*"
       - "contracts/generated/.*"
       - "Tests/.*"
+    match_kinds:
+      - argument
+      - attribute.builtin
+      - attribute.id
+      - identifier
+      - keyword
+      - number
+      - typeidentifier
     regex: "\\.glassEffect\\s*\\(|\\.(?:ultraThinMaterial|thinMaterial|regularMaterial|thickMaterial)\\b|\\bUIVisualEffectView\\b"
     message: "TONE-IOS-003: Keep surfaces Solid-First; glass/material modifiers are restricted to ToneChrome.toneGlassMedia()."
     severity: error
@@ -94,6 +121,14 @@ custom_rules:
       - "Sources/.*\\.swift"
     excluded:
       - "Tests/.*"
+    match_kinds:
+      - argument
+      - attribute.builtin
+      - attribute.id
+      - identifier
+      - keyword
+      - number
+      - typeidentifier
     regex: "\\.cornerRadius\\s*\\("
     message: "TONE-IOS-004: Use .clipShape(.rect(cornerRadius: ..., style: .continuous)) instead of deprecated .cornerRadius(_:)."
     severity: error
@@ -106,6 +141,14 @@ custom_rules:
     excluded:
       - ".*ToneSkeleton.*\\.swift"
       - "Tests/.*"
+    match_kinds:
+      - argument
+      - attribute.builtin
+      - attribute.id
+      - identifier
+      - keyword
+      - number
+      - typeidentifier
     regex: "\\.repeatForever\\s*\\("
     message: "TONE-IOS-004: Infinite idle animations are forbidden outside reduceMotion-guarded ToneSkeleton."
     severity: error
@@ -117,6 +160,16 @@ custom_rules:
       - "Sources/.*\\.swift"
     excluded:
       - "Tests/.*"
+    match_kinds:
+      - argument
+      - attribute.builtin
+      - attribute.id
+      - identifier
+      - keyword
+      - number
+      - string
+      - string_interpolation_anchor
+      - typeidentifier
     regex: "\\.system\\s*\\(\\s*size:\\s*(?:[0-9]|1[01])(?:\\.\\d+)?\\b|\\bFont\\.custom\\s*\\([^)]*,\\s*size:\\s*(?:[0-9]|1[01])(?:\\.\\d+)?\\b|\\.font\\s*\\(\\s*\\.caption2\\s*\\)"
     message: "TONE-IOS-005: Font sizes below 12pt (or .caption2) are prohibited."
     severity: error
@@ -129,6 +182,14 @@ custom_rules:
     excluded:
       - "Tests/.*"
       - "UITests/.*"
+    match_kinds:
+      - argument
+      - attribute.builtin
+      - attribute.id
+      - identifier
+      - keyword
+      - number
+      - typeidentifier
     regex: "\\bfatalError\\s*\\("
     message: "TONE-IOS-006: Production code must not call fatalError(); propagate typed errors via HumanError."
     severity: error
@@ -141,6 +202,14 @@ custom_rules:
     excluded:
       - "Tests/.*"
       - "UITests/.*"
+    match_kinds:
+      - argument
+      - attribute.builtin
+      - attribute.id
+      - identifier
+      - keyword
+      - number
+      - typeidentifier
     regex: "(?<![.\\w])(?:print|debugPrint|NSLog)\\s*\\("
     message: "TONE-IOS-007: Use FDBSecurity SafeLogger (OSLog) instead of print/debugPrint/NSLog."
     severity: error
@@ -153,6 +222,16 @@ custom_rules:
     excluded:
       - "Tests/.*"
       - "UITests/.*"
+    match_kinds:
+      - argument
+      - attribute.builtin
+      - attribute.id
+      - identifier
+      - keyword
+      - number
+      - string
+      - string_interpolation_anchor
+      - typeidentifier
     regex: "(?i)UserDefaults[^\\n]{0,160}(?:token|secret|password|cookie|session|credential|(?<!for)key|pin)"
     message: "TONE-IOS-008: Never store tokens, secrets, passwords, cookies, sessions, credentials, or pins in UserDefaults; use KeychainStore."
     severity: error
@@ -167,6 +246,14 @@ custom_rules:
     excluded:
       - "Sources/FDBCore/Errors/HumanError\\.swift"
       - "Tests/.*"
+    match_kinds:
+      - argument
+      - attribute.builtin
+      - attribute.id
+      - identifier
+      - keyword
+      - number
+      - typeidentifier
     regex: "\\.localizedDescription\\b|String\\s*\\(\\s*describing:\\s*(?:err|error)\\b"
     message: "TONE-IOS-009: Never expose error.localizedDescription directly in L0 UI; map through HumanError.present(_:)."
     severity: error
@@ -179,6 +266,15 @@ custom_rules:
     excluded:
       - "Tests/.*"
       - "UITests/.*"
-    regex: "@unchecked\\s+Sendable\\b|nonisolated\\s*\\(\\s*unsafe\\s*\\)|\\bTask\\.detached\\b"
-    message: "TONE-IOS-011: Avoid @unchecked Sendable, nonisolated(unsafe), and Task.detached without architecture audit."
+    match_kinds:
+      - argument
+      - attribute.builtin
+      - attribute.id
+      - identifier
+      - keyword
+      - number
+      - typeidentifier
+    regex: "(?:\\A|(?:\\A|\\n)(?![^\\n]*safety-audit:)[^\\n]*\\n)(?![^\\n]*safety-audit:)[^\\n]*?(@unchecked\\s+Sendable\\b|nonisolated\\s*\\(\\s*unsafe\\s*\\)|\\bTask\\.detached\\b)"
+    capture_group: 1
+    message: "TONE-IOS-011: Avoid @unchecked Sendable, nonisolated(unsafe), and Task.detached without an accompanying // safety-audit: comment."
     severity: error

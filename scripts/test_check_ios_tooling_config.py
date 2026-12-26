@@ -139,6 +139,83 @@ class TestCheckIOSToolingConfig(unittest.TestCase):
             CHECKER.check_swiftlint(root, errors)
             self.assertTrue(any("force_unwrapping" in e for e in errors), errors)
 
+    def test_yaml_parser_preserves_utf8_chinese_double_quoted_strings(self) -> None:
+        parsed = CHECKER.parse_simple_yaml(
+            'message: "禁止硬编码颜色：请使用 ToneTokens\\n示例 \\"accent\\" (\\\\b)"\n'
+        )
+        self.assertEqual(
+            parsed["message"],
+            '禁止硬编码颜色：请使用 ToneTokens\n示例 "accent" (\\b)',
+        )
+
+    def test_swiftlint_safety_audit_exemption(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _clone_minimal_repo(root)
+            audited = root / "Sources" / "FDBCore" / "AuditedBox.swift"
+            audited.parent.mkdir(parents=True, exist_ok=True)
+            audited.write_text(
+                "// safety-audit: lock-protected\n"
+                "final class AuditedPrev: @unchecked Sendable {}\n"
+                "final class AuditedSame: @unchecked Sendable {} // safety-audit: immutable\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            CHECKER.check_swiftlint(root, errors)
+            self.assertEqual(errors, [])
+
+            unaudited = root / "Sources" / "FDBCore" / "UnauditedBox.swift"
+            unaudited.write_text(
+                "final class UnauditedBox: @unchecked Sendable {}\n",
+                encoding="utf-8",
+            )
+            errors_bad: list[str] = []
+            CHECKER.check_swiftlint(root, errors_bad)
+            self.assertTrue(
+                any("tone_ios_011_unsafe_concurrency" in e and "UnauditedBox.swift" in e for e in errors_bad),
+                errors_bad,
+            )
+
+    def test_swiftlint_doc_comment_exemption(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _clone_minimal_repo(root)
+            doc_only = root / "Sources" / "ToneUI" / "DocCommentOnly.swift"
+            doc_only.parent.mkdir(parents=True, exist_ok=True)
+            doc_only.write_text(
+                "/// Calm loading indicator respecting `accessibilityReduceMotion` without `.repeatForever(`.\n"
+                "public struct CalmIndicator {}\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            CHECKER.check_swiftlint(root, errors)
+            self.assertEqual(errors, [])
+
+            bad_code = root / "Sources" / "ToneUI" / "BadInfiniteAnimation.swift"
+            bad_code.write_text(
+                "let anim = Animation.linear.repeatForever(autoreverses: true)\n",
+                encoding="utf-8",
+            )
+            errors_bad: list[str] = []
+            CHECKER.check_swiftlint(root, errors_bad)
+            self.assertTrue(
+                any("tone_ios_004_repeat_forever" in e and "BadInfiniteAnimation.swift" in e for e in errors_bad),
+                errors_bad,
+            )
+
+    def test_swiftlint_tests_in_root_included_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _clone_minimal_repo(root)
+            lint = root / ".swiftlint.yml"
+            lint.write_text(
+                lint.read_text(encoding="utf-8").replace("  - Sources\n", "  - Sources\n  - Tests\n", 1),
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            CHECKER.check_swiftlint(root, errors)
+            self.assertTrue(any("Tests" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

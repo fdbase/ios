@@ -51,6 +51,41 @@ def _strip_yaml_comment(line: str) -> str:
     return line.rstrip()
 
 
+_YAML_DOUBLE_ESCAPES = {
+    "\\": "\\",
+    '"': '"',
+    "/": "/",
+    "0": "\0",
+    "a": "\a",
+    "b": "\b",
+    "t": "\t",
+    "n": "\n",
+    "v": "\v",
+    "f": "\f",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+}
+
+
+def _unescape_yaml_double_quoted(inner: str) -> str:
+    """Decode standard YAML double-quoted escapes without mangling UTF-8 characters."""
+
+    def _replace(match: re.Match[str]) -> str:
+        esc = match.group(1)
+        if esc in _YAML_DOUBLE_ESCAPES:
+            return _YAML_DOUBLE_ESCAPES[esc]
+        if esc.startswith("x") and len(esc) == 3:
+            return chr(int(esc[1:], 16))
+        if esc.startswith("u") and len(esc) == 5:
+            return chr(int(esc[1:], 16))
+        if esc.startswith("U") and len(esc) == 9:
+            return chr(int(esc[1:], 16))
+        return "\\" + esc
+
+    return re.sub(r"\\(x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)", _replace, inner)
+
+
 def _parse_yaml_scalar(raw: str) -> Any:
     val = raw.strip()
     if val == "":
@@ -59,8 +94,7 @@ def _parse_yaml_scalar(raw: str) -> Any:
         if len(val) >= 2:
             inner = val[1:-1]
             if val[0] == '"':
-                # Unescape standard double-quoted YAML escapes
-                return bytes(inner, "utf-8").decode("unicode_escape")
+                return _unescape_yaml_double_quoted(inner)
             return inner.replace("''", "'")
     if val.startswith("[") and val.endswith("]"):
         inner = val[1:-1].strip()
@@ -527,6 +561,63 @@ def check_swiftformat(repo_root: Path, errors: list[str]) -> None:
         print("PASS: .swiftformat verified (--swiftversion 6.0, --indent 4, generated token files excluded)")
 
 
+FORBIDDEN_COMMENT_MATCH_KINDS = frozenset({"comment", "comment.mark", "comment.url", "doccomment", "doccomment.field"})
+
+
+def _find_swift_comment_spans(text: str) -> list[tuple[int, int]]:
+    """Locate (start, end) character spans of Swift //, ///, and nested /* */ comments, ignoring string literals."""
+    spans: list[tuple[int, int]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if text[i : i + 3] == '"""':
+            i += 3
+            while i < n and text[i : i + 3] != '"""':
+                i += 2 if text[i] == "\\" else 1
+            i += 3
+            continue
+        if ch == '"':
+            i += 1
+            while i < n and text[i] != '"' and text[i] != "\n":
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            continue
+        if text[i : i + 2] == "//":
+            start = i
+            nl = text.find("\n", i)
+            end = n if nl == -1 else nl
+            spans.append((start, end))
+            i = end
+            continue
+        if text[i : i + 2] == "/*":
+            start = i
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text[i : i + 2] == "/*":
+                    depth += 1
+                    i += 2
+                elif text[i : i + 2] == "*/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            spans.append((start, i))
+            continue
+        i += 1
+    return spans
+
+
+def _span_inside_comments(start: int, end: int, comment_spans: list[tuple[int, int]]) -> bool:
+    for cs, ce in comment_spans:
+        if cs <= start and end <= ce:
+            return True
+        if cs > end:
+            break
+    return False
+
+
 def check_swiftlint(repo_root: Path, errors: list[str]) -> None:
     lint_path = repo_root / ".swiftlint.yml"
     if not lint_path.is_file():
@@ -542,6 +633,19 @@ def check_swiftlint(repo_root: Path, errors: list[str]) -> None:
     if not isinstance(cfg, dict):
         errors.append(".swiftlint.yml root must be a YAML mapping")
         return
+
+    included = cfg.get("included")
+    included_norm = {
+        str(item).strip().rstrip("/") for item in included
+    } if isinstance(included, list) else set()
+    for forbidden_root in ("Tests", "UITests"):
+        if forbidden_root in included_norm:
+            errors.append(
+                f".swiftlint.yml included must scope to production code (App, Sources) and not include {forbidden_root!r}"
+            )
+    for required_root in ("App", "Sources"):
+        if required_root not in included_norm:
+            errors.append(f".swiftlint.yml included must include {required_root!r}")
 
     excluded = cfg.get("excluded")
     excluded_norm = {
@@ -567,7 +671,7 @@ def check_swiftlint(repo_root: Path, errors: list[str]) -> None:
         errors.append(".swiftlint.yml must define custom_rules enforcing FDBase iOS redlines")
         return
 
-    compiled_error_rules: list[tuple[str, re.Pattern[str]]] = []
+    compiled_error_rules: list[tuple[str, re.Pattern[str], dict[str, Any]]] = []
     for rule_id, rule_def in custom_rules.items():
         if not isinstance(rule_def, dict):
             errors.append(f".swiftlint.yml custom_rules.{rule_id} must be a mapping")
@@ -581,25 +685,85 @@ def check_swiftlint(repo_root: Path, errors: list[str]) -> None:
         except re.error as exc:
             errors.append(f".swiftlint.yml custom_rules.{rule_id} has invalid regex: {exc}")
             continue
+
+        match_kinds = rule_def.get("match_kinds")
+        if not isinstance(match_kinds, list) or not match_kinds:
+            errors.append(
+                f".swiftlint.yml custom_rules.{rule_id} must specify match_kinds excluding comments/doccomments"
+            )
+        else:
+            overlap = sorted(FORBIDDEN_COMMENT_MATCH_KINDS.intersection(str(k) for k in match_kinds))
+            if overlap:
+                errors.append(
+                    f".swiftlint.yml custom_rules.{rule_id} match_kinds must exclude comment kinds (found {overlap!r})"
+                )
+
         if rule_def.get("severity") == "error":
-            compiled_error_rules.append((rule_id, compiled))
+            compiled_error_rules.append((rule_id, compiled, rule_def))
 
     required_samples = (
         ("Color.blue", "Text(\"x\").foregroundStyle(Color.blue)"),
         (".accentColor", "Text(\"x\").accentColor(.primary)"),
         ("UserDefaults token write", 'UserDefaults.standard.set(token, forKey: "auth_token")'),
         ("fatalError", 'fatalError("unexpected state")'),
+        ("unaudited @unchecked Sendable", "final class Foo: @unchecked Sendable {}\n"),
     )
     for label, sample in required_samples:
-        if not any(pat.search(sample) for _, pat in compiled_error_rules):
+        if not any(pat.search(sample) for _, pat, _ in compiled_error_rules):
             errors.append(
                 f".swiftlint.yml custom_rules must include an error-severity rule blocking {label} (sample: {sample!r})"
             )
 
+    # Verify safety-audit exemption on tone_ios_011_unsafe_concurrency
+    rule_011 = next((pat for rid, pat, _ in compiled_error_rules if rid == "tone_ios_011_unsafe_concurrency"), None)
+    if rule_011 is not None:
+        audited_prev = "// safety-audit: protected by OSAllocatedUnfairLock\nfinal class Box: @unchecked Sendable {}\n"
+        audited_same = "final class Box: @unchecked Sendable {} // safety-audit: immutable\n"
+        if rule_011.search(audited_prev) or rule_011.search(audited_same):
+            errors.append(
+                ".swiftlint.yml custom_rules.tone_ios_011_unsafe_concurrency must exempt // safety-audit: sites"
+            )
+
+    # Scan production Swift files (App/ & Sources/) and assert 0 error custom-rule hits on clean HEAD
+    swift_files: list[tuple[str, str, list[tuple[int, int]]]] = []
+    for root_dir in ("App", "Sources"):
+        base_dir = repo_root / root_dir
+        if not base_dir.is_dir():
+            continue
+        for swift_path in sorted(base_dir.rglob("*.swift")):
+            rel = swift_path.relative_to(repo_root).as_posix()
+            if any(rel == ex or rel.startswith(ex + "/") for ex in excluded_norm):
+                continue
+            content = swift_path.read_text(encoding="utf-8")
+            swift_files.append((rel, content, _find_swift_comment_spans(content)))
+
+    for rule_id, compiled, rule_def in compiled_error_rules:
+        capture_group = int(rule_def.get("capture_group", 0))
+        inc_patterns = [re.compile(str(p)) for p in (rule_def.get("included") or [])]
+        exc_patterns = [re.compile(str(p)) for p in (rule_def.get("excluded") or [])]
+        match_kinds = {str(k) for k in (rule_def.get("match_kinds") or [])}
+        excludes_comments = bool(match_kinds) and FORBIDDEN_COMMENT_MATCH_KINDS.isdisjoint(match_kinds)
+
+        for rel, content, comment_spans in swift_files:
+            if inc_patterns and not any(p.search(rel) for p in inc_patterns):
+                continue
+            if exc_patterns and any(p.search(rel) for p in exc_patterns):
+                continue
+            for match in compiled.finditer(content):
+                ms, me = match.span(capture_group)
+                if excludes_comments and _span_inside_comments(ms, me, comment_spans):
+                    continue
+                lineno = content.count("\n", 0, ms) + 1
+                snippet = content[ms:me].strip()
+                errors.append(
+                    f".swiftlint.yml custom_rules.{rule_id} matched clean production code at {rel}:{lineno}: {snippet!r}"
+                )
+
     if not any(".swiftlint.yml" in e for e in errors):
         print(
-            f"PASS: .swiftlint.yml verified (generated excludes, force_unwrap/try/cast/fatal_error_message, "
-            f"{len(compiled_error_rules)} error custom rules)"
+            f"PASS: .swiftlint.yml verified (production-only scope, generated excludes, "
+            f"force_unwrap/try/cast/fatal_error_message, {len(compiled_error_rules)} error custom rules, "
+            f"0 error hits across {len(swift_files)} production Swift files)"
         )
 
 
