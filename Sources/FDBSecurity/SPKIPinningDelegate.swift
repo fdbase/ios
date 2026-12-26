@@ -84,8 +84,9 @@ public enum SPKIPinningOutcome: Sendable, Equatable, Hashable {
 }
 
 /// Pure-Swift ASN.1 DER X.509 parser that extracts exact `SubjectPublicKeyInfo` TLV bytes,
-/// validity timestamps, subject CN/O summary, and `basicConstraints` CA flag directly from
-/// DER bytes (works identically for RSA, ECDSA, Ed25519, and any future key algorithm).
+/// validity timestamps (with zero per-call `DateFormatter` allocations, supporting fractional
+/// `GeneralizedTime`), subject CN/O summary (including UTF-16BE `BMPString` & UTF-32BE `UniversalString`),
+/// and `basicConstraints` CA flag directly from DER bytes.
 public enum X509SPKIExtractor: Sendable {
     public static let pinPrefix = "sha256/"
     // OID 2.5.29.19 (id-ce-basicConstraints) DER value bytes: 0x55, 0x1D, 0x13
@@ -94,6 +95,14 @@ public enum X509SPKIExtractor: Sendable {
     private static let commonNameOID: [UInt8] = [0x55, 0x04, 0x03]
     // OID 2.5.4.10 (organizationName): 0x55, 0x04, 0x0A
     private static let organizationOID: [UInt8] = [0x55, 0x04, 0x0A]
+
+    private static let utcCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        if let gmt = TimeZone(secondsFromGMT: 0) {
+            cal.timeZone = gmt
+        }
+        return cal
+    }()
 
     private struct DERElement {
         let tag: UInt8
@@ -166,7 +175,6 @@ public enum X509SPKIExtractor: Sendable {
             throw SPKIPinningError.invalidCertificateDER
         }
 
-        // TBSCertificate is the first SEQUENCE inside Certificate
         let tbs = try readElement(in: bytes, at: certSeq.contentRange.lowerBound, limit: certSeq.contentRange.upperBound)
         guard tbs.tag == 0x30 else {
             throw SPKIPinningError.invalidCertificateDER
@@ -248,7 +256,6 @@ public enum X509SPKIExtractor: Sendable {
             contentLength = Int(lengthByte)
         } else {
             let numOctets = Int(lengthByte & 0x7F)
-            // Reject indefinite length (0) and excessively large lengths (> 4 bytes)
             guard numOctets >= 1, numOctets <= 4, contentStart + numOctets <= limit else {
                 throw SPKIPinningError.invalidCertificateDER
             }
@@ -282,26 +289,89 @@ public enum X509SPKIExtractor: Sendable {
         )
     }
 
+    /// Allocation-free RFC 5280 ASN.1 UTCTime (`0x17`) & GeneralizedTime (`0x18`, with optional fractional seconds) parser.
     private static func parseASN1Time(tag: UInt8, bytes: [UInt8]) -> Date? {
-        guard let raw = String(bytes: bytes, encoding: .ascii) else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-
-        if tag == 0x17 { // UTCTime: YYMMDDHHMMSSZ (RFC 5280: 50-99 => 1950-1999, 00-49 => 2000-2049)
-            formatter.dateFormat = "yyMMddHHmmss'Z'"
-            if raw.count >= 13, let yy = Int(raw.prefix(2)) {
-                let fullYearPrefix = yy >= 50 ? "19" : "20"
-                formatter.dateFormat = "yyyyMMddHHmmss'Z'"
-                return formatter.date(from: fullYearPrefix + raw)
+        guard let raw = String(bytes: bytes, encoding: .ascii),
+              raw.hasSuffix("Z") else {
+            return nil
+        }
+        let body = raw.dropLast() // strip trailing 'Z'
+        let parts = body.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        let mainDigits = String(parts[0])
+        var fractionalSeconds: TimeInterval = 0
+        if parts.count == 2 {
+            let fracStr = String(parts[1])
+            guard !fracStr.isEmpty, fracStr.allSatisfy(\.isNumber) else { return nil }
+            let padded = String((fracStr + "000000000").prefix(9))
+            if let nanos = Double(padded) {
+                fractionalSeconds = nanos / 1_000_000_000.0
             }
-            return formatter.date(from: raw)
         }
-        if tag == 0x18 { // GeneralizedTime: YYYYMMDDHHMMSSZ
-            formatter.dateFormat = "yyyyMMddHHmmss'Z'"
-            return formatter.date(from: raw)
+
+        let year: Int
+        let cursorDigits: Substring
+        if tag == 0x17 {
+            // UTCTime: YYMMDDHHMMSSZ (RFC 5280: 50..99 => 1950..1999, 00..49 => 2000..2049)
+            guard mainDigits.count == 12,
+                  parts.count == 1,
+                  let yy = Int(mainDigits.prefix(2)) else {
+                return nil
+            }
+            year = (yy >= 50 ? 1900 : 2000) + yy
+            cursorDigits = mainDigits.dropFirst(2)
+        } else if tag == 0x18 {
+            // GeneralizedTime: YYYYMMDDHHMMSS[.fff]Z
+            guard mainDigits.count == 14,
+                  let yyyy = Int(mainDigits.prefix(4)) else {
+                return nil
+            }
+            year = yyyy
+            cursorDigits = mainDigits.dropFirst(4)
+        } else {
+            return nil
         }
-        return nil
+
+        let chars = Array(cursorDigits)
+        guard chars.count == 10,
+              let month = Int(String(chars[0..<2])), (1...12).contains(month),
+              let day = Int(String(chars[2..<4])), (1...31).contains(day),
+              let hour = Int(String(chars[4..<6])), (0...23).contains(hour),
+              let minute = Int(String(chars[6..<8])), (0...59).contains(minute),
+              let second = Int(String(chars[8..<10])), (0...60).contains(second) else {
+            return nil
+        }
+
+        var dc = DateComponents()
+        dc.year = year
+        dc.month = month
+        dc.day = day
+        dc.hour = hour
+        dc.minute = minute
+        dc.second = min(second, 59)
+        dc.timeZone = TimeZone(secondsFromGMT: 0)
+        guard let baseDate = utcCalendar.date(from: dc) else { return nil }
+        // Reject calendar rollover (e.g. Feb 31 -> Mar 3)
+        let check = utcCalendar.dateComponents([.year, .month, .day], from: baseDate)
+        guard check.year == year, check.month == month, check.day == day else {
+            return nil
+        }
+        return fractionalSeconds > 0 ? baseDate.addingTimeInterval(fractionalSeconds) : baseDate
+    }
+
+    private static func decodeDirectoryString(tag: UInt8, bytes: ArraySlice<UInt8>) -> String? {
+        let data = Data(bytes)
+        switch tag {
+        case 0x1E: // BMPString (UTF-16BE, common in Windows AD CS enterprise PKI)
+            guard data.count.isMultiple(of: 2) else { return nil }
+            return String(data: data, encoding: .utf16BigEndian)
+        case 0x1C: // UniversalString (UTF-32BE)
+            guard data.count.isMultiple(of: 4) else { return nil }
+            return String(data: data, encoding: .utf32BigEndian)
+        case 0x14: // TeletexString / T61String
+            return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1)
+        default: // UTF8String (0x0C), PrintableString (0x13), IA5String (0x16)
+            return String(data: data, encoding: .utf8)
+        }
     }
 
     private static func parseSubjectSummary(in bytes: [UInt8], range: Range<Int>) -> String? {
@@ -329,7 +399,8 @@ public enum X509SPKIExtractor: Sendable {
                     continue
                 }
                 let oidBytes = Array(bytes[oidElem.contentRange])
-                let valString = String(bytes: bytes[valElem.contentRange], encoding: .utf8)
+                let valString = decodeDirectoryString(tag: valElem.tag, bytes: bytes[valElem.contentRange])?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 if oidBytes == commonNameOID, let valString, !valString.isEmpty {
                     commonName = valString
                 } else if oidBytes == organizationOID, let valString, !valString.isEmpty {
@@ -363,7 +434,6 @@ public enum X509SPKIExtractor: Sendable {
             guard var nextElem = try? readElement(in: bytes, at: innerCursor, limit: ext.contentRange.upperBound) else {
                 return false
             }
-            // Optional critical BOOLEAN (tag 0x01)
             if nextElem.tag == 0x01 {
                 innerCursor = nextElem.fullRange.upperBound
                 guard let octets = try? readElement(in: bytes, at: innerCursor, limit: ext.contentRange.upperBound) else {
@@ -371,7 +441,6 @@ public enum X509SPKIExtractor: Sendable {
                 }
                 nextElem = octets
             }
-            // extnValue OCTET STRING (tag 0x04) containing SEQUENCE { cA BOOLEAN DEFAULT FALSE, ... }
             guard nextElem.tag == 0x04,
                   let bcSeq = try? readElement(in: bytes, at: nextElem.contentRange.lowerBound, limit: nextElem.contentRange.upperBound),
                   bcSeq.tag == 0x30,
@@ -387,26 +456,28 @@ public enum X509SPKIExtractor: Sendable {
     }
 }
 
-/// Pure, deterministic SPKI pinning policy evaluator enforcing anti-MITM invariants:
-/// 1. When no pins exist for `host`, defer to system CA trust; if untrusted, reject with
-///    ``UntrustedCertificateInfo`` for L2 TOFU user confirmation.
-/// 2. When approved pins exist for `host`:
-///    - If leaf (`chain[0]`) SPKI matches an approved pin AND leaf is within its validity
-///      window, accept directly (TLS `CertificateVerify` proves leaf private key possession).
-///    - If only a non-leaf cert (`chain.dropFirst()`) matches an approved pin, cryptographic
-///      chain trust (`systemTrustEvaluator`) AND CA `basicConstraints` + validity MUST pass
-///      first — forged `[attackerLeaf, victimPinnedCert]` chains are ALWAYS rejected with
-///      ``SPKIPinningError/pinMismatch(_:)``.
+/// Deterministic SPKI pinning policy evaluator enforcing anti-MITM invariants:
+/// 1. When no pins exist for `(host, port)`, evaluates standard OS CA trust + SSL SAN hostname;
+///    if untrusted, rejects with ``UntrustedCertificateInfo`` for L2 TOFU confirmation.
+/// 2. When approved pins exist for `(host, port)`:
+///    - Leaf pin match (`chain[0]`): enforces validity window AND `SecPolicyCreateSSL(true, host)` SAN verification.
+///    - Non-leaf private CA pin match (`chain[idx]`, `idx >= 1`): enforces `basicConstraints.cA == true` +
+///      validity window on every intermediate AND injects the matched CA certificate via
+///      `SecTrustSetAnchorCertificates` + `SecTrustSetAnchorCertificatesOnly(_, true)` +
+///      `SecPolicyCreateSSL(true, host)` to verify full cryptographic chain signatures & leaf SAN!
 public enum SPKIPinningEvaluator: Sendable {
     public static func evaluate(
         host: String,
         certificateChainDER: [Data],
         approvedPins: Set<String>,
         now: Date = Date(),
-        systemTrustEvaluator: () -> Bool
+        systemTrustEvaluator: () -> Bool,
+        leafHostnameValidator: (() -> Bool)? = nil,
+        anchoredCATrustEvaluator: ((Int) -> Bool)? = nil
     ) -> SPKIPinningOutcome {
+        let canonicalHost = PairCodeURIValidator.canonicalHost(host)
         guard let leafDER = certificateChainDER.first else {
-            return .reject(.emptyCertificateChain(host: host))
+            return .reject(.emptyCertificateChain(host: canonicalHost))
         }
 
         let leafInfo: CertificateInspection
@@ -423,19 +494,32 @@ public enum SPKIPinningEvaluator: Sendable {
         )
 
         if !normalizedPins.isEmpty {
-            // Exact leaf SPKI match: check leaf validity window and accept.
+            // 1. Exact leaf SPKI match: check leaf validity window AND SSL SAN hostname policy.
             if normalizedPins.contains(leafInfo.spkiSHA256) {
                 guard isWithinValidityWindow(leafInfo, at: now) else {
-                    return .reject(.expiredOrNotYetValid(host: host, spkiSHA256: leafInfo.spkiSHA256))
+                    return .reject(.expiredOrNotYetValid(host: canonicalHost, spkiSHA256: leafInfo.spkiSHA256))
+                }
+                if let leafHostnameValidator, !leafHostnameValidator() {
+                    return .reject(
+                        .pinMismatch(
+                            SPKIPinMismatchInfo(
+                                host: canonicalHost,
+                                subject: leafInfo.subject,
+                                expectedPins: normalizedPins,
+                                actualSPKISHA256: leafInfo.spkiSHA256
+                            )
+                        )
+                    )
                 }
                 return .useCredential
             }
 
-            // Non-leaf match: MUST verify CA basicConstraints + validity for every intermediate up to
-            // the matched CA AND full cryptographic trust via systemTrustEvaluator (SecTrustEvaluateWithError).
-            var matchedCAValid = false
+            // 2. Non-leaf CA SPKI match: require CA basicConstraints + validity on every intermediate up to
+            // the pinned CA AND cryptographic chain + SAN trust anchored strictly at the matched CA.
+            var matchedCAIndex: Int?
             var allIntermediatesValidCA = true
-            for certDER in certificateChainDER.dropFirst() {
+            for (offset, certDER) in certificateChainDER.dropFirst().enumerated() {
+                let chainIndex = offset + 1
                 guard let info = try? X509SPKIExtractor.inspect(certificateDER: certDER),
                       info.isCA,
                       isWithinValidityWindow(info, at: now) else {
@@ -443,19 +527,24 @@ public enum SPKIPinningEvaluator: Sendable {
                     break
                 }
                 if normalizedPins.contains(info.spkiSHA256) {
-                    matchedCAValid = allIntermediatesValidCA
+                    if allIntermediatesValidCA {
+                        matchedCAIndex = chainIndex
+                    }
                     break
                 }
             }
 
-            if matchedCAValid && isWithinValidityWindow(leafInfo, at: now) && systemTrustEvaluator() {
-                return .useCredential
+            if let caIndex = matchedCAIndex, isWithinValidityWindow(leafInfo, at: now) {
+                let trustPassed = anchoredCATrustEvaluator?(caIndex) ?? systemTrustEvaluator()
+                if trustPassed {
+                    return .useCredential
+                }
             }
 
             return .reject(
                 .pinMismatch(
                     SPKIPinMismatchInfo(
-                        host: host,
+                        host: canonicalHost,
                         subject: leafInfo.subject,
                         expectedPins: normalizedPins,
                         actualSPKISHA256: leafInfo.spkiSHA256
@@ -472,13 +561,92 @@ public enum SPKIPinningEvaluator: Sendable {
         return .reject(
             .untrustedCertificate(
                 UntrustedCertificateInfo(
-                    host: host,
+                    host: canonicalHost,
                     subject: leafInfo.subject,
                     spkiSHA256: leafInfo.spkiSHA256,
                     validUntil: leafInfo.notAfter
                 )
             )
         )
+    }
+
+    /// Evaluates a live Apple `SecTrust` handshake object with real `SecPolicyCreateSSL(true, host)`
+    /// SAN hostname checking and `SecTrustSetAnchorCertificates` private-CA anchoring.
+    public static func evaluateServerTrust(
+        _ serverTrust: SecTrust,
+        host: String,
+        approvedPins: Set<String>,
+        now: Date? = nil
+    ) -> SPKIPinningOutcome {
+        let canonicalHost = PairCodeURIValidator.canonicalHost(host)
+        guard let chain = SecTrustCopyCertificateChain(serverTrust) as? [SecCertificate],
+              !chain.isEmpty else {
+            return .reject(.emptyCertificateChain(host: canonicalHost))
+        }
+        let chainDER = chain.map { SecCertificateCopyData($0) as Data }
+        let evaluationDate = now ?? Date()
+
+        return evaluate(
+            host: canonicalHost,
+            certificateChainDER: chainDER,
+            approvedPins: approvedPins,
+            now: evaluationDate,
+            systemTrustEvaluator: {
+                evaluateSSLTrust(
+                    certificates: chain,
+                    anchors: nil,
+                    host: canonicalHost,
+                    verifyDate: now
+                )
+            },
+            leafHostnameValidator: {
+                evaluateSSLTrust(
+                    certificates: [chain[0]],
+                    anchors: [chain[0]],
+                    host: canonicalHost,
+                    verifyDate: now
+                )
+            },
+            anchoredCATrustEvaluator: { caIndex in
+                guard caIndex < chain.count else { return false }
+                let subChain = Array(chain[0...caIndex])
+                let anchorCA = chain[caIndex]
+                return evaluateSSLTrust(
+                    certificates: subChain,
+                    anchors: [anchorCA],
+                    host: canonicalHost,
+                    verifyDate: now
+                )
+            }
+        )
+    }
+
+    private static func evaluateSSLTrust(
+        certificates: [SecCertificate],
+        anchors: [SecCertificate]?,
+        host: String,
+        verifyDate: Date?
+    ) -> Bool {
+        let sslPolicy = SecPolicyCreateSSL(true, host as CFString)
+        var scopedTrust: SecTrust?
+        let createStatus = SecTrustCreateWithCertificates(
+            certificates as CFArray,
+            sslPolicy,
+            &scopedTrust
+        )
+        guard createStatus == errSecSuccess, let trust = scopedTrust else {
+            return false
+        }
+        if let anchors {
+            guard SecTrustSetAnchorCertificates(trust, anchors as CFArray) == errSecSuccess,
+                  SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess else {
+                return false
+            }
+        }
+        if let verifyDate {
+            _ = SecTrustSetVerifyDate(trust, verifyDate as CFDate)
+        }
+        return SecTrustEvaluateWithError(trust, nil)
     }
 
     private static func isWithinValidityWindow(_ info: CertificateInspection, at now: Date) -> Bool {
@@ -489,16 +657,30 @@ public enum SPKIPinningEvaluator: Sendable {
     }
 }
 
-/// `URLSessionDelegate` implementing per-server SPKI SHA-256 pinning and TOFU capture
-/// for private-LAN self-signed FDBase deployments.
+/// `URLSessionDelegate` implementing per-server `(canonicalHost, port)` SPKI SHA-256 pinning,
+/// private-CA `SecTrust` anchoring, leaf SAN hostname verification, and thread-safe FIFO
+/// per-host TLS rejection queueing for concurrent requests.
 // safety-audit: NSObject subclass required by URLSessionDelegate; all mutable state is guarded by OSAllocatedUnfairLock.
 public final class SPKIPinningDelegate: NSObject, URLSessionDelegate, SPKIPinRegistrarProtocol, @unchecked Sendable {
+    private struct HostPortKey: Sendable, Hashable {
+        let host: String
+        let port: Int
+    }
+
+    private struct EndpointBinding: Sendable, Hashable {
+        let host: String
+        let port: Int?
+    }
+
     private struct State: Sendable {
         var pinsByServerID: [String: Set<String>] = [:]
-        var hostByServerID: [String: String] = [:]
-        var pinsByHost: [String: Set<String>] = [:]
-        var lastErrorByHost: [String: SPKIPinningError] = [:]
+        var endpointByServerID: [String: EndpointBinding] = [:]
+        var pinsByHostPort: [HostPortKey: Set<String>] = [:]
+        var pinsByHostFallback: [String: Set<String>] = [:]
+        var errorQueueByHost: [String: [SPKIPinningError]] = [:]
     }
+
+    private static let maxQueuedErrorsPerHost = 32
 
     private let state = OSAllocatedUnfairLock<State>(initialState: State())
     private let credentialVault: (any CredentialVaultProtocol)?
@@ -509,7 +691,16 @@ public final class SPKIPinningDelegate: NSObject, URLSessionDelegate, SPKIPinReg
     }
 
     public func registerPins(_ pins: Set<String>, for serverID: String, host: String) async throws {
-        let normalizedHost = Self.normalizeHost(host)
+        try await registerPins(pins, for: serverID, host: host, port: nil)
+    }
+
+    public func registerPins(
+        _ pins: Set<String>,
+        for serverID: String,
+        host: String,
+        port: Int?
+    ) async throws {
+        let binding = Self.parseEndpointBinding(rawHost: host, explicitPort: port)
         let normalizedPins = Set(
             pins.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
@@ -521,7 +712,7 @@ public final class SPKIPinningDelegate: NSObject, URLSessionDelegate, SPKIPinReg
 
         state.withLock { store in
             store.pinsByServerID[serverID] = normalizedPins
-            store.hostByServerID[serverID] = normalizedHost
+            store.endpointByServerID[serverID] = binding
             Self.rebuildHostIndex(&store)
         }
     }
@@ -550,45 +741,81 @@ public final class SPKIPinningDelegate: NSObject, URLSessionDelegate, SPKIPinReg
         }
         state.withLock { store in
             store.pinsByServerID.removeValue(forKey: serverID)
-            store.hostByServerID.removeValue(forKey: serverID)
+            store.endpointByServerID.removeValue(forKey: serverID)
             Self.rebuildHostIndex(&store)
         }
     }
 
     /// Loads persisted SPKI pins for `serverID` from the credential vault into the
-    /// synchronous TLS challenge lookup table for `host`.
-    public func hydratePinsFromVault(serverID: String, host: String) async throws {
+    /// synchronous TLS challenge lookup table for `(canonicalHost, port)`.
+    public func hydratePinsFromVault(serverID: String, host: String, port: Int? = nil) async throws {
         guard let credentialVault else { return }
         let persisted = try await credentialVault.readSPKIPins(for: serverID)
-        let normalizedHost = Self.normalizeHost(host)
+        let binding = Self.parseEndpointBinding(rawHost: host, explicitPort: port)
         state.withLock { store in
             store.pinsByServerID[serverID] = persisted
-            store.hostByServerID[serverID] = normalizedHost
+            store.endpointByServerID[serverID] = binding
             Self.rebuildHostIndex(&store)
         }
     }
 
-    public func approvedPins(forHost host: String) -> Set<String> {
-        let normalized = Self.normalizeHost(host)
-        return state.withLock { $0.pinsByHost[normalized] ?? [] }
+    public func approvedPins(forHost host: String, port: Int? = nil) -> Set<String> {
+        let binding = Self.parseEndpointBinding(rawHost: host, explicitPort: port)
+        return state.withLock { store in
+            if let resolvedPort = binding.port, resolvedPort > 0 {
+                let key = HostPortKey(host: binding.host, port: resolvedPort)
+                if let exact = store.pinsByHostPort[key], !exact.isEmpty {
+                    return exact
+                }
+            }
+            if let fallback = store.pinsByHostFallback[binding.host], !fallback.isEmpty {
+                return fallback
+            }
+            if binding.port == nil {
+                // Host-only inspection query aggregates port-specific registrations when no portless rule exists
+                var combined: Set<String> = []
+                for (key, pins) in store.pinsByHostPort where key.host == binding.host {
+                    combined.formUnion(pins)
+                }
+                return combined
+            }
+            return []
+        }
     }
 
-    /// Atomically retrieves and clears the last TLS rejection recorded for `host`
-    /// so `FDBNetworking` can map a cancelled challenge to `FDBAppError.spkiPinMismatch`
-    /// or `FDBAppError.tlsError` (TOFU).
+    /// Pops the oldest queued TLS rejection for `host` in FIFO order so concurrent failing
+    /// requests each receive their exact `SPKIPinningError` without racing a single slot.
     public func consumeLastTLSError(forHost host: String) -> SPKIPinningError? {
-        let normalized = Self.normalizeHost(host)
-        return state.withLock { $0.lastErrorByHost.removeValue(forKey: normalized) }
+        let canonical = PairCodeURIValidator.canonicalHost(host)
+        return state.withLock { store in
+            guard var queue = store.errorQueueByHost[canonical], !queue.isEmpty else {
+                return nil
+            }
+            let first = queue.removeFirst()
+            if queue.isEmpty {
+                store.errorQueueByHost.removeValue(forKey: canonical)
+            } else {
+                store.errorQueueByHost[canonical] = queue
+            }
+            return first
+        }
     }
 
     public func peekLastTLSError(forHost host: String) -> SPKIPinningError? {
-        let normalized = Self.normalizeHost(host)
-        return state.withLock { $0.lastErrorByHost[normalized] }
+        let canonical = PairCodeURIValidator.canonicalHost(host)
+        return state.withLock { $0.errorQueueByHost[canonical]?.first }
     }
 
     public func recordTLSError(_ error: SPKIPinningError, forHost host: String) {
-        let normalized = Self.normalizeHost(host)
-        state.withLock { $0.lastErrorByHost[normalized] = error }
+        let canonical = PairCodeURIValidator.canonicalHost(host)
+        state.withLock { store in
+            var queue = store.errorQueueByHost[canonical] ?? []
+            if queue.count >= Self.maxQueuedErrorsPerHost {
+                queue.removeFirst()
+            }
+            queue.append(error)
+            store.errorQueueByHost[canonical] = queue
+        }
     }
 
     // MARK: - URLSessionDelegate
@@ -604,53 +831,71 @@ public final class SPKIPinningDelegate: NSObject, URLSessionDelegate, SPKIPinReg
             return
         }
 
-        let host = Self.normalizeHost(challenge.protectionSpace.host)
-        let approved = approvedPins(forHost: host)
-        let chainDER = Self.extractCertificateChainDER(from: serverTrust)
+        let canonicalHost = PairCodeURIValidator.canonicalHost(challenge.protectionSpace.host)
+        let challengePort = challenge.protectionSpace.port > 0 ? challenge.protectionSpace.port : nil
+        let approved = approvedPins(forHost: canonicalHost, port: challengePort)
 
-        let outcome = SPKIPinningEvaluator.evaluate(
-            host: host,
-            certificateChainDER: chainDER,
-            approvedPins: approved,
-            systemTrustEvaluator: {
-                SecTrustEvaluateWithError(serverTrust, nil)
-            }
+        let outcome = SPKIPinningEvaluator.evaluateServerTrust(
+            serverTrust,
+            host: canonicalHost,
+            approvedPins: approved
         )
 
         switch outcome {
         case .useCredential:
-            state.withLock { _ = $0.lastErrorByHost.removeValue(forKey: host) }
+            state.withLock { _ = $0.errorQueueByHost.removeValue(forKey: canonicalHost) }
             completionHandler(.useCredential, URLCredential(trust: serverTrust))
 
         case .performDefaultHandling:
-            state.withLock { _ = $0.lastErrorByHost.removeValue(forKey: host) }
+            state.withLock { _ = $0.errorQueueByHost.removeValue(forKey: canonicalHost) }
             completionHandler(.performDefaultHandling, nil)
 
         case let .reject(pinningError):
-            state.withLock { $0.lastErrorByHost[host] = pinningError }
+            recordTLSError(pinningError, forHost: canonicalHost)
             completionHandler(.cancelAuthenticationChallenge, nil)
         }
     }
 
-    private static func extractCertificateChainDER(from trust: SecTrust) -> [Data] {
-        guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate] else {
-            return []
+    private static func parseEndpointBinding(rawHost: String, explicitPort: Int?) -> EndpointBinding {
+        let trimmed = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains("://"), let components = URLComponents(string: trimmed), let parsedHost = components.host {
+            let resolvedPort = explicitPort ?? components.port
+            return EndpointBinding(host: PairCodeURIValidator.canonicalHost(parsedHost), port: resolvedPort)
         }
-        return chain.map { SecCertificateCopyData($0) as Data }
-    }
-
-    private static func normalizeHost(_ host: String) -> String {
-        host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if explicitPort == nil,
+           !trimmed.hasPrefix("["),
+           trimmed.filter({ $0 == ":" }).count == 1 {
+            let parts = trimmed.split(separator: ":", maxSplits: 1)
+            if parts.count == 2, let inlinePort = Int(parts[1]), (1...65_535).contains(inlinePort) {
+                return EndpointBinding(host: PairCodeURIValidator.canonicalHost(String(parts[0])), port: inlinePort)
+            }
+        }
+        if explicitPort == nil,
+           trimmed.hasPrefix("["),
+           let closeBracket = trimmed.firstIndex(of: "]") {
+            let inside = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeBracket])
+            let remainder = trimmed[trimmed.index(after: closeBracket)...]
+            if remainder.hasPrefix(":"), let inlinePort = Int(remainder.dropFirst()), (1...65_535).contains(inlinePort) {
+                return EndpointBinding(host: PairCodeURIValidator.canonicalHost(inside), port: inlinePort)
+            }
+        }
+        return EndpointBinding(host: PairCodeURIValidator.canonicalHost(trimmed), port: explicitPort)
     }
 
     private static func rebuildHostIndex(_ store: inout State) {
-        var rebuilt: [String: Set<String>] = [:]
-        for (serverID, host) in store.hostByServerID {
-            guard !host.isEmpty, let pins = store.pinsByServerID[serverID], !pins.isEmpty else {
+        var rebuiltPortMap: [HostPortKey: Set<String>] = [:]
+        var rebuiltHostFallback: [String: Set<String>] = [:]
+        for (serverID, binding) in store.endpointByServerID {
+            guard !binding.host.isEmpty, let pins = store.pinsByServerID[serverID], !pins.isEmpty else {
                 continue
             }
-            rebuilt[host, default: []].formUnion(pins)
+            if let port = binding.port, port > 0 {
+                rebuiltPortMap[HostPortKey(host: binding.host, port: port), default: []].formUnion(pins)
+            } else {
+                rebuiltHostFallback[binding.host, default: []].formUnion(pins)
+            }
         }
-        store.pinsByHost = rebuilt
+        store.pinsByHostPort = rebuiltPortMap
+        store.pinsByHostFallback = rebuiltHostFallback
     }
 }

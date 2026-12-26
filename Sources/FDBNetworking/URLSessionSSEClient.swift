@@ -1,6 +1,7 @@
 import FDBCore
 import FDBSecurity
 import Foundation
+import os
 
 /// Coordinates foreground/background lifecycle (`ScenePhase`) for ``URLSessionSSEClient``
 /// so SSE streams suspend cleanly in background and resume with `Last-Event-ID` on foreground.
@@ -113,14 +114,112 @@ public struct FullJitterExponentialBackoff: SSEReconnectBackoffProtocol, Sendabl
     }
 }
 
+/// Chunked UTF-8 byte scanner implementing WHATWG EventSource §9.2.5 / §9.2.6 framing:
+/// - Scans incoming `Data` chunks in bulk without single-byte async iterator overhead.
+/// - Strips optional leading UTF-8 BOM (`0xEF 0xBB 0xBF`) even when split across chunks.
+/// - Splits lines on `\r\n`, `\n`, and standalone `\r` (including cross-chunk `\r` + `\n`).
+/// - Preserves multi-byte UTF-8 CJK/Emoji scalars split across arbitrary TCP chunk boundaries.
+/// - Enforces a strict `maxLineBytes` (default `1 MiB`) cap against memory exhaustion.
+/// - Strictly discards incomplete trailing bytes at EOF per WHATWG §9.2.6.
+public struct SSEChunkScanner: Sendable {
+    public static let defaultMaxLineBytes = 1_048_576
+
+    private let maxLineBytes: Int
+    private var lineBytes: [UInt8] = []
+    private var bomBuffer: [UInt8] = []
+    private var bomChecked = false
+    private var pendingCR = false
+
+    public init(maxLineBytes: Int = SSEChunkScanner.defaultMaxLineBytes) {
+        self.maxLineBytes = max(64, maxLineBytes)
+        self.lineBytes.reserveCapacity(512)
+    }
+
+    /// Scans a raw `Data` chunk and returns all complete UTF-8 lines (without `\r`/`\n` terminators).
+    /// Throws `FDBAppError.httpStatus(413, ...)` if any single line exceeds `maxLineBytes`.
+    public mutating func feedChunk(_ chunk: Data) throws -> [String] {
+        guard !chunk.isEmpty else { return [] }
+        var lines: [String] = []
+
+        return try chunk.withUnsafeBytes { rawBuffer -> [String] in
+            let ptr = rawBuffer.bindMemory(to: UInt8.self)
+            var index = 0
+            let count = ptr.count
+
+            while index < count {
+                let byte = ptr[index]
+                index += 1
+
+                if !bomChecked {
+                    bomBuffer.append(byte)
+                    if bomBuffer.count == 1 && bomBuffer[0] == 0xEF {
+                        continue
+                    }
+                    if bomBuffer.count == 2 && bomBuffer[0] == 0xEF && bomBuffer[1] == 0xBB {
+                        continue
+                    }
+                    bomChecked = true
+                    let buffered = bomBuffer
+                    bomBuffer.removeAll(keepingCapacity: false)
+                    if buffered.count == 3 && buffered[0] == 0xEF && buffered[1] == 0xBB && buffered[2] == 0xBF {
+                        // Leading UTF-8 BOM stripped cleanly
+                        continue
+                    }
+                    for b in buffered {
+                        try processPostBOMByte(b, lines: &lines)
+                    }
+                    continue
+                }
+
+                try processPostBOMByte(byte, lines: &lines)
+            }
+            return lines
+        }
+    }
+
+    /// Finalizes any 1–2 buffered non-BOM bytes at stream end and discards incomplete lines per WHATWG §9.2.6.
+    public mutating func discardIncompleteAtEOF() {
+        bomBuffer.removeAll(keepingCapacity: false)
+        lineBytes.removeAll(keepingCapacity: false)
+        pendingCR = false
+        bomChecked = true
+    }
+
+    private mutating func processPostBOMByte(_ byte: UInt8, lines: inout [String]) throws {
+        if pendingCR {
+            pendingCR = false
+            if byte == 0x0A {
+                // Second byte of cross-chunk CRLF whose CR already emitted the line
+                return
+            }
+        }
+
+        if byte == 0x0D {
+            lines.append(String(decoding: lineBytes, as: UTF8.self))
+            lineBytes.removeAll(keepingCapacity: true)
+            pendingCR = true
+        } else if byte == 0x0A {
+            lines.append(String(decoding: lineBytes, as: UTF8.self))
+            lineBytes.removeAll(keepingCapacity: true)
+        } else {
+            if lineBytes.count >= maxLineBytes {
+                throw FDBAppError.httpStatus(413, rawBody: "sse_line_exceeds_max_bytes")
+            }
+            lineBytes.append(byte)
+        }
+    }
+}
+
 /// Pure RFC 8895 / WHATWG EventSource line-by-line SSE frame parser.
-/// Handles multi-line `data:` joined by `\n`, `event:`, `id:`, `retry:`, ignores `:` comments,
-/// and extracts numeric `seq` from `id` or JSON payload `{"seq": ...}`.
+/// Handles multi-line `data:` joined by `\n`, `event:` (including empty reset to `"message"`),
+/// `id:` (including empty `id:` reset and `\0` rejection), `retry:`, ignores `:` comments,
+/// and extracts numeric `seq` without full JSON AST decoding overhead.
 public struct SSELineParser: Sendable {
     public static let defaultEventType = "message"
 
     private var eventName: String = defaultEventType
     private var eventID: String?
+    private var sawIDField = false
     private var retryMs: Int64?
     private var dataLines: [String] = []
     private var hasFieldsInFrame = false
@@ -128,46 +227,52 @@ public struct SSELineParser: Sendable {
     public init() {}
 
     /// Feeds one decoded UTF-8 line (without trailing `\r`/`\n`). Returns a completed ``SSEFrame``
-    /// whenever an empty delimiter line closes a non-empty frame.
+    /// ONLY when an empty delimiter line closes a non-empty frame (WHATWG §9.2.6).
     public mutating func feedLine(_ line: String) -> SSEFrame? {
-        if line.isEmpty {
+        var normalizedLine = line
+        if normalizedLine.hasPrefix("\u{FEFF}") && !hasFieldsInFrame {
+            normalizedLine.removeFirst()
+        }
+
+        if normalizedLine.isEmpty {
             return dispatchPendingFrame()
         }
-        if line.hasPrefix(":") {
+        if normalizedLine.hasPrefix(":") {
             // Comment / heartbeat ping
             return nil
         }
 
         let field: String
         let value: String
-        if let colonIndex = line.firstIndex(of: ":") {
-            field = String(line[..<colonIndex])
-            var afterColon = line[line.index(after: colonIndex)...]
+        if let colonIndex = normalizedLine.firstIndex(of: ":") {
+            field = String(normalizedLine[..<colonIndex])
+            var afterColon = normalizedLine[normalizedLine.index(after: colonIndex)...]
             if afterColon.first == " " {
                 afterColon = afterColon.dropFirst()
             }
             value = String(afterColon)
         } else {
-            field = line
+            field = normalizedLine
             value = ""
         }
 
         switch field {
         case "event":
-            if !value.isEmpty {
-                eventName = value
-                hasFieldsInFrame = true
-            }
+            // Empty `event:` resets the frame's event type back to default "message"
+            eventName = value.isEmpty ? Self.defaultEventType : value
+            hasFieldsInFrame = true
         case "data":
             dataLines.append(value)
             hasFieldsInFrame = true
         case "id":
             if !value.contains("\0") {
+                // Empty `id:` explicitly emits `""` so cursor tracking clears `Last-Event-ID`
                 eventID = value
+                sawIDField = true
                 hasFieldsInFrame = true
             }
         case "retry":
-            if let parsed = Int64(value), parsed > 0 {
+            if !value.isEmpty, value.allSatisfy({ $0 >= "0" && $0 <= "9" }), let parsed = Int64(value), parsed > 0 {
                 retryMs = parsed
                 hasFieldsInFrame = true
             }
@@ -177,24 +282,22 @@ public struct SSELineParser: Sendable {
         return nil
     }
 
-    /// Flushes any trailing frame buffered at stream EOF (when server omits final blank line).
-    public mutating func flushEOF() -> SSEFrame? {
-        guard !dataLines.isEmpty else {
-            resetFrame()
-            return nil
-        }
-        return dispatchPendingFrame()
+    /// Discards any buffered partial frame on unexpected EOF per WHATWG §9.2.6
+    /// (never dispatches truncated frames or advances `Last-Event-ID`).
+    public mutating func resetOnEOF() {
+        resetFrame()
     }
 
     private mutating func dispatchPendingFrame() -> SSEFrame? {
-        guard hasFieldsInFrame && (!dataLines.isEmpty || eventName != Self.defaultEventType || eventID != nil) else {
+        guard hasFieldsInFrame && (!dataLines.isEmpty || eventName != Self.defaultEventType || sawIDField) else {
             resetFrame()
             return nil
         }
         let joinedData = dataLines.joined(separator: "\n")
-        let seq = eventID.flatMap(Int64.init) ?? Self.extractSeqFromJSON(joinedData)
+        let numericIDSeq = (eventID?.isEmpty == false) ? eventID.flatMap(Int64.init) : nil
+        let seq = numericIDSeq ?? Self.extractSeqFromJSON(joinedData)
         let frame = SSEFrame(
-            id: eventID,
+            id: sawIDField ? (eventID ?? "") : nil,
             event: eventName,
             data: joinedData,
             retryMs: retryMs,
@@ -207,20 +310,173 @@ public struct SSELineParser: Sendable {
     private mutating func resetFrame() {
         eventName = Self.defaultEventType
         eventID = nil
+        sawIDField = false
         retryMs = nil
         dataLines.removeAll(keepingCapacity: true)
         hasFieldsInFrame = false
     }
 
+    /// Allocation-light top-level `"seq"` extractor avoiding full `[String: AnyJSONValue]` tree decoding on large frames.
     public static func extractSeqFromJSON(_ data: String) -> Int64? {
-        let trimmed = data.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("{"), let raw = trimmed.data(using: .utf8) else { return nil }
-        guard let obj = try? JSONDecoder().decode([String: AnyJSONValue].self, from: raw) else { return nil }
+        let utf8 = Array(data.utf8)
+        var start = 0
+        while start < utf8.count && (utf8[start] == 0x20 || utf8[start] == 0x09 || utf8[start] == 0x0A || utf8[start] == 0x0D) {
+            start += 1
+        }
+        guard start < utf8.count, utf8[start] == 0x7B else { // '{'
+            return nil
+        }
+
+        if let fast = fastScanTopLevelSeq(in: utf8, from: start) {
+            return fast
+        }
+        guard let raw = data.data(using: .utf8),
+              let obj = try? JSONDecoder().decode([String: AnyJSONValue].self, from: raw) else {
+            return nil
+        }
         return obj["seq"]?.intValue
+    }
+
+    private static func fastScanTopLevelSeq(in bytes: [UInt8], from rootBraceIndex: Int) -> Int64? {
+        var i = rootBraceIndex + 1
+        let n = bytes.count
+        var depth = 1
+
+        while i < n {
+            let b = bytes[i]
+            if b == 0x22 { // '"'
+                let strStart = i + 1
+                i += 1
+                var hasEscape = false
+                while i < n {
+                    if bytes[i] == 0x5C { // '\\'
+                        hasEscape = true
+                        i += 2
+                        continue
+                    }
+                    if bytes[i] == 0x22 {
+                        break
+                    }
+                    i += 1
+                }
+                let strEnd = i
+                i += 1 // past closing '"'
+
+                if depth == 1 && !hasEscape && (strEnd - strStart) == 3
+                    && bytes[strStart] == 0x73 && bytes[strStart + 1] == 0x65 && bytes[strStart + 2] == 0x71 { // "seq"
+                    while i < n && (bytes[i] == 0x20 || bytes[i] == 0x09 || bytes[i] == 0x0A || bytes[i] == 0x0D) {
+                        i += 1
+                    }
+                    if i < n && bytes[i] == 0x3A { // ':'
+                        i += 1
+                        while i < n && (bytes[i] == 0x20 || bytes[i] == 0x09 || bytes[i] == 0x0A || bytes[i] == 0x0D) {
+                            i += 1
+                        }
+                        let numStart = i
+                        if i < n && bytes[i] == 0x2D {
+                            i += 1
+                        }
+                        let digitStart = i
+                        while i < n && bytes[i] >= 0x30 && bytes[i] <= 0x39 {
+                            i += 1
+                        }
+                        if i > digitStart,
+                           let numStr = String(bytes: bytes[numStart..<i], encoding: .ascii),
+                           let parsed = Int64(numStr) {
+                            return parsed
+                        }
+                    }
+                }
+                continue
+            }
+            if b == 0x7B || b == 0x5B { // '{' or '['
+                depth += 1
+            } else if b == 0x7D || b == 0x5D { // '}' or ']'
+                depth -= 1
+                if depth <= 0 {
+                    break
+                }
+            }
+            i += 1
+        }
+        return nil
     }
 }
 
-/// Zero-dependency native `URLSession.bytes(for:)` SSE engine conforming to ``FDBSSEClientProtocol``.
+private enum SSEDataStreamEvent: Sendable {
+    case response(HTTPURLResponse)
+    case chunk(Data)
+    case completed((any Error)?)
+}
+
+// safety-audit: NSObject URLSessionDataDelegate forwarding immutable Data chunks into thread-safe AsyncStream.Continuation.
+private final class SSETaskStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let continuation: AsyncStream<SSEDataStreamEvent>.Continuation
+    private let pinningDelegate: SPKIPinningDelegate?
+    private let activityTimestampNs: OSAllocatedUnfairLock<UInt64>
+
+    init(
+        continuation: AsyncStream<SSEDataStreamEvent>.Continuation,
+        pinningDelegate: SPKIPinningDelegate?,
+        activityTimestampNs: OSAllocatedUnfairLock<UInt64>
+    ) {
+        self.continuation = continuation
+        self.pinningDelegate = pinningDelegate
+        self.activityTimestampNs = activityTimestampNs
+        super.init()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if let pinningDelegate {
+            pinningDelegate.urlSession(session, didReceive: challenge, completionHandler: completionHandler)
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        bumpActivity()
+        if let http = response as? HTTPURLResponse {
+            continuation.yield(.response(http))
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        bumpActivity()
+        if !data.isEmpty {
+            continuation.yield(.chunk(data))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        bumpActivity()
+        continuation.yield(.completed(error))
+        continuation.finish()
+    }
+
+    private func bumpActivity() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        activityTimestampNs.withLock { $0 = now }
+    }
+}
+
+/// Zero-dependency chunked `URLSession` SSE engine conforming to ``FDBSSEClientProtocol`` with:
+/// - WHATWG §9.2.6 strict framing (zero partial-frame emission on mid-stream disconnect)
+/// - Chunked `Data` scanning (`1 MiB` line guard, `\r\n`/`\n`/`\r`, UTF-8 BOM, split multi-byte UTF-8)
+/// - Single-flight 401 token refresh via ``UnauthorizedCoordinator``
+/// - `45s` heartbeat idle watchdog against half-open Wi-Fi/5G sockets
+/// - `NWPathMonitor` instant backoff wakeup on network switch
 public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
     public typealias SleepClosure = @Sendable (UInt64) async throws -> Void
 
@@ -237,14 +493,23 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
     ]
 
     public static let defaultBackgroundGraceNanoseconds: UInt64 = 15_000_000_000
+    public static let defaultHeartbeatTimeoutNanoseconds: UInt64 = 45_000_000_000
+    public static let defaultMaxBufferedFrames: Int = 2_048
 
     private let session: URLSession
+    private let ownsSession: Bool
     private let credentialVault: any CredentialVaultProtocol
     private let pinningDelegate: SPKIPinningDelegate?
+    private let unauthorizedCoordinator: UnauthorizedCoordinator
     private let lifecycleController: SSELifecycleController
+    private let pathObserver: (any NetworkPathObserving)?
+    private let ownsPathObserver: Bool
     private let backoff: any SSEReconnectBackoffProtocol
     private let sleep: SleepClosure
     private let backgroundGraceNanoseconds: UInt64
+    private let heartbeatTimeoutNanoseconds: UInt64
+    private let maxLineBytes: Int
+    private let maxBufferedFrames: Int
     private let userAgent: String
     private let logger: any SafeLoggerProtocol
 
@@ -252,31 +517,71 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
         session: URLSession? = nil,
         credentialVault: any CredentialVaultProtocol,
         pinningDelegate: SPKIPinningDelegate? = nil,
+        unauthorizedCoordinator: UnauthorizedCoordinator = UnauthorizedCoordinator(),
         lifecycleController: SSELifecycleController = SSELifecycleController(isForeground: true),
+        pathObserver: (any NetworkPathObserving)? = nil,
+        enableSystemPathMonitor: Bool = true,
         backoff: any SSEReconnectBackoffProtocol = FullJitterExponentialBackoff(),
         sleep: @escaping SleepClosure = { try await Task.sleep(nanoseconds: $0) },
         backgroundGraceNanoseconds: UInt64 = URLSessionSSEClient.defaultBackgroundGraceNanoseconds,
+        heartbeatTimeoutNanoseconds: UInt64 = URLSessionSSEClient.defaultHeartbeatTimeoutNanoseconds,
+        maxLineBytes: Int = SSEChunkScanner.defaultMaxLineBytes,
+        maxBufferedFrames: Int = URLSessionSSEClient.defaultMaxBufferedFrames,
         userAgent: String = URLSessionFDBAPIClient.defaultUserAgent,
+        clientVersion: String? = nil,
         logger: any SafeLoggerProtocol = SafeLogger()
     ) {
         if let session {
             self.session = session
+            self.ownsSession = false
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.httpShouldSetCookies = false
             config.httpCookieAcceptPolicy = .never
             config.timeoutIntervalForRequest = 300
             config.timeoutIntervalForResource = 0
+            #if os(iOS)
+            config.multipathServiceType = .handover
+            #endif
             self.session = URLSession(configuration: config, delegate: pinningDelegate, delegateQueue: nil)
+            self.ownsSession = true
         }
         self.credentialVault = credentialVault
         self.pinningDelegate = pinningDelegate
+        self.unauthorizedCoordinator = unauthorizedCoordinator
         self.lifecycleController = lifecycleController
+        if let pathObserver {
+            self.pathObserver = pathObserver
+            self.ownsPathObserver = false
+        } else if enableSystemPathMonitor && session == nil {
+            self.pathObserver = SystemNetworkPathObserver()
+            self.ownsPathObserver = true
+        } else {
+            self.pathObserver = nil
+            self.ownsPathObserver = false
+        }
         self.backoff = backoff
         self.sleep = sleep
         self.backgroundGraceNanoseconds = backgroundGraceNanoseconds
-        self.userAgent = userAgent
+        self.heartbeatTimeoutNanoseconds = heartbeatTimeoutNanoseconds
+        self.maxLineBytes = max(64, maxLineBytes)
+        self.maxBufferedFrames = max(16, maxBufferedFrames)
+        if let clientVersion, userAgent == URLSessionFDBAPIClient.defaultUserAgent {
+            self.userAgent = URLSessionFDBAPIClient.makeUserAgent(clientVersion: clientVersion)
+        } else {
+            self.userAgent = userAgent
+        }
         self.logger = logger
+    }
+
+    /// Explicitly invalidates owned URLSession and NWPathMonitor resources during teardown.
+    public func invalidate() {
+        if ownsPathObserver {
+            pathObserver?.stop()
+        }
+        if ownsSession {
+            session.invalidateAndCancel()
+        }
     }
 
     public func streamConversationEvents(
@@ -307,9 +612,6 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
         )
     }
 
-    /// Streams SSE frames from a control-plane authenticated extension proxy route
-    /// (`/api/v1/ext/routes/<slug>/<path>`), failing closed on invalid slugs/paths or
-    /// HTTP 404/501 when the extension plugin is not installed.
     public func streamExtensionEvents(
         endpoint: ServerEndpoint,
         slug: String,
@@ -358,7 +660,7 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
         extraQueryItems: [URLQueryItem] = [],
         extensionSlug: String? = nil
     ) -> AsyncThrowingStream<SSEFrame, any Error> {
-        AsyncThrowingStream { continuation in
+        AsyncThrowingStream(bufferingPolicy: .bufferingNewest(maxBufferedFrames)) { continuation in
             let task = Task {
                 await self.runStreamLoop(
                     endpoint: endpoint,
@@ -378,13 +680,20 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
 
     // MARK: - Internal Reconnect Loop
 
-    private enum AttemptOutcome {
+    private enum AttemptOutcome: Sendable {
         case terminalEvent
-        case authTerminated(Int)
+        case unauthorized(Int, seenGeneration: UInt64)
+        case forbidden(Int)
         case pluginUnavailable(String, Int)
-        case tlsFailure(FDBAppError)
+        case unrecoverableError(FDBAppError)
         case backgroundSuspended(lastEventID: String?, lastSeq: Int64?)
-        case disconnected(lastEventID: String?, lastSeq: Int64?, serverRetryMs: Int64?, receivedFrame: Bool)
+        case disconnected(
+            lastEventID: String?,
+            lastSeq: Int64?,
+            serverRetryMs: Int64?,
+            retryAfterNs: UInt64?,
+            receivedFrame: Bool
+        )
     }
 
     private func runStreamLoop(
@@ -399,6 +708,7 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
         var lastEventID = initialLastEventID
         var lastSeq = initialAfterSeq
         var retryAttempt = 0
+        var consecutive401AfterRefresh = false
 
         while !Task.isCancelled {
             if await !lifecycleController.isForeground {
@@ -426,7 +736,30 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
                 continuation.finish()
                 return
 
-            case let .authTerminated(status):
+            case let .unauthorized(status, seenGeneration):
+                if !consecutive401AfterRefresh {
+                    let recovered = await unauthorizedCoordinator.handleUnauthorized(
+                        serverID: endpoint.serverID,
+                        seenGeneration: seenGeneration
+                    )
+                    if recovered {
+                        consecutive401AfterRefresh = true
+                        retryAttempt = 0
+                        continue
+                    }
+                }
+                continuation.yield(
+                    SSEFrame(
+                        id: lastEventID,
+                        event: Self.eventAuthRevoked,
+                        data: "{\"status\":\(status)}",
+                        seq: lastSeq
+                    )
+                )
+                continuation.finish()
+                return
+
+            case let .forbidden(status):
                 continuation.yield(
                     SSEFrame(
                         id: lastEventID,
@@ -444,7 +777,7 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
                 )
                 return
 
-            case let .tlsFailure(appError):
+            case let .unrecoverableError(appError):
                 continuation.finish(throwing: appError)
                 return
 
@@ -452,33 +785,66 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
                 lastEventID = updatedID
                 lastSeq = updatedSeq
                 retryAttempt = 0
+                consecutive401AfterRefresh = false
                 continue
 
-            case let .disconnected(updatedID, updatedSeq, serverRetryMs, receivedFrame):
+            case let .disconnected(updatedID, updatedSeq, serverRetryMs, retryAfterNs, receivedFrame):
                 lastEventID = updatedID
                 lastSeq = updatedSeq
                 if receivedFrame {
                     retryAttempt = 0
+                    consecutive401AfterRefresh = false
                 }
                 if await !lifecycleController.isForeground {
                     continue
                 }
                 let waitNs: UInt64
-                if let serverRetryMs, serverRetryMs > 0 {
+                if let retryAfterNs {
+                    waitNs = retryAfterNs
+                } else if let serverRetryMs, serverRetryMs > 0 {
                     waitNs = UInt64(serverRetryMs) * 1_000_000
                 } else {
                     waitNs = backoff.nextDelayNanoseconds(attempt: retryAttempt)
                 }
                 retryAttempt += 1
-                do {
-                    try await sleep(waitNs)
-                } catch {
+                let sleptOrWoken = await waitBackoffOrNetworkWakeup(waitNs: waitNs)
+                if !sleptOrWoken {
                     break
                 }
             }
         }
 
         continuation.finish()
+    }
+
+    /// Races backoff sleep against `NWPathMonitor` network restoration / Wi-Fi<->5G interface handover.
+    private func waitBackoffOrNetworkWakeup(waitNs: UInt64) async -> Bool {
+        guard let pathObserver else {
+            do {
+                try await sleep(waitNs)
+                return !Task.isCancelled
+            } catch {
+                return false
+            }
+        }
+
+        return await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                do {
+                    try await self.sleep(waitNs)
+                    return !Task.isCancelled
+                } catch {
+                    return false
+                }
+            }
+            group.addTask {
+                await pathObserver.waitForPathWakeup()
+                return !Task.isCancelled
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
     }
 
     private func connectOnceWithLifecycle(
@@ -523,7 +889,7 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
         backgroundWatcher.cancel()
         let suspended = await backgroundWatcher.value
         if suspended && !Task.isCancelled,
-           case let .disconnected(updatedID, updatedSeq, _, _) = outcome {
+           case let .disconnected(updatedID, updatedSeq, _, _, _) = outcome {
             return .backgroundSuspended(lastEventID: updatedID, lastSeq: updatedSeq)
         }
         return outcome
@@ -543,6 +909,8 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
         var serverRetryMs: Int64?
         var receivedFrame = false
 
+        let seenGeneration = await unauthorizedCoordinator.currentGeneration(for: endpoint.serverID)
+
         guard let request = await buildSSERequest(
             endpoint: endpoint,
             pathSegments: pathSegments,
@@ -550,78 +918,172 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
             lastEventID: currentID,
             lastSeq: currentSeq
         ) else {
-            return .disconnected(lastEventID: currentID, lastSeq: currentSeq, serverRetryMs: nil, receivedFrame: false)
+            return .unrecoverableError(.unexpected(typeName: "InvalidBaseURL", detail: "Malformed SSE base URL"))
         }
 
-        do {
-            let (asyncBytes, response) = try await session.bytes(for: request)
-            guard let httpResponse = response as? HTTPURLResponse else {
-                return .disconnected(lastEventID: currentID, lastSeq: currentSeq, serverRetryMs: nil, receivedFrame: false)
-            }
+        let activityNs = OSAllocatedUnfairLock<UInt64>(initialState: DispatchTime.now().uptimeNanoseconds)
+        let timedOutByWatchdog = OSAllocatedUnfairLock<Bool>(initialState: false)
 
-            let status = httpResponse.statusCode
-            if status == 401 || status == 403 {
-                return .authTerminated(status)
-            }
-            if let extensionSlug, status == 404 || status == 501 {
-                return .pluginUnavailable(extensionSlug, status)
-            }
-            guard (200...299).contains(status) else {
-                return .disconnected(lastEventID: currentID, lastSeq: currentSeq, serverRetryMs: nil, receivedFrame: false)
-            }
+        let (eventStream, eventContinuation) = AsyncStream<SSEDataStreamEvent>.makeStream()
+        let taskDelegate = SSETaskStreamDelegate(
+            continuation: eventContinuation,
+            pinningDelegate: pinningDelegate,
+            activityTimestampNs: activityNs
+        )
+        let dataTask = session.dataTask(with: request)
+        dataTask.delegate = taskDelegate
 
-            // Byte-level UTF-8 line reader preserving empty blank lines (SSE frame delimiters!).
-            // Do NOT use `asyncBytes.lines` because Swift's AsyncLineSequence strips empty lines.
-            var parser = SSELineParser()
-            var lineBytes: [UInt8] = []
-            lineBytes.reserveCapacity(256)
-
-            for try await byte in asyncBytes {
-                if Task.isCancelled {
-                    return .disconnected(lastEventID: currentID, lastSeq: currentSeq, serverRetryMs: serverRetryMs, receivedFrame: receivedFrame)
+        let watchdogIntervalNs = max(UInt64(5_000_000), min(heartbeatTimeoutNanoseconds / 3, 5_000_000_000))
+        let heartbeatLimitNs = heartbeatTimeoutNanoseconds
+        let watchdogTask = Task {
+            while !Task.isCancelled && heartbeatLimitNs > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: watchdogIntervalNs)
+                } catch {
+                    return
                 }
-                if byte == 0x0A { // '\n'
-                    if lineBytes.last == 0x0D { // strip '\r' in '\r\n'
-                        lineBytes.removeLast()
-                    }
-                    let line = String(decoding: lineBytes, as: UTF8.self)
-                    lineBytes.removeAll(keepingCapacity: true)
+                if Task.isCancelled { return }
+                let lastActive = activityNs.withLock { $0 }
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now >= lastActive && (now - lastActive) >= heartbeatLimitNs {
+                    timedOutByWatchdog.withLock { $0 = true }
+                    dataTask.cancel()
+                    return
+                }
+            }
+        }
 
-                    if let frame = parser.feedLine(line) {
-                        receivedFrame = true
-                        updateCursors(from: frame, lastEventID: &currentID, lastSeq: &currentSeq, serverRetryMs: &serverRetryMs)
-                        continuation.yield(frame)
-                        if Self.terminalEvents.contains(frame.event) {
-                            return .terminalEvent
+        defer {
+            watchdogTask.cancel()
+            dataTask.cancel()
+        }
+
+        dataTask.resume()
+
+        var httpResponse: HTTPURLResponse?
+        var errorBodyData = Data()
+        var scanner = SSEChunkScanner(maxLineBytes: maxLineBytes)
+        var parser = SSELineParser()
+
+        return await withTaskCancellationHandler {
+            for await event in eventStream {
+                if Task.isCancelled {
+                    return .disconnected(
+                        lastEventID: currentID,
+                        lastSeq: currentSeq,
+                        serverRetryMs: serverRetryMs,
+                        retryAfterNs: nil,
+                        receivedFrame: receivedFrame
+                    )
+                }
+
+                switch event {
+                case let .response(resp):
+                    httpResponse = resp
+                    let status = resp.statusCode
+                    if status == 401 {
+                        return .unauthorized(status, seenGeneration: seenGeneration)
+                    }
+                    if status == 403 {
+                        return .forbidden(status)
+                    }
+
+                case let .chunk(chunk):
+                    guard let resp = httpResponse else { continue }
+                    let status = resp.statusCode
+                    if (200...299).contains(status) {
+                        do {
+                            let lines = try scanner.feedChunk(chunk)
+                            for line in lines {
+                                if let frame = parser.feedLine(line) {
+                                    receivedFrame = true
+                                    updateCursors(
+                                        from: frame,
+                                        lastEventID: &currentID,
+                                        lastSeq: &currentSeq,
+                                        serverRetryMs: &serverRetryMs
+                                    )
+                                    continuation.yield(frame)
+                                    if Self.terminalEvents.contains(frame.event) {
+                                        return .terminalEvent
+                                    }
+                                }
+                            }
+                        } catch let appError as FDBAppError {
+                            return .unrecoverableError(appError)
+                        } catch {
+                            return .unrecoverableError(.unexpected(typeName: "SSEFramingError", detail: nil))
+                        }
+                    } else if errorBodyData.count < 16_384 {
+                        let remaining = 16_384 - errorBodyData.count
+                        errorBodyData.append(chunk.prefix(remaining))
+                    }
+
+                case let .completed(transportError):
+                    // WHATWG §9.2.6: discard any unterminated line or incomplete frame on EOF / disconnect!
+                    scanner.discardIncompleteAtEOF()
+                    parser.resetOnEOF()
+
+                    if let resp = httpResponse, !(200...299).contains(resp.statusCode) {
+                        return classifyNon2xxResponse(
+                            resp,
+                            bodyData: errorBodyData,
+                            extensionSlug: extensionSlug,
+                            lastEventID: currentID,
+                            lastSeq: currentSeq,
+                            serverRetryMs: serverRetryMs
+                        )
+                    }
+
+                    if timedOutByWatchdog.withLock({ $0 }) {
+                        logger.log(.debug, category: "FDBNetworking", message: "SSE heartbeat watchdog fired; reconnecting")
+                        return .disconnected(
+                            lastEventID: currentID,
+                            lastSeq: currentSeq,
+                            serverRetryMs: serverRetryMs,
+                            retryAfterNs: nil,
+                            receivedFrame: receivedFrame
+                        )
+                    }
+
+                    if let transportError {
+                        if transportError is CancellationError || Task.isCancelled {
+                            return .disconnected(
+                                lastEventID: currentID,
+                                lastSeq: currentSeq,
+                                serverRetryMs: serverRetryMs,
+                                retryAfterNs: nil,
+                                receivedFrame: receivedFrame
+                            )
+                        }
+                        let mapped = FDBNetworkErrorMapper.mapTransportError(
+                            transportError,
+                            host: request.url?.host,
+                            pinningDelegate: pinningDelegate
+                        )
+                        switch mapped {
+                        case .spkiPinMismatch, .tlsError:
+                            logger.log(.warning, category: "FDBNetworking", message: "SSE aborted fail-closed due to TLS/SPKI validation error")
+                            return .unrecoverableError(mapped)
+                        default:
+                            logger.log(.debug, category: "FDBNetworking", message: "SSE connection closed; scheduling reconnect")
+                            return .disconnected(
+                                lastEventID: currentID,
+                                lastSeq: currentSeq,
+                                serverRetryMs: serverRetryMs,
+                                retryAfterNs: nil,
+                                receivedFrame: receivedFrame
+                            )
                         }
                     }
-                } else {
-                    lineBytes.append(byte)
-                }
-            }
 
-            // Flush final unterminated line if any
-            if !lineBytes.isEmpty {
-                if lineBytes.last == 0x0D {
-                    lineBytes.removeLast()
-                }
-                let line = String(decoding: lineBytes, as: UTF8.self)
-                if let frame = parser.feedLine(line) {
-                    receivedFrame = true
-                    updateCursors(from: frame, lastEventID: &currentID, lastSeq: &currentSeq, serverRetryMs: &serverRetryMs)
-                    continuation.yield(frame)
-                    if Self.terminalEvents.contains(frame.event) {
-                        return .terminalEvent
-                    }
-                }
-            }
-
-            if let trailing = parser.flushEOF() {
-                receivedFrame = true
-                updateCursors(from: trailing, lastEventID: &currentID, lastSeq: &currentSeq, serverRetryMs: &serverRetryMs)
-                continuation.yield(trailing)
-                if Self.terminalEvents.contains(trailing.event) {
-                    return .terminalEvent
+                    return .disconnected(
+                        lastEventID: currentID,
+                        lastSeq: currentSeq,
+                        serverRetryMs: serverRetryMs,
+                        retryAfterNs: nil,
+                        receivedFrame: receivedFrame
+                    )
                 }
             }
 
@@ -629,25 +1091,85 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
                 lastEventID: currentID,
                 lastSeq: currentSeq,
                 serverRetryMs: serverRetryMs,
+                retryAfterNs: nil,
                 receivedFrame: receivedFrame
             )
-        } catch is CancellationError {
-            return .disconnected(lastEventID: currentID, lastSeq: currentSeq, serverRetryMs: serverRetryMs, receivedFrame: receivedFrame)
-        } catch {
-            let mapped = FDBNetworkErrorMapper.mapTransportError(
-                error,
-                host: request.url?.host,
-                pinningDelegate: pinningDelegate
-            )
-            switch mapped {
-            case .spkiPinMismatch, .tlsError:
-                logger.log(.warning, category: "FDBNetworking", message: "SSE aborted fail-closed due to TLS/SPKI validation error")
-                return .tlsFailure(mapped)
-            default:
-                logger.log(.debug, category: "FDBNetworking", message: "SSE connection closed; scheduling reconnect")
-                return .disconnected(lastEventID: currentID, lastSeq: currentSeq, serverRetryMs: serverRetryMs, receivedFrame: receivedFrame)
+        } onCancel: {
+            dataTask.cancel()
+        }
+    }
+
+    private func classifyNon2xxResponse(
+        _ response: HTTPURLResponse,
+        bodyData: Data,
+        extensionSlug: String?,
+        lastEventID: String?,
+        lastSeq: Int64?,
+        serverRetryMs: Int64?
+    ) -> AttemptOutcome {
+        let status = response.statusCode
+        let contentType = response.value(forHTTPHeaderField: "Content-Type")
+
+        if let extensionSlug {
+            if status == 501 {
+                return .pluginUnavailable(extensionSlug, status)
+            }
+            if status == 404 {
+                // Distinguish plain-text router 404 (extension unmounted) from JSON ProblemDetail 404 (deleted conversation/session)!
+                let mapped = FDBNetworkErrorMapper.mapHTTPFailure(
+                    status: status,
+                    contentType: contentType,
+                    bodyData: bodyData
+                )
+                switch mapped {
+                case let .problem(problem):
+                    let code = (problem.code ?? "").lowercased()
+                    if code == "plugin_unavailable" || code == "extension_not_found" || code == "extension_unavailable" {
+                        return .pluginUnavailable(extensionSlug, status)
+                    }
+                    return .unrecoverableError(mapped)
+                default:
+                    let trimmedBody = String(data: bodyData, encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if !trimmedBody.hasPrefix("{") {
+                        return .pluginUnavailable(extensionSlug, status)
+                    }
+                    return .unrecoverableError(mapped)
+                }
             }
         }
+
+        if status == 429 || status == 503 {
+            let retryAfterNs = FDBNetworkErrorMapper.parseRetryAfterNanoseconds(
+                response.value(forHTTPHeaderField: "Retry-After")
+            )
+            return .disconnected(
+                lastEventID: lastEventID,
+                lastSeq: lastSeq,
+                serverRetryMs: serverRetryMs,
+                retryAfterNs: retryAfterNs,
+                receivedFrame: false
+            )
+        }
+
+        // Transient server or gateway timeout errors reconnect with backoff
+        if status == 408 || (500...599).contains(status) {
+            return .disconnected(
+                lastEventID: lastEventID,
+                lastSeq: lastSeq,
+                serverRetryMs: serverRetryMs,
+                retryAfterNs: nil,
+                receivedFrame: false
+            )
+        }
+
+        // Deterministic 4xx client errors (400, 404, 405, 409, 410, 413, 422, etc.) MUST NOT infinite-loop!
+        let mapped = FDBNetworkErrorMapper.mapHTTPFailure(
+            status: status,
+            contentType: contentType,
+            bodyData: bodyData
+        )
+        return .unrecoverableError(mapped)
     }
 
     private func updateCursors(
@@ -656,12 +1178,20 @@ public final class URLSessionSSEClient: FDBSSEClientProtocol, Sendable {
         lastSeq: inout Int64?,
         serverRetryMs: inout Int64?
     ) {
-        if let id = frame.id, !id.isEmpty {
-            lastEventID = id
+        var didExplicitlyResetID = false
+        if let id = frame.id {
+            if id.isEmpty {
+                // WHATWG empty `id:` line clears Last-Event-ID
+                lastEventID = nil
+                didExplicitlyResetID = true
+            } else {
+                lastEventID = id
+            }
         }
-        if let seq = frame.seq ?? frame.id.flatMap(Int64.init) ?? SSELineParser.extractSeqFromJSON(frame.data) {
+        let nonEmptyIDSeq = (frame.id?.isEmpty == false) ? frame.id.flatMap(Int64.init) : nil
+        if let seq = frame.seq ?? nonEmptyIDSeq ?? SSELineParser.extractSeqFromJSON(frame.data) {
             lastSeq = seq
-            if lastEventID == nil {
+            if lastEventID == nil && !didExplicitlyResetID {
                 lastEventID = String(seq)
             }
         }

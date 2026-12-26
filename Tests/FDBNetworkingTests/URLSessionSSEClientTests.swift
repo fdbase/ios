@@ -352,4 +352,301 @@ struct URLSessionSSEClientTests {
         }
         #expect(attempts.withLock { $0 } == 1)
     }
+
+    @Test("WHATWG §9.2.6: mid-frame TCP drop discards incomplete frame without advancing Last-Event-ID or after_seq")
+    func sseMidFrameDisconnectDiscardsTruncatedFrameAndPreservesCursor() async throws {
+        let host = "sse-eof-\(UUID().uuidString.lowercased()).fdbase.test"
+        let endpoint = ServerEndpoint(serverID: "srv-\(host)", baseURL: "https://\(host)")
+        let requests = OSAllocatedUnfairLock<[CapturedHTTPRequest]>(initialState: [])
+
+        StubURLProtocol.register(host: host) { req in
+            let attempt = requests.withLock { list -> Int in
+                list.append(req)
+                return list.count
+            }
+            if attempt == 1 {
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    headers: ["Content-Type": "text/event-stream"],
+                    dataChunks: [
+                        Data("id: 7\nevent: text_delta\ndata: complete_seven\n\n".utf8),
+                        // Truncated mid-frame without trailing empty line before socket drop!
+                        Data("id: 8\nevent: text_delta\ndata: truncated_half_json_{\"x\":".utf8),
+                    ],
+                    trailingError: URLError(.networkConnectionLost)
+                )
+            }
+            return StubHTTPResponse(
+                statusCode: 200,
+                headers: ["Content-Type": "text/event-stream"],
+                chunks: [
+                    "id: 8\nevent: text_delta\ndata: replayed_full_eight\n\n",
+                    "id: 9\nevent: shutdown\ndata: {}\n\n",
+                ]
+            )
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let vault = KeychainStore(backend: InMemoryKeychainBackend())
+        let sseClient = URLSessionSSEClient(
+            session: StubURLProtocol.makeSession(),
+            credentialVault: vault,
+            sleep: { _ in }
+        )
+
+        var frames: [SSEFrame] = []
+        for try await frame in sseClient.streamConversationEvents(
+            endpoint: endpoint,
+            conversationID: "conv_eof",
+            afterSeq: 6,
+            runID: nil
+        ) {
+            frames.append(frame)
+        }
+
+        #expect(frames.map(\.data) == ["complete_seven", "replayed_full_eight", "{}"])
+        let captured = requests.withLock { $0 }
+        #expect(captured.count == 2)
+        #expect(captured[1].header("Last-Event-ID") == "7")
+        #expect(captured[1].url.query?.contains("after_seq=7") == true)
+    }
+
+    @Test("SSEChunkScanner handles split multi-byte UTF-8 CJK/Emoji, BOM, CRLF/CR, empty id/event reset, and line byte cap")
+    func sseChunkScannerSplitUTF8AndFramingEdgeCases() throws {
+        let rawWire = "\u{FEFF}id: 21\r\nevent: custom\r\nevent:\rdata: 你好🚀世界\r\n\r\nid:\nevent: delta\ndata: {\"nested\":{\"seq\":999},\"seq\":22}\n\n"
+        let bytes = Array(rawWire.utf8)
+
+        // Slice arbitrarily across the 3-byte BOM, 3-byte CJK, 4-byte Emoji, and CRLF boundary
+        var chunks: [Data] = []
+        let cutPoints = [2, 11, 29, 36, 40, 42, 45, 49, bytes.count]
+        var prev = 0
+        for cut in cutPoints where cut <= bytes.count && cut > prev {
+            chunks.append(Data(bytes[prev..<cut]))
+            prev = cut
+        }
+        if prev < bytes.count {
+            chunks.append(Data(bytes[prev..<bytes.count]))
+        }
+
+        var scanner = SSEChunkScanner(maxLineBytes: 4096)
+        var parser = SSELineParser()
+        var decodedFrames: [SSEFrame] = []
+        for chunk in chunks {
+            let lines = try scanner.feedChunk(chunk)
+            for line in lines {
+                if let frame = parser.feedLine(line) {
+                    decodedFrames.append(frame)
+                }
+            }
+        }
+
+        #expect(decodedFrames.count == 2)
+        #expect(decodedFrames[0].id == "21")
+        // Empty `event:` resets back to default "message"
+        #expect(decodedFrames[0].event == "message")
+        #expect(decodedFrames[0].data == "你好🚀世界")
+        #expect(decodedFrames[0].seq == 21)
+
+        // Empty `id:` emits "" to clear Last-Event-ID, and fast top-level seq ignores nested.seq=999
+        #expect(decodedFrames[1].id == "")
+        #expect(decodedFrames[1].event == "delta")
+        #expect(decodedFrames[1].seq == 22)
+
+        // Oversized single line without newline fails closed with 413
+        var cappedScanner = SSEChunkScanner(maxLineBytes: 128)
+        let oversized = Data(repeating: 0x61, count: 200)
+        #expect(throws: FDBAppError.httpStatus(413, rawBody: "sse_line_exceeds_max_bytes")) {
+            _ = try cappedScanner.feedChunk(oversized)
+        }
+    }
+
+    @Test("Conversation SSE maps JSON ProblemDetail 404 to FDBAppError.problem and terminates non-extension 4xx immediately")
+    func sseJSON404ProblemVsPlain404AndDeterministic4xxStop() async throws {
+        let hostJSON404 = "sse-json404-\(UUID().uuidString.lowercased()).fdbase.test"
+        let endpointJSON404 = ServerEndpoint(serverID: "srv-\(hostJSON404)", baseURL: "https://\(hostJSON404)")
+        let attemptsJSON404 = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        StubURLProtocol.register(host: hostJSON404) { _ in
+            attemptsJSON404.withLock { $0 += 1 }
+            return StubHTTPResponse(
+                statusCode: 404,
+                headers: ["Content-Type": "application/problem+json"],
+                json: #"{"status":404,"code":"conversation_not_found","title":"Not Found","detail":"Conversation was deleted"}"#
+            )
+        }
+        defer { StubURLProtocol.unregister(host: hostJSON404) }
+
+        let vault = KeychainStore(backend: InMemoryKeychainBackend())
+        let sseClient = URLSessionSSEClient(
+            session: StubURLProtocol.makeSession(),
+            credentialVault: vault,
+            sleep: { _ in }
+        )
+
+        do {
+            for try await _ in sseClient.streamConversationEvents(
+                endpoint: endpointJSON404,
+                conversationID: "conv_deleted",
+                afterSeq: nil,
+                runID: nil
+            ) {}
+            Issue.record("Expected JSON 404 to throw FDBAppError.problem")
+        } catch let error as FDBAppError {
+            if case let .problem(problem) = error {
+                #expect(problem.status == 404)
+                #expect(problem.code == "conversation_not_found")
+            } else {
+                Issue.record("Expected .problem, got \(error)")
+            }
+        }
+        #expect(attemptsJSON404.withLock { $0 } == 1)
+
+        // Non-extension stream receiving HTTP 400 terminates immediately without infinite retry loop
+        let host400 = "sse-400-\(UUID().uuidString.lowercased()).fdbase.test"
+        let endpoint400 = ServerEndpoint(serverID: "srv-\(host400)", baseURL: "https://\(host400)")
+        let attempts400 = OSAllocatedUnfairLock<Int>(initialState: 0)
+        StubURLProtocol.register(host: host400) { _ in
+            attempts400.withLock { $0 += 1 }
+            return StubHTTPResponse(statusCode: 400, json: #"{"status":400,"code":"bad_cursor","title":"Bad Request"}"#)
+        }
+        defer { StubURLProtocol.unregister(host: host400) }
+
+        do {
+            for try await _ in sseClient.streamAuthEvents(endpoint: endpoint400, lastEventID: "bad") {}
+            Issue.record("Expected 400 error")
+        } catch let error as FDBAppError {
+            if case let .problem(problem) = error {
+                #expect(problem.status == 400)
+            } else {
+                Issue.record("Expected .problem(400), got \(error)")
+            }
+        }
+        #expect(attempts400.withLock { $0 } == 1)
+    }
+
+    @Test("SSE 401 triggers single-flight UnauthorizedCoordinator refresh and reconnects without emitting auth_revoked")
+    func sse401SingleFlightRefreshAndSeamlessResume() async throws {
+        let host = "sse-refresh-\(UUID().uuidString.lowercased()).fdbase.test"
+        let endpoint = ServerEndpoint(serverID: "srv-\(host)", baseURL: "https://\(host)")
+        let vault = KeychainStore(backend: InMemoryKeychainBackend())
+        try await vault.saveBearerToken("fdb_old_expired_tok", for: endpoint.serverID)
+
+        let refreshCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let coordinator = UnauthorizedCoordinator { serverID in
+            refreshCount.withLock { $0 += 1 }
+            try? await vault.saveBearerToken("fdb_fresh_rotated_tok", for: serverID)
+            return true
+        }
+
+        StubURLProtocol.register(host: host) { req in
+            if req.header("Authorization") == "Bearer fdb_fresh_rotated_tok" {
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    headers: ["Content-Type": "text/event-stream"],
+                    chunks: [
+                        "id: 1\nevent: text_delta\ndata: recovered_after_401\n\n",
+                        "id: 2\nevent: shutdown\ndata: {}\n\n",
+                    ]
+                )
+            }
+            return StubHTTPResponse(statusCode: 401, json: #"{"status":401}"#)
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let sseClient = URLSessionSSEClient(
+            session: StubURLProtocol.makeSession(),
+            credentialVault: vault,
+            unauthorizedCoordinator: coordinator,
+            sleep: { _ in }
+        )
+
+        var frames: [SSEFrame] = []
+        for try await frame in sseClient.streamConversationEvents(
+            endpoint: endpoint,
+            conversationID: "conv_401",
+            afterSeq: nil,
+            runID: nil
+        ) {
+            frames.append(frame)
+        }
+
+        #expect(refreshCount.withLock { $0 } == 1)
+        #expect(frames.map(\.event) == ["text_delta", "shutdown"])
+        #expect(frames[0].data == "recovered_after_401")
+    }
+
+    @Test("SSE heartbeat watchdog cancels half-open hung stream and ManualNetworkPathObserver wakes backoff immediately")
+    func sseHeartbeatWatchdogAndPathHandoverWakeup() async throws {
+        let host = "sse-watchdog-\(UUID().uuidString.lowercased()).fdbase.test"
+        let endpoint = ServerEndpoint(serverID: "srv-\(host)", baseURL: "https://\(host)")
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let enteredLongBackoff = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(initialState: nil)
+
+        StubURLProtocol.register(host: host) { _ in
+            let n = attempts.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if n == 1 {
+                // Simulate half-open hung socket that sends headers + comment then goes silent forever
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    headers: ["Content-Type": "text/event-stream"],
+                    dataChunks: [Data(": connected\n\n".utf8)],
+                    hangAfterChunks: true
+                )
+            }
+            return StubHTTPResponse(
+                statusCode: 200,
+                headers: ["Content-Type": "text/event-stream"],
+                chunks: [
+                    "id: 50\nevent: text_delta\ndata: switched_to_5g\n\n",
+                    "id: 51\nevent: shutdown\ndata: {}\n\n",
+                ]
+            )
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let pathObserver = ManualNetworkPathObserver(isOnline: true)
+        let vault = KeychainStore(backend: InMemoryKeychainBackend())
+
+        let sseClient = URLSessionSSEClient(
+            session: StubURLProtocol.makeSession(),
+            credentialVault: vault,
+            pathObserver: pathObserver,
+            backoff: FullJitterExponentialBackoff(initialDelayMs: 30_000, maxDelayMs: 30_000, jitterProvider: { 1.0 }),
+            sleep: { ns in
+                let waiter = enteredLongBackoff.withLock { current -> CheckedContinuation<Void, Never>? in
+                    let w = current
+                    current = nil
+                    return w
+                }
+                waiter?.resume()
+                try await Task.sleep(nanoseconds: ns)
+            },
+            heartbeatTimeoutNanoseconds: 25_000_000
+        )
+
+        let waitForBackoffEntry = Task {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                enteredLongBackoff.withLock { $0 = cont }
+            }
+            // Simulate Wi-Fi -> 5G handover waking the 30s backoff sleep immediately!
+            pathObserver.simulateInterfaceSwitch()
+        }
+
+        var frames: [SSEFrame] = []
+        for try await frame in sseClient.streamConversationEvents(
+            endpoint: endpoint,
+            conversationID: "conv_5g",
+            afterSeq: nil,
+            runID: nil
+        ) {
+            frames.append(frame)
+        }
+        _ = await waitForBackoffEntry.value
+
+        #expect(attempts.withLock { $0 } == 2)
+        #expect(frames.first?.data == "switched_to_5g")
+    }
 }

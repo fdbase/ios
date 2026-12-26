@@ -6,6 +6,8 @@ struct StubHTTPResponse: Sendable {
     let headers: [String: String]
     let bodyChunks: [Data]
     let error: (any Error)?
+    let trailingError: (any Error)?
+    let hangAfterChunks: Bool
 
     init(
         statusCode: Int,
@@ -16,6 +18,8 @@ struct StubHTTPResponse: Sendable {
         self.headers = headers
         self.bodyChunks = body.isEmpty ? [] : [body]
         self.error = nil
+        self.trailingError = nil
+        self.hangAfterChunks = false
     }
 
     init(
@@ -35,6 +39,23 @@ struct StubHTTPResponse: Sendable {
         self.headers = headers
         self.bodyChunks = chunks.map { Data($0.utf8) }
         self.error = nil
+        self.trailingError = nil
+        self.hangAfterChunks = false
+    }
+
+    init(
+        statusCode: Int,
+        headers: [String: String],
+        dataChunks: [Data],
+        trailingError: (any Error)? = nil,
+        hangAfterChunks: Bool = false
+    ) {
+        self.statusCode = statusCode
+        self.headers = headers
+        self.bodyChunks = dataChunks
+        self.error = nil
+        self.trailingError = trailingError
+        self.hangAfterChunks = hangAfterChunks
     }
 
     static func failure(_ error: any Error) -> StubHTTPResponse {
@@ -46,6 +67,8 @@ struct StubHTTPResponse: Sendable {
         self.headers = [:]
         self.bodyChunks = []
         self.error = error
+        self.trailingError = nil
+        self.hangAfterChunks = false
     }
 }
 
@@ -133,6 +156,19 @@ final class StubURLProtocol: URLProtocol, @unchecked Sendable {
         client?.urlProtocol(self, didReceive: httpResponse, cacheStoragePolicy: .notAllowed)
         for chunk in stub.bodyChunks {
             client?.urlProtocol(self, didLoad: chunk)
+        }
+        if let trailingError = stub.trailingError {
+            // Allow URLSession's async didReceive(response:completionHandler:) handshake to flush
+            // delivered chunks to URLSessionDataDelegate before simulating a mid-stream socket drop.
+            let protocolClient = client
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(15)) { [weak self] in
+                guard let self else { return }
+                protocolClient?.urlProtocol(self, didFailWithError: trailingError)
+            }
+            return
+        }
+        if stub.hangAfterChunks {
+            return
         }
         client?.urlProtocolDidFinishLoading(self)
     }
