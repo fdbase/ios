@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "upstream_repo": "fdbase/fdbase",
-  "commit": "f3b8c1486039a8e344345f757527caba171b6590",
+  "commit": "10d04d3862e1fdd0695e86530a09aa88d3765f6e",
   "files": {
     "contracts/tone-tokens.json": {
       "upstream_path": "docs/contracts/mobile/tone-tokens.json",
@@ -9,7 +9,7 @@
     },
     "contracts/tone-ir-golden.json": {
       "upstream_path": "docs/contracts/mobile/tone-ir-golden.json",
-      "sha256": "f1833a9f4324e6b65566360b4716bdf4e26b433068e87a33ff18569f119db548"
+      "sha256": "56b6b96e03facaa6d6ae6294e67fab4a8b682edeac6c752f432b353330b7f1e6"
     },
     "contracts/diagnostics-redaction-golden.json": {
       "upstream_path": "docs/contracts/mobile/diagnostics-redaction-golden.json",
