@@ -15,13 +15,13 @@
 FDBase 移动端拆分为独立纯原生仓 **`github.com/fdbase/ios`**（Swift 6 + SwiftUI）与 **`github.com/fdbase/android`**（Kotlin 2 + Jetpack Compose），共享契约 SSOT 统一收归主仓 `fdbase/fdbase:docs/contracts/mobile/`，客户端通过 `contracts/upstream-lock.json` 锁定上游 Commit SHA 与 SHA-256 校验和。在技术路线选择上，我们坚持如下架构拍板：
 
 1. **100% 纯原生 UI 与平台运行时（零跨端 UI 折中）**：
-   - **iOS（本仓 `github.com/fdbase/ios`）**：100% **Swift 6（Strict Concurrency，Xcode 27.3 / Swift 6.4.4 基线）+ SwiftUI**（原生 `.rect(cornerRadius:, style: .continuous)` G² 连续圆角、URLSession `AsyncBytes` SSE、SQLite WAL 离线缓存与 Outbox、Keychain Services + Secure Enclave、`ASWebAuthenticationSession` OIDC PKCE、MetricKit 崩溃诊断、原生 Dynamic Type 与 VoiceOver）。
+   - **iOS（本仓 `github.com/fdbase/ios`）**：100% **Swift 6（Strict Concurrency，Xcode 27.3 / Swift 6.4.4 基线）+ SwiftUI**（零第三方 SwiftPM 依赖、原生 `.rect(cornerRadius:, style: .continuous)` G² 连续圆角、WHATWG §9.2.6 分块 `Data` SSE、零依赖 C `sqlite3` `1W+3R` WAL + FTS5 离线缓存与原子 Outbox、Keychain 会话/信任物理分槽 + 私有 CA `SecTrust` 锚定、`ASWebAuthenticationSession` OIDC PKCE、`AVAudioEngine` + 无锁 SPSC 环形缓冲 + `Accelerate/vDSP` 语音采集、Opt-in MetricKit 崩溃诊断、原生 Dynamic Type 与 VoiceOver）。
    - **姊妹仓 Android（`github.com/fdbase/android`）**：100% **Kotlin 2 + Jetpack Compose**，消费完全一致的上游契约 SSOT。
    - **明确拒绝 React Native / Flutter / KMP Compose Multiplatform UI**：
      - 避免 JS Bridge / Skia / Impeller 渲染管线在中文 IME 选词（`isComposing`）、系统级安全键盘、Biometric Prompt、后台音频录制/上传、Share Extension、Display P3 广色域与 120Hz ProMotion 物理弹簧阻尼上产生次等体验；
      - 规避跨端框架升级滞后于 iOS 新系统特性（如 Live Activities / 通知审批快捷动作、硬件级 Secure Enclave 绑定、MetricKit 原生诊断）的长期维护税。
 2. **用「上游契约 SSOT + 本地 SHA-256 锁（`contracts/`）」消除双端漂移**：
-   - `contracts/tone-tokens.json`：Tone UI v1.3 (`TN-BRAND-111`) 唯一语义 Token 真源，通过确定性代码生成输出 `contracts/generated/ToneTokens.swift` 并同步至 `Sources/ToneUI/Generated/ToneTokens.swift`；
+   - `contracts/tone-tokens.json`：Tone UI v1.3 (`TN-BRAND-111`) 唯一语义 Token 真源，通过确定性代码生成输出完整 `contracts/generated/ToneTokens.swift`（`NeutralScale`/`Elevation`/`Motion`/`Display P3`/`High Contrast`）并同步至 `Sources/ToneUI/Generated/ToneTokens.swift`；
    - `contracts/tone-ir-golden.json`：14 种 L1 Tone IR 积木、9 种图表、12 标准槽位、XSS 负样本及 `platforms` 移动端降级黄金校验向量；
    - `contracts/diagnostics-redaction-golden.json`：ADR-0009 跨端脱敏黄金向量（8 组）；
    - `contracts/upstream-lock.json`：锁定 `fdbase/fdbase` Commit SHA 与上述全部契约文件的 SHA-256。
@@ -30,11 +30,11 @@ FDBase 移动端拆分为独立纯原生仓 **`github.com/fdbase/ios`**（Swift 
 
 ```text
 github.com/fdbase/ios
-├── Package.swift                                # Swift 6 多目标 DAG
+├── Package.swift                                # Swift 6 多目标 DAG（15 个库目标 + 15 组 Swift Testing）
 ├── FDBase.xcodeproj/                            # 极薄 iOS 宿主壳工程
-├── App/                                         # @main 入口、Info.plist、PrivacyInfo.xcprivacy
-├── Sources/ & Tests/ & UITests/                 # 14 个核心/设计系统/垂直 Feature SwiftPM 目标与测试
-├── docs/                                        # iOS 工程宪法、架构总纲、Tone UI 移动规范
+├── App/                                         # @main 入口、Info.plist、PrivacyInfo.xcprivacy、AppIcon/LaunchBackground
+├── Sources/ & Tests/ & UITests/                 # 15 个核心/设计系统/语音采集/垂直 Feature SwiftPM 目标与测试
+├── docs/                                        # iOS 工程宪法、架构总纲、Tone UI 规范、DECISIONS.md 与 adr/
 ├── contracts/
 │   ├── tone-tokens.json                         # 同步自 fdbase/fdbase:docs/contracts/mobile/
 │   ├── tone-ir-golden.json                      # 同步自 fdbase/fdbase:docs/contracts/mobile/
@@ -117,10 +117,11 @@ FDBase 服务端核心实时推送均基于标准 HTTP SSE（`text/event-stream`
    - `GET /api/v1/auth/events`：账号/会话吊销实时推送；
    - `GET /api/v1/system/update/events`（管理员，支持 `Last-Event-ID`）：系统升级进度流；
    - `GET /api/v1/apps/{id}/logs?stream=1`（开发者 L2 视图）：构建/部署日志流。
-3. **移动端 SSE 重连状态机（铁律）**：
-   - 维护持久化 `lastEventSeq`；断网、切换 Wi-Fi/5G 或 App 切回前台时，携带 `Last-Event-ID` + `?after_seq=` 自动无缝续传；
-   - 指数退避 + 全抖动（Full Jitter）：`min(30s, 1s * 2^attempt) * random(0.5..1.0)`；
-   - 遇到 `401 Unauthorized` / `403 Forbidden` / `event: auth_revoked` 立即停止重试并触发鉴权失效边界；
+3. **移动端 SSE 解析器与重连状态机（铁律 · `FDBNetworking`）**：
+   - **WHATWG §9.2.6 分块 `Data` 扫描器（`SSEChunkScanner`）**：按原始字节块解析 `event:` / `data:` / `id:` / `retry:` 与 UTF-8 分片 / BOM / CRLF，强制 **1 MiB 单行防 OOM 守卫**（超限抛出 `413`），且 EOF 截断帧绝不误发射；
+   - **45s 心跳空闲看门狗 & `NWPathMonitor` 代数唤醒**：连接建立即启动 `45s` 空闲看门狗防半开 Wi-Fi/5G 死链；结合单调递增的 `NetworkPathObserving.pathGeneration` 与原子 `waitForPathChange(since:)`，确保切网瞬间即使处于退避等待也能立即无丢唤醒重连；
+   - 维护持久化 `lastEventSeq`；断网、切网或 App 切回前台时携带 `Last-Event-ID` + `?after_seq=` 无缝续传；指数退避 + 全抖动 `min(30s, 1s * 2^attempt) * random(0.5..1.0)`；
+   - **确定性 4xx 止损与 401 单飞轮换**：区分 JSON `ProblemDetail` 404 与未挂载插件 404；收到 `401` 时经 `UnauthorizedCoordinator` 触发单飞令牌刷新/轮换，失败或收到 `403` / `event: auth_revoked` 立即止损并交由鉴权边界处理；
    - App 退入后台超过 OS 宽限期（iOS ~25s / Android Process Lifecycle `ON_STOP` 后延迟 15s）主动挂起 SSE，切回前台 100ms 内按 `after_seq` 增量补齐，兼顾省电与消息零丢失。
 
 ### 2.5 移动端分期域矩阵（MVP → V1 → V2，100% 对齐真实 OpenAPI）
@@ -134,7 +135,7 @@ FDBase 服务端核心实时推送均基于标准 HTTP SSE（`text/event-stream`
 | **MVP** | 空间、文件与全局检索 | `GET /api/v1/spaces` · `GET /api/v1/spaces/{slug}/tree`<br>`GET\|PUT /api/v1/spaces/{slug}/file`<br>`POST /api/v1/spaces/{slug}/uploads/{init,{upload_id}/complete}`<br>`GET /api/v1/search` · `GET /api/v1/resources/resolve` | 空间浏览、文档/图片只读预览与相册拍照直传（分片/预签名）、`fdb://` 统一门牌跳转、跨全库权限优先检索 |
 | **V1（专业工作台）** | L1 Tone IR 原生积木 & 本体行动 | `POST /api/v1/ontology/spaces/{slug}/namespaces/{ns}/objects/{type}/query`<br>`GET /api/v1/ontology/spaces/{slug}/namespaces/{ns}/objects/{type}/{id}`<br>`POST /api/v1/ontology/spaces/{slug}/namespaces/{ns}/actions/{action}/execute`<br>`GET /api/v1/ontology/spaces/{slug}/actions/executions`<br>`GET /api/v1/dashboard/{overview,brief,widgets}` | 完整渲染全部 **14 种 L1 Tone IR 积木 + 9 种原生图表**，直绑 `ontology://` 对象（自动处理 PSP 掩码 `••••`）与 `action://` 行动（含 Dry-Run 模拟与 HITL 审批跳转） |
 | **V1** | 多维表移动视图 | `GET /api/v1/spaces/{slug}/tables`<br>`GET /api/v1/tables/{id}`<br>`POST /api/v1/tables/{id}/records/query`<br>`GET\|POST\|PATCH\|DELETE /api/v1/tables/{id}/records/{record_id}`<br>`GET /api/v1/spaces/{slug}/preview/sheet` | 卡片流/列表式多维表查阅、单条记录编辑、扫码录入与电子表格只读分页预览 |
-| **V1** | 语音会议与移动端录音（插件发现） | 按 `ui-manifest` 发现 `workspace-meetings` 代理路由：`/api/v1/ext/routes/workspace-meetings/*`<br>音频流直传宿主受控票据：`PUT /api/v1/ext/vfs-stream/{ticket}`（ADR-0011 + DECISIONS #26） | 原生后台录音（抗来电中断、本地落盘断点续传）、转写纪要查阅与待办推送；未安装插件时优雅降级 |
+| **V1** | 语音会议与移动端录音（`FDBVoiceCapture` + 插件发现） | 按 `ui-manifest` 发现 `workspace-meetings` 代理路由：`/api/v1/ext/routes/workspace-meetings/*`（5 条会议采集端点）<br>两步受控票据直传：`scoped-ticket` → `PUT /api/v1/ext/vfs-stream/{ticket}`（SHA-256 校验，ADR-0011 + DECISIONS #26） | 原生 `AVAudioEngine` 语音处理采集 + 无锁 Swift 6 Atomics `SPSCAudioRingBuffer` + `Accelerate/vDSP` 向量化 VAD/音频指纹 + 端侧 `SFSpeechRecognizer` 实时转写预览；按 `serverId` 隔离本地 WAV 分片并抗来电/路由切换中断与断点续传；未安装插件时优雅降级 |
 | **V2（全场景协同）** | 日历、项目（插件代理）与核心协作/运维 | **插件代理（`ui-manifest` + Tone IR）**：`/api/v1/ext/routes/workspace-calendar/*` · `/api/v1/ext/routes/workspace-projects/*` · `/api/v1/ext/routes/ext-pm/*`<br>**核心宿主**：`GET /api/v1/collab/mentions` · `GET\|POST /api/v1/spaces/{slug}/comments`<br>`GET /api/v1/dashboard/governance-health` · `GET /api/v1/system/info` · `POST /api/v1/workflows/{id}/trigger` | 日程空档、项目/PM 里程碑均通过扩展代理与 L1 Tone IR 消费；保留核心 @提及、评论、只读健康总览与工作流触发 |
 
 ---
@@ -144,25 +145,27 @@ FDBase 服务端核心实时推送均基于标准 HTTP SSE（`text/event-stream`
 1. **零内嵌服务端与零静态代码执行**：
    - 客户端永不内嵌 PG17 / Docker / S3；
    - 严禁下载并执行任何远程 JS/DEX/Mach-O 补丁；云端插件在移动端仅通过 **L1 声明式 Tone IR（JSON）** 原生渲染，且每份载荷必须经过与 `pkg/extsdk/tone_ir.go` 等价的强校验器（白名单 14 积木 + 9 图表 + `fld_*` + `ontology://`/`action://` + `depth ≤ 16` + `count ≤ 200` + `size ≤ 512 KiB` + 零 XSS 键值扫描）。
-2. **硬件级凭据隔离（Keystore / Keychain）**：
-   - **iOS**：所有 Bearer Token、Session Cookie、SPKI Pin 均存入 Keychain Services，属性固定 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`（严禁同步至 iCloud Keychain 泄露企业内网凭据）；支持可选 Face ID / Touch ID 本地生物识别锁（`LAContext`）。
+2. **硬件级凭据隔离与物理分槽（Keychain / Keystore · [ADR-0002](adr/ADR-0002-keychain-trust-session-split-and-private-ca-pinning.md)）**：
+   - **iOS 物理双槽隔离**：将短期认证凭据（`fdbase.session.<serverID>`）与长期 TLS SPKI 信任锚点（`fdbase.trust.<serverID>`）物理拆分为独立 Keychain 槽位，均采用 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`（严禁同步至 iCloud Keychain）。`KeychainStore.clearServer(_:)`、临时会话过期/远端会话吊销（`FDBAppShellRouter.handleSessionExpired`）与损坏会话清理仅擦除 `fdbase.session.<serverID>`，绝不降级已钉扎的 TOFU 信任保护；仅在显式完整退出/移除工作区（`FDBAppShellRouter.handleLoggedOut`）或手动重置信任时，才通过 `AppContainer.evictSPKIPins(for:)`（调用 `spkiPinningDelegate.clearPins(for:)`）或 `KeychainStore.clearTrustPins(for:)` / `KeychainStore.deleteServerCompletely(_:)` 一并清除 `fdbase.trust.<serverID>`。`BiometricAuthHelper` 采用 **fail-closed** 策略（任何生物识别异常、取消或锁定均拒绝放行）。
    - **Android**：使用 Android Keystore（优先 StrongBox / TEE 硬件背书 AES-256-GCM 密钥）加密凭据存储，禁用 `android:allowBackup="true"` 及云端 Auto Backup 导出凭据与缓存库，敏感审批/密钥页按租户策略支持 `FLAG_SECURE` 防截屏。
-   - **按 `serverId` 严格物理隔离**：不同 FDBase 实例的 Token、缓存数据库与文件预览沙箱目录严格分桶，切服时内存状态全量清零。
-3. **传输安全与私有局域网 TLS / SPKI Pinning**：
+   - **按 `serverId` 严格物理隔离**：不同 FDBase 实例的 Token、缓存数据库、WAV 音频分片与文件预览沙箱目录严格分桶，切服时内存状态全量清零。
+3. **传输安全与私有局域网 TLS / 私有 CA `SecTrust` 锚定（[ADR-0002](adr/ADR-0002-keychain-trust-session-split-and-private-ca-pinning.md)）**：
    - 公网实例强制 HTTPS（TLS 1.2+），拒绝明文 HTTP；
-   - 企业内网自签证书或私有 CA 场景：严禁「全局关闭证书校验（`TrustAllCerts`）」！采用 **TOFU + SPKI SHA-256 指纹固定（Pinning）**：首次接入私有自签服务器时，在原生 L2 安全确认页展示证书主题与 SPKI SHA-256 指纹，经用户显式信任后将其持久化绑定至该 `serverId`；后续若指纹变更立即硬阻断并告警（防中间人攻击）。
+   - 企业内网自签证书或私有 CA 场景：严禁「全局关闭证书校验（`TrustAllCerts`）」！采用 **TOFU + 真实 `SecTrust` 密码学评估**：
+     - 钉扎按规范化 `(host, port)` 索引（完整支持 RFC 3986 IPv6 方括号规范化）；
+     - 叶证书匹配（`chain[0]`）强制校验有效期与 `SecPolicyCreateSSL(true, host)` SAN 主机名匹配；
+     - 私有 CA / 中间证书匹配（`chain[1...]`）调用 `SecTrustSetAnchorCertificates` + `SecTrustSetAnchorCertificatesOnly(_, true)` + `SecPolicyCreateSSL(true, host)` 并经 `SecTrustEvaluateWithError` 校验完整签名链与叶证书 SAN，指纹漂移立即硬阻断并告警。
    - **仅在明确开发调试模式且指向本机回环（`127.0.0.1` / `10.0.2.2`）时**允许明文连接，Release 构建编译期剥离明文放行开关。
-4. **离线优先读缓存 vs 服务端强权威写入（Offline-First Read, Server-Authoritative Write）**：
-   - **只读离线可用**：已访问的空间目录树、最近会话消息、文档预览缓存（受 LRU 容量与租户 TTL 管控）、已批准/待审快照、Tone IR 静态视图与 `brand.json` 落盘加密缓存，地铁/弱网下首帧秒开（Zero Blank Screen）。
-   - **写操作严格服务端权威**：
-     - 普通草稿（未发出的聊天输入、会议录音音频分片、笔记本地草稿）可本地暂存并断点续传；
+4. **离线优先读缓存（零依赖 SQLite WAL + FTS5）vs 服务端强权威写入（[ADR-0001](adr/ADR-0001-zero-dependency-sqlite-wal-fts5.md)）**：
+   - **零依赖 C `sqlite3` `1W+3R` WAL 池与 FTS5 检索**：每个 `serverId` 拥有独立加密保护（`SQLITE_OPEN_FILEPROTECTION_COMPLETEUNTILFIRSTUSERAUTHENTICATION`）的 SQLite WAL 库，由专用 `DispatchSerialQueue` 自定义 `SerialExecutor` 隔离单写连接（`1W`）与 3 并发只读连接池（`3R`），配 **32 项 LRU 预编译语句缓存**、`4 MiB` `journal_size_limit`、`64 MiB` 磁盘配额淘汰，以及内置 **SQLite FTS5**（英文前缀 + CJK 短语 `<1ms` 离线全文搜索）。
+   - **同库原子 Outbox 与服务端强权威写入**：
+     - 普通草稿（未发出的聊天输入、会议录音音频分片、已读游标合并 `mark_read_outbox`）写入同库原子 Outbox 表，强制 RFC 4122 UUID `idempotencyKey`、指数退避、死信上限与 `409 Conflict` 冲突上报；
      - **所有高危与治理写入（HITL `approvals/{id}/decide`、Ontology `actions/{type}/execute`、权限/会话变更）严禁离线乐观假成功**，必须实时在线获得服务端 2xx 审计回执后才变更 UI 终态，并携带幂等键防弱网重复提交；
      - 离线只读态下统一遵循《人机交互宪法》：仅在断网时于顶栏温和提示「当前离线，已显示缓存内容」，网络恢复正常即自动静默消失（严禁常驻「在线」绿点自夸条）。
-5. **L2 iframe 槽位移动端优雅降级（`ADR-0005 §2.4`）**：
-   - `GET /api/v1/extensions/ui-manifest` 返回的每个槽位，若 `render_tier == "l2_iframe"` 或 `"l3_iframe"`：
-     - 首先检查 `meta.platforms`（默认若未声明则保守视为 `["web", "desktop"]`）；
-     - 若不含 `"mobile"`：按 `meta.mobile_fallback.mode` 执行确定性降级——`"hide"` 直接隐藏入口，`"summary_card"` 渲染原生 Tone 摘要卡片并附安全外链按钮（调用系统浏览器 `SFSafariViewController` / Custom Tabs 打开，且 `entry_url` 必须通过 `allowed_entry_origins` 白名单校验，拒绝 `javascript:`/`data:`/`http:`/`..` 路径穿越）；
-     - 即使某 L2 槽位显式声明支持 `"mobile"`，也禁止授予其宿主 Token 访问权，仅允许隔离的零特权视图承载。
+5. **L2 iframe / `trusted_esm` 槽位移动端优雅降级（`ADR-0005 §2.4`）**：
+   - `GET /api/v1/extensions/ui-manifest` 返回的每个槽位支持动态 `tone_ir_endpoint` 拉取、`meta.mobile_fallback.mode` 移动端降级策略以及 `trusted_esm` / `l2_iframe` / `l3_iframe` 渲染分层；
+   - 若非 L1 / `trusted_esm` 槽位未声明 `meta.platforms` 或不含 `"mobile"`，按 `meta.mobile_fallback.mode` 执行确定性降级：`"tone_ir_compact"`（`MobileFallbackMode.toneIRCompact`，定义于 `Sources/FDBCore/Models/UIManifestModels.swift` 并由 `Sources/ToneIR/Manifest/SlotDegrader.swift` 处理，非独立槽位载荷字段）将槽位路由至声明的 `tone_ir_endpoint`、内嵌 `meta.tone_ir` 或默认回退路径 `/api/v1/ext/routes/<slug>/mobile/summary` 原生渲染；`"hide"` 直接隐藏入口；`"summary_card"` 渲染原生 Tone 摘要卡片并附安全外链按钮（调用系统浏览器 `SFSafariViewController` / Custom Tabs 打开，且 `entry_url` 必须通过 `allowed_entry_origins` 白名单校验，拒绝 `javascript:`/`data:`/`http:`/`..` 路径穿越）；
+   - 即使某 L2 槽位显式声明支持 `"mobile"`，也禁止授予其宿主 Token 访问权，仅允许隔离的零特权视图承载。
 6. **全栈错误人话边界（Error-to-Human Boundary）**：
    - 移动端 HTTP 层统一解析 RFC 9457 `application/problem+json`（含 `code`、`status`、`detail` 与 Huma 422 字段级 `errors[]`），通过中央 `HumanErrorPresenter` 映射为本地化 L0 人话与可恢复动作；
    - **绝对红线**：严禁将原始 `Throwable.message`、`NSError.localizedDescription`、`HTTP 500` 或 Go 原文错误直出到 Toast / Alert / 页面正文；原始诊断信息仅收纳于可折叠的 L2「查看技术详情 / 复制诊断信息」披露区。

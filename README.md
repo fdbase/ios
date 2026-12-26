@@ -5,33 +5,34 @@ Official pure-native **iOS (Swift 6 + SwiftUI)** client for **[FDBase](https://g
 ## Architecture Overview
 
 ```text
-+--------------------------------------------------+
-|     Pure Native iOS (github.com/fdbase/ios)      |
-|  - Swift 6 (Strict Concurrency, warnings=errors) |
-|  - SwiftUI + Swift Charts + G² Continuous Corners|
-|  - ToneUI v1.3 (Solid-First, Display P3 + sRGB)  |
-|  - 14 L1 Tone IR Blocks + 9 Native Charts        |
-|  - Keychain + SPKI Pinning + ASWebAuthentication |
-|  - URLSession.bytes SSE + SQLite WAL Cache       |
-+------------------------+-------------------------+
-                         |
-       contracts/ (locked to fdbase/fdbase SSOT)
-                         |
-     HTTPS / SPKI Pinning + OIDC PKCE + SSE + fdb://
-                         v
-+--------------------------------------------------+
-|      FDBase Control Plane (fdbase/fdbase)        |
-|      Go static binary + Standard PG17            |
-+--------------------------------------------------+
++----------------------------------------------------+
+|      Pure Native iOS (github.com/fdbase/ios)       |
+|  - Swift 6 (Strict Concurrency, warnings=errors)   |
+|  - SwiftUI + Swift Charts (LTTB) + G² Corners      |
+|  - ToneUI v1.3 (P3/HC, 120Hz Streaming Markdown)   |
+|  - 14 L1 Tone IR Blocks + 9 Native Charts          |
+|  - Keychain Session/Trust Split + SecTrust Pinning |
+|  - WHATWG Chunked SSE + 1W+3R SQLite WAL & FTS5    |
+|  - AVAudioEngine + SPSC Ring + VFS WAV Upload      |
++-------------------------+--------------------------+
+                          |
+        contracts/ (locked to fdbase/fdbase SSOT)
+                          |
+      HTTPS / SPKI Pinning + OIDC PKCE + SSE + fdb://
+                          v
++----------------------------------------------------+
+|       FDBase Control Plane (fdbase/fdbase)         |
+|       Go static binary + Standard PG17             |
++----------------------------------------------------+
 ```
 
 ## Key Design Principles
 
-- **100% Pure Native Swift 6 + SwiftUI**: No React Native, Flutter, or WebView shells for core workflows. Enforces Swift 6 strict concurrency, native ProMotion spring motion, Display P3 wide color, Dynamic Type, VoiceOver, and CJK IME ergonomics.
-- **Zero Embedded Database / Zero Docker**: Never embeds PostgreSQL or Docker. Local SQLite WAL (`FDBPersistence`) acts solely as a per-server offline cache and idempotent outbox synchronized with `fdbased`.
+- **100% Pure Native Swift 6 + SwiftUI**: Zero third-party SwiftPM dependencies; no React Native, Flutter, or WebView shells for core workflows. Enforces Swift 6 strict concurrency, 120Hz `StreamingTurnBuffer` + `O(1)/token` `StreamingMarkdownAccumulator`, `ToneChartLTTB` decimation, Display P3 + High Contrast adaptation, Dynamic Type, VoiceOver, CJK IME ergonomics, and deterministic Tone UI v1.3 `AppIcon` (Light/Dark/Tinted) + Zero-FOUC `LaunchBackground`.
+- **Zero Embedded Database / Zero Docker**: Never embeds PostgreSQL or Docker. `FDBPersistence` implements a zero-dependency C `sqlite3` `1W+3R` `DispatchSerialQueue` WAL pool with a 32-entry LRU prepared statement cache, built-in **SQLite FTS5** (English prefix + CJK phrase search), and an atomic per-server Outbox synchronized with `fdbased` ([ADR-0001](docs/adr/ADR-0001-zero-dependency-sqlite-wal-fts5.md)).
 - **Upstream Contract SSOT Lock**: [`contracts/tone-tokens.json`](contracts/tone-tokens.json), [`contracts/tone-ir-golden.json`](contracts/tone-ir-golden.json), and [`contracts/diagnostics-redaction-golden.json`](contracts/diagnostics-redaction-golden.json) are synced from `fdbase/fdbase:docs/contracts/mobile/` and verified via SHA-256 checksums in [`contracts/upstream-lock.json`](contracts/upstream-lock.json).
-- **Deterministic Tone UI v1.3 Codegen**: `python3 scripts/generate-tone-tokens.py` deterministically generates [`contracts/generated/ToneTokens.swift`](contracts/generated/ToneTokens.swift) and syncs [`Sources/ToneUI/Generated/ToneTokens.swift`](Sources/ToneUI/Generated/ToneTokens.swift), checked in CI against drift.
-- **Native L1 Tone IR & Hardware-Backed Security**: Renders all **14 L1 Tone IR block kinds** and **9 chart kinds**, degrades non-mobile `ui-manifest` slots cleanly, supports multi-server onboarding via `fdb://pair` and `/api/v1/capabilities`, OIDC PKCE (`ASWebAuthenticationSession`), Keychain storage (`AfterFirstUnlockThisDeviceOnly`), and private-LAN SPKI certificate pinning.
+- **Deterministic Tone UI v1.3 Codegen**: `python3 scripts/generate-tone-tokens.py` deterministically generates full [`contracts/generated/ToneTokens.swift`](contracts/generated/ToneTokens.swift) (`NeutralScale`, `Colors`, `Spacing`, `Radii`, `TouchTargets`, `Typography`, `Elevation`, `Motion`, Display P3 & High Contrast) and syncs [`Sources/ToneUI/Generated/ToneTokens.swift`](Sources/ToneUI/Generated/ToneTokens.swift), checked in CI against drift.
+- **Native L1 Tone IR, Voice Capture & Hardware-Backed Security**: Renders all **14 L1 Tone IR block kinds** and **9 chart kinds** with dynamic `tone_ir_endpoint` / `trusted_esm` / `tone_ir_compact` parity; captures meeting audio via `FDBVoiceCapture` (`AVAudioEngine`, lock-free `SPSCAudioRingBuffer`, `Accelerate/vDSP`, on-device `SFSpeechRecognizer`, and 2-step `workspace-meetings` VFS WAV upload); enforces physical Keychain slot separation (`fdbase.session.<id>` vs `fdbase.trust.<id>`), real private-CA `SecTrust` anchoring, fail-closed biometrics ([ADR-0002](docs/adr/ADR-0002-keychain-trust-session-split-and-private-ca-pinning.md)), and WHATWG §9.2.6 chunked `Data` SSE with 45s watchdog and `NWPathMonitor` handover wakeup.
 
 ## Documentation & Constitutions
 
@@ -39,34 +40,37 @@ Official pure-native **iOS (Swift 6 + SwiftUI)** client for **[FDBase](https://g
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | Concise AI-Native execution constitution & hard redlines |
 | [docs/IOS_CONSTITUTION.md](docs/IOS_CONSTITUTION.md) | Pure-native iOS engineering constitution (Swift 6, SwiftUI, SwiftPM DAG, `TONE-IOS-001..012`) |
-| [docs/MOBILE_ARCHITECTURE.md](docs/MOBILE_ARCHITECTURE.md) | FDBase L2 OpenAPI/SSE contract inventory, security & upstream SSOT parity model |
+| [docs/MOBILE_ARCHITECTURE.md](docs/MOBILE_ARCHITECTURE.md) | FDBase L2 OpenAPI/SSE/VFS contract inventory, security & upstream SSOT parity model |
 | [docs/TONE_UI_MOBILE_SPEC.md](docs/TONE_UI_MOBILE_SPEC.md) | Tone UI v1.3 (`TN-BRAND-111`) native SwiftUI token mapping, 14+9 Tone IR spec & static rules |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | Append-only iOS architectural decision ledger (`IOS-001..007`) & [ADRs](docs/adr/ADR-0001-zero-dependency-sqlite-wal-fts5.md) |
 
 ## Repository Layout
 
 ```text
 .
-├── Package.swift                               # Swift 6 multi-target DAG (14 library targets + tests)
+├── Package.swift                               # Swift 6 multi-target DAG (15 library targets + 15 test suites)
 ├── FDBase.xcodeproj/                           # Thin Xcode iOS host shell referencing local Package.swift
-├── App/                                        # @main FDBaseApp, Info.plist (fdb:// + ATS), PrivacyInfo.xcprivacy
+├── App/                                        # @main FDBaseApp, Info.plist (fdb:// + ATS), PrivacyInfo.xcprivacy,
+│                                               # Assets.xcassets (AppIcon Light/Dark/Tinted + Zero-FOUC LaunchBackground)
 ├── Sources/
-│   ├── FDBCore/                                # Layer 0: Foundation-only models, HumanError, fdb:// routing
-│   ├── ToneUI/                                 # Layer 0: Pure Tone UI v1.3 SwiftUI design system
-│   ├── ToneIR/                                 # Layer 2: 14 L1 Tone IR blocks + 9 charts + ui-manifest degrader
-│   ├── FDBSecurity/                            # Layer 1: Keychain, SPKI pinning, OIDC PKCE, SafeLogger
-│   ├── FDBNetworking/                          # Layer 1: URLSession L2 client, capabilities, native SSE
-│   ├── FDBPersistence/                         # Layer 1: Per-server SQLite WAL cache & outbox guard
-│   ├── FDBDiagnostics/                         # Layer 1: ADR-0009 MetricKit crash capture & redaction
-│   ├── Feature{Onboarding,Hub,Chat,Approvals,Spaces,Settings}/  # Layer 3: Strictly isolated vertical features
-│   └── FDBAppShell/                            # Layer 4: Thin composition root & fdb:// router
-├── Tests/ & UITests/                           # Swift Testing contract suites & Simulator UI tests
+│   ├── FDBCore/                                # Layer 0: Foundation-only models, HumanError, FDBVersion, fdb:// routing
+│   ├── ToneUI/                                 # Layer 0: Tone UI v1.3 SwiftUI design system, ToneMarkdownParser/View, ToneMediaPreview
+│   ├── ToneIR/                                 # Layer 2: 14 L1 Tone IR blocks + 9 charts + ToneChartLTTB + ui-manifest degrader
+│   ├── FDBSecurity/                            # Layer 1: Keychain session/trust split, private-CA SecTrust pinning, OIDC PKCE, Biometrics, SafeLogger
+│   ├── FDBNetworking/                          # Layer 1: URLSession L2 client, capabilities, WHATWG SSEChunkScanner, NWPathMonitor
+│   ├── FDBPersistence/                         # Layer 1: Zero-dep C sqlite3 1W+3R WAL pool, 32-LRU stmt cache, FTS5 & atomic Outbox
+│   ├── FDBDiagnostics/                         # Layer 1: Opt-in ADR-0009 MetricKit crash ring & 8-category precompiled redactor (16 rules)
+│   ├── FDBVoiceCapture/                        # Layer 1: AVAudioEngine, SPSCAudioRingBuffer, vDSP VAD, SFSpeechRecognizer & VFS WAV upload
+│   ├── Feature{Onboarding,Hub,Chat,Approvals,Spaces,Settings}/  # Layer 3: Isolated vertical features (QR/Bonjour, 120Hz StreamingTurnBuffer, etc.)
+│   └── FDBAppShell/                            # Layer 4: Thin composition root, adaptive Tab/SplitView & fdb:// router
+├── Tests/ & UITests/                           # 15 Swift Testing contract suites & Simulator UI tests
 ├── contracts/
 │   ├── tone-tokens.json                        # Tone UI v1.3 semantic token SSOT (Light + Dark, sRGB/P3)
 │   ├── tone-ir-golden.json                     # L1 Tone IR golden fixtures (14 blocks + 9 charts + platforms)
 │   ├── diagnostics-redaction-golden.json       # ADR-0009 cross-platform redaction golden vectors
 │   ├── upstream-lock.json                      # Pinned fdbase/fdbase commit SHA + SHA-256 contract checksums
 │   └── generated/ToneTokens.swift              # Deterministically generated Swift 6 Sendable tokens
-├── docs/                                       # iOS constitution, mobile architecture & Tone UI spec
+├── docs/                                       # iOS constitution, architecture, Tone UI spec, DECISIONS.md & adr/
 ├── scripts/
 │   ├── generate-tone-tokens.py                 # Stdlib-only Swift token generator (--check supported)
 │   ├── test_generate_tone_tokens.py            # Unit tests for deterministic token generation
