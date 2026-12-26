@@ -1300,4 +1300,112 @@ struct CaptureSessionSyncClientTests {
         let peak = delivered.map { abs($0) }.max() ?? 0
         #expect(peak > 0.15)
     }
+
+    @Test("Actor reentrancy: abortAndPurgeStorage while flushPendingUploads is suspended mid-network never resurrects purged directory or manifest")
+    func abortAndPurgeStorageDuringInFlightFlushNeverResurrectsDirectory() async throws {
+        actor GatedFailingSyncClient: CaptureSessionSyncClientProtocol {
+            private var createEntered = false
+            private var releaseRequested = false
+            private var createEnteredCont: CheckedContinuation<Void, Never>?
+            private var releaseCont: CheckedContinuation<Void, Never>?
+
+            func waitUntilCreateEntered() async {
+                if createEntered { return }
+                await withCheckedContinuation { cont in
+                    createEnteredCont = cont
+                }
+            }
+
+            func releaseWithNetworkFailure() {
+                releaseRequested = true
+                releaseCont?.resume()
+                releaseCont = nil
+            }
+
+            func createCaptureSession(
+                endpoint: ServerEndpoint,
+                request: CreateCaptureSessionRequest
+            ) async throws -> CaptureSessionDTO {
+                createEntered = true
+                createEnteredCont?.resume()
+                createEnteredCont = nil
+                if !releaseRequested {
+                    await withCheckedContinuation { cont in
+                        releaseCont = cont
+                    }
+                }
+                throw FDBAppError.networkUnavailable(detail: "Simulated instant NXDOMAIN on CI")
+            }
+
+            func uploadSegment(
+                endpoint: ServerEndpoint,
+                sessionID: String,
+                request: UploadCaptureSegmentRequest
+            ) async throws -> CaptureAudioSegmentDTO {
+                throw FDBAppError.networkUnavailable(detail: "unreachable")
+            }
+
+            func finalizeCaptureSession(
+                endpoint: ServerEndpoint,
+                sessionID: String,
+                request: FinalizeCaptureSessionRequest
+            ) async throws -> CaptureSessionDTO {
+                throw FDBAppError.networkUnavailable(detail: "unreachable")
+            }
+
+            func fetchCaptureSession(endpoint: ServerEndpoint, sessionID: String) async throws -> CaptureSessionDTO {
+                throw FDBAppError.networkUnavailable(detail: "unreachable")
+            }
+
+            func promoteMeeting(
+                endpoint: ServerEndpoint,
+                meetingID: String,
+                request: PromoteMeetingRequest
+            ) async throws -> PromotedMeetingDTO {
+                throw FDBAppError.networkUnavailable(detail: "unreachable")
+            }
+        }
+
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fdbase_flush_purge_race_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let serverDir = AtomicSegmentStore.serverDirectory(for: "srv_race", rootDirectory: rootDir)
+        let gatedSync = GatedFailingSyncClient()
+        let engine = VoiceCaptureEngine(
+            config: VoiceCaptureConfig(sampleRate: 16_000, segmentDurationSeconds: 1.0),
+            serverID: "srv_race",
+            sessionConfigurator: MockAudioSessionConfigurator(),
+            audioInput: MockVoiceProcessingInput(),
+            segmentStore: AtomicSegmentStore(baseDirectory: serverDir),
+            uploadQueue: OfflineSegmentUploadQueue(directory: serverDir),
+            syncClient: gatedSync
+        )
+
+        _ = try await engine.startSession(endpoint: nil, deviceID: "ios-race")
+        let seg = try await engine.ingestAudioBuffer([Float](repeating: 0.25, count: 16_000))
+        #expect(seg != nil)
+        #expect(FileManager.default.fileExists(atPath: serverDir.path) == true)
+
+        let endpoint = ServerEndpoint(serverID: "srv_race", baseURL: "https://nxdomain.example.com")
+        let flushTask = Task {
+            try await engine.flushPendingUploads(endpoint: endpoint)
+        }
+
+        // Wait until flushPendingUploads / uploadQueue.flush is suspended mid-HTTP request, then purge!
+        await gatedSync.waitUntilCreateEntered()
+        await engine.abortAndPurgeStorage(reason: "session_expired")
+        #expect(FileManager.default.fileExists(atPath: serverDir.path) == false)
+
+        // Release the failed HTTP request (just like instant CI NXDOMAIN) -> MUST NOT resurrect serverDir or manifest!
+        await gatedSync.releaseWithNetworkFailure()
+        _ = try? await flushTask.value
+
+        #expect(FileManager.default.fileExists(atPath: serverDir.path) == false)
+        #expect(await engine.snapshot().pendingUploadCount == 0)
+
+        // Flushing an empty queue after purge MUST ALSO leave zero directories on disk
+        _ = try await engine.flushPendingUploads(endpoint: endpoint)
+        #expect(FileManager.default.fileExists(atPath: serverDir.path) == false)
+    }
 }

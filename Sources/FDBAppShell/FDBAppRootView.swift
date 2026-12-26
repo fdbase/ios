@@ -110,6 +110,7 @@ public final class FDBAppShellRouter {
     private var lastAuthEventID: String?
     private var authEventStreamServerID: String?
     private var authEventsTask: Task<Void, Never>?
+    private var workspaceBootstrapTask: Task<Void, Never>?
     private var pathMonitor: NWPathMonitor?
     private var wasNetworkSatisfied: Bool = true
 
@@ -242,10 +243,7 @@ public final class FDBAppShellRouter {
                 guard prefs.telemetryEnabled else { return }
                 _ = await diagnostics.sendTelemetryIfDue(appVersion: version, osVersion: osVersion)
             }
-            Task {
-                await refreshWorkspaceControlPlane(using: container)
-                await replayPendingOutboxAndVoiceUploads(using: container)
-            }
+            scheduleWorkspaceBootstrapAndReplay(for: server.id, using: container)
         } else {
             stopWorkspaceBackgroundMonitors()
         }
@@ -338,13 +336,12 @@ public final class FDBAppShellRouter {
             await consumeDeepLink(queuedLink, onboardingViewModel: onboardingViewModel)
         }
 
-        Task {
-            await refreshWorkspaceControlPlane(using: container)
-            await replayPendingOutboxAndVoiceUploads(using: container)
-        }
+        scheduleWorkspaceBootstrapAndReplay(for: profile.id, using: container)
     }
 
     public func handleServerSwitched(_ server: ServerProfile, using container: AppContainer) async {
+        workspaceBootstrapTask?.cancel()
+        workspaceBootstrapTask = nil
         if let previous = activeServer, previous.id != server.id {
             await container.abortActiveVoiceCapture(for: previous.id, reason: "server_switched")
         }
@@ -369,16 +366,15 @@ public final class FDBAppShellRouter {
         activeServer = server
         selectedTab = .hub
         startWorkspaceBackgroundMonitors(for: server, using: container)
-        Task {
-            await refreshWorkspaceControlPlane(using: container)
-            await replayPendingOutboxAndVoiceUploads(using: container)
-        }
+        scheduleWorkspaceBootstrapAndReplay(for: server.id, using: container)
     }
 
     /// Clears revoked auth secrets (preserving SPKI pins if present) BEFORE selecting any
     /// remaining valid server or falling back cleanly to Onboarding.
     public func handleSessionExpired(using container: AppContainer) async {
         guard let endedServer = activeServer else { return }
+        workspaceBootstrapTask?.cancel()
+        workspaceBootstrapTask = nil
 
         await container.abortAndPurgeVoiceCapture(for: endedServer.id, reason: "session_expired")
 
@@ -408,6 +404,8 @@ public final class FDBAppShellRouter {
     /// and transitions to any remaining authenticated workspace or Onboarding.
     public func handleLoggedOut(using container: AppContainer) async {
         guard let endedServer = activeServer else { return }
+        workspaceBootstrapTask?.cancel()
+        workspaceBootstrapTask = nil
         await container.abortAndPurgeVoiceCapture(for: endedServer.id, reason: "logout")
         container.themePreferenceStore.saveCachedBrandSync(nil, for: endedServer.id)
         try? await container.credentialVault.clearServer(endedServer.id)
@@ -788,9 +786,21 @@ public final class FDBAppShellRouter {
     }
 
     private func stopWorkspaceBackgroundMonitors() {
+        workspaceBootstrapTask?.cancel()
+        workspaceBootstrapTask = nil
         stopAuthEventStream()
         pathMonitor?.cancel()
         pathMonitor = nil
+    }
+
+    private func scheduleWorkspaceBootstrapAndReplay(for serverID: String, using container: AppContainer) {
+        workspaceBootstrapTask?.cancel()
+        workspaceBootstrapTask = Task { [weak self] in
+            guard let self, !Task.isCancelled, self.activeServer?.id == serverID else { return }
+            await self.refreshWorkspaceControlPlane(using: container)
+            guard !Task.isCancelled, self.activeServer?.id == serverID else { return }
+            await self.replayPendingOutboxAndVoiceUploads(using: container)
+        }
     }
 
     private func startAuthEventStream(for server: ServerProfile, using container: AppContainer) {
@@ -944,10 +954,7 @@ public final class FDBAppShellRouter {
                 ?? container.themePreferenceStore.loadCachedBrandSync(for: nextServer.id)
             activeServer = nextServer
             startWorkspaceBackgroundMonitors(for: nextServer, using: container)
-            Task {
-                await refreshWorkspaceControlPlane(using: container)
-                await replayPendingOutboxAndVoiceUploads(using: container)
-            }
+            scheduleWorkspaceBootstrapAndReplay(for: nextServer.id, using: container)
         } else {
             brandConfig = nil
             activeServer = nil

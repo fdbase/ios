@@ -226,6 +226,7 @@ public actor OfflineSegmentUploadQueue {
     private let maxAttempts: Int
     private let nowEpochSeconds: @Sendable () -> Double
     private var manifest: QueueManifest
+    private var purgeGeneration: UInt64 = 0
 
     public init(
         directory: URL,
@@ -365,11 +366,33 @@ public actor OfflineSegmentUploadQueue {
         var deferredCount = 0
         var failedCount = 0
 
+        let flushGeneration = purgeGeneration
         let snapshot = manifest.items
+        if snapshot.isEmpty {
+            return SegmentQueueFlushSummary(
+                uploadedCount: 0,
+                deduplicatedCount: 0,
+                deferredCount: 0,
+                failedCount: 0,
+                remainingCount: 0
+            )
+        }
+
+        let snapshotIDs = Set(snapshot.map(\.id))
         var updatedItems: [PendingSegmentUpload] = []
         updatedItems.reserveCapacity(snapshot.count)
 
         for var item in snapshot {
+            guard purgeGeneration == flushGeneration else {
+                return SegmentQueueFlushSummary(
+                    uploadedCount: uploadedCount,
+                    deduplicatedCount: deduplicatedCount,
+                    deferredCount: 0,
+                    failedCount: 0,
+                    remainingCount: manifest.items.count
+                )
+            }
+
             // Strict per-server isolation: never flush or delete segments belonging to another workspace
             if let itemServer = item.serverID, !itemServer.isEmpty, itemServer != endpoint.serverID {
                 deferredCount += 1
@@ -394,6 +417,15 @@ public actor OfflineSegmentUploadQueue {
                     targetRemoteID = existingRemoteID
                 } else if let resolveRemoteSessionID {
                     let createdID = try await resolveRemoteSessionID(item.segment.localSessionID)
+                    guard purgeGeneration == flushGeneration else {
+                        return SegmentQueueFlushSummary(
+                            uploadedCount: uploadedCount,
+                            deduplicatedCount: deduplicatedCount,
+                            deferredCount: 0,
+                            failedCount: 0,
+                            remainingCount: manifest.items.count
+                        )
+                    }
                     item = item.withRemoteSessionID(createdID)
                     targetRemoteID = createdID
                 } else {
@@ -421,6 +453,15 @@ public actor OfflineSegmentUploadQueue {
                         sha256: item.segment.sha256,
                         wavData: wavData
                     )
+                    guard purgeGeneration == flushGeneration else {
+                        return SegmentQueueFlushSummary(
+                            uploadedCount: uploadedCount,
+                            deduplicatedCount: deduplicatedCount,
+                            deferredCount: 0,
+                            failedCount: 0,
+                            remainingCount: manifest.items.count
+                        )
+                    }
                     resolvedVFSFileID = uploadedID
                     item = item.withVFSFileID(uploadedID)
                 }
@@ -446,6 +487,15 @@ public actor OfflineSegmentUploadQueue {
                     sessionID: targetRemoteID,
                     request: request
                 )
+                guard purgeGeneration == flushGeneration else {
+                    return SegmentQueueFlushSummary(
+                        uploadedCount: uploadedCount,
+                        deduplicatedCount: deduplicatedCount,
+                        deferredCount: 0,
+                        failedCount: 0,
+                        remainingCount: manifest.items.count
+                    )
+                }
 
                 if response.isDuplicate || response.dedupStatus == "dup_exact" {
                     deduplicatedCount += 1
@@ -456,6 +506,15 @@ public actor OfflineSegmentUploadQueue {
                     await segmentStore.removeSegmentFile(for: item.segment)
                 }
             } catch {
+                guard purgeGeneration == flushGeneration else {
+                    return SegmentQueueFlushSummary(
+                        uploadedCount: uploadedCount,
+                        deduplicatedCount: deduplicatedCount,
+                        deferredCount: 0,
+                        failedCount: 0,
+                        remainingCount: manifest.items.count
+                    )
+                }
                 let nextAttemptNumber = item.attemptCount + 1
                 let delay = Self.backoffDelay(
                     attempt: nextAttemptNumber,
@@ -472,8 +531,25 @@ public actor OfflineSegmentUploadQueue {
             }
         }
 
-        manifest.items = updatedItems
-        try saveManifest()
+        guard purgeGeneration == flushGeneration else {
+            return SegmentQueueFlushSummary(
+                uploadedCount: uploadedCount,
+                deduplicatedCount: deduplicatedCount,
+                deferredCount: 0,
+                failedCount: 0,
+                remainingCount: manifest.items.count
+            )
+        }
+
+        let newlyEnqueued = manifest.items.filter { !snapshotIDs.contains($0.id) }
+        manifest.items = updatedItems + newlyEnqueued
+        if manifest.items.isEmpty {
+            if FileManager.default.fileExists(atPath: manifestURL.path) {
+                try? FileManager.default.removeItem(at: manifestURL)
+            }
+        } else {
+            try saveManifest()
+        }
 
         return SegmentQueueFlushSummary(
             uploadedCount: uploadedCount,
@@ -485,13 +561,18 @@ public actor OfflineSegmentUploadQueue {
     }
 
     public func clearAll() throws {
+        purgeGeneration &+= 1
         manifest.items = []
-        try saveManifest()
+        if FileManager.default.fileExists(atPath: manifestURL.path) {
+            try? FileManager.default.removeItem(at: manifestURL)
+        }
     }
 
-    /// Clears all pending queue items in memory and removes the persisted queue manifest
-    /// without re-creating any file on disk (used during logout / session revocation purge).
+    /// Clears all pending queue items in memory, increments `purgeGeneration` so any suspended
+    /// `flush(...)` task cannot resurrect purged items or recreate the directory, and removes the
+    /// persisted queue manifest without re-creating any file on disk.
     public func purgeAllAndRemoveManifest() {
+        purgeGeneration &+= 1
         manifest.items = []
         if FileManager.default.fileExists(atPath: manifestURL.path) {
             try? FileManager.default.removeItem(at: manifestURL)

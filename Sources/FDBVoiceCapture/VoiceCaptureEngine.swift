@@ -408,6 +408,7 @@ public actor VoiceCaptureEngine {
     /// Flushes pending offline segments to the control plane, registering the remote session first
     /// if capture began while offline.
     public func flushPendingUploads(endpoint overrideEndpoint: ServerEndpoint? = nil) async throws -> SegmentQueueFlushSummary {
+        let flushGeneration = captureGeneration
         guard let endpoint = overrideEndpoint ?? activeEndpoint else {
             let remaining = await uploadQueue.pendingCount()
             return SegmentQueueFlushSummary(
@@ -419,12 +420,32 @@ public actor VoiceCaptureEngine {
             )
         }
 
+        let pendingForServer = await uploadQueue.pendingCount(serverID: endpoint.serverID)
+        guard captureGeneration == flushGeneration, pendingForServer > 0 else {
+            return SegmentQueueFlushSummary(
+                uploadedCount: 0,
+                deduplicatedCount: 0,
+                deferredCount: 0,
+                failedCount: 0,
+                remainingCount: 0
+            )
+        }
+
         if let localSessionID, remoteSessionID == nil {
             let startedISO = sessionStartedAtISO ?? Self.isoString(fromEpochMs: nowEpochMs())
             let created = try await syncClient.createCaptureSession(
                 endpoint: endpoint,
                 request: makeCreateSessionRequest(startedAtISO: startedISO)
             )
+            guard captureGeneration == flushGeneration else {
+                return SegmentQueueFlushSummary(
+                    uploadedCount: 0,
+                    deduplicatedCount: 0,
+                    deferredCount: 0,
+                    failedCount: 0,
+                    remainingCount: 0
+                )
+            }
             if !created.id.isEmpty {
                 remoteSessionID = created.id
                 if let resolvedSlug = created.spaceSlug, !resolvedSlug.isEmpty {
@@ -436,6 +457,15 @@ public actor VoiceCaptureEngine {
                     serverID: endpoint.serverID,
                     spaceSlug: activeSpaceSlug
                 )
+                guard captureGeneration == flushGeneration else {
+                    return SegmentQueueFlushSummary(
+                        uploadedCount: 0,
+                        deduplicatedCount: 0,
+                        deferredCount: 0,
+                        failedCount: 0,
+                        remainingCount: 0
+                    )
+                }
             }
         }
 
