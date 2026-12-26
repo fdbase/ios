@@ -1,4 +1,5 @@
 import FDBCore
+import FDBSystemIntegrations
 import FDBVoiceCapture
 import Foundation
 import Observation
@@ -23,7 +24,7 @@ public struct PendingMeetingPromotionContext: Identifiable, Sendable, Equatable,
 }
 
 /// Thin Layer 4 composition bridge mapping `FDBVoiceCapture` / `FDBCore` domain snapshots
-/// into pure Layer 0 `ToneUI` visual models without breaking the strict module DAG.
+/// into pure Layer 0 `ToneUI` visual models and zero-leak Live Activity states without breaking the DAG.
 public enum VoiceCaptureToneBridge: Sendable {
     public static func statusBarModel(from snapshot: VoiceCaptureSnapshot) -> ToneVoiceCaptureStatusBarModel {
         let phase: ToneVoiceCapturePhase
@@ -55,6 +56,27 @@ public enum VoiceCaptureToneBridge: Sendable {
         )
     }
 
+    /// Maps an active ``VoiceCaptureSnapshot`` into a zero-leak ``FDBVoiceCaptureLiveState``
+    /// (strictly omitting `liveTranscriptPreview`, server URLs, and session tokens).
+    /// Returns `nil` when `snapshot.state == .idle` or `.error` so any active Live Activity ends immediately.
+    public static func liveActivityState(
+        from snapshot: VoiceCaptureSnapshot,
+        workspaceName: String
+    ) -> FDBVoiceCaptureLiveState? {
+        switch snapshot.state {
+        case .recording, .interrupted, .reconnecting, .finalizing:
+            return FDBVoiceCaptureLiveState(
+                workspaceName: workspaceName,
+                durationSeconds: Int(max(0, snapshot.elapsedMs / 1000)),
+                isVoiceDetected: snapshot.isVoiceDetected,
+                pendingUploadCount: snapshot.pendingUploadCount,
+                isInterrupted: snapshot.state == .interrupted
+            )
+        case .idle, .error:
+            return nil
+        }
+    }
+
     public static func promotionRequest(
         from draft: ToneMeetingPromotionDraft,
         spaces: [TonePromotionSpaceOption]
@@ -83,7 +105,7 @@ public enum VoiceCaptureToneBridge: Sendable {
 }
 
 /// `@MainActor` UI controller coordinating live ``VoiceCaptureEngine`` state, 1Hz active timer
-/// refreshes, offline segment sync, and the explicit personal-to-team promotion confirmation sheet.
+/// refreshes, zero-leak Live Activity synchronization, offline segment sync, and explicit promotion.
 @Observable
 @MainActor
 public final class VoiceCaptureShellController {
@@ -103,10 +125,15 @@ public final class VoiceCaptureShellController {
         snapshot.state != .idle || snapshot.pendingUploadCount > 0 || snapshot.lastError != nil
     }
 
-    public func refresh(for serverID: String, using container: AppContainer) async {
+    public func refresh(
+        for serverID: String,
+        workspaceName: String = "",
+        using container: AppContainer
+    ) async {
         let engine = container.voiceCaptureEngine(for: serverID)
         snapshot = await engine.snapshot()
-        updatePollingLoop(for: serverID, using: container)
+        await syncLiveActivity(serverID: serverID, workspaceName: workspaceName, using: container)
+        updatePollingLoop(for: serverID, workspaceName: workspaceName, using: container)
     }
 
     public func startRecording(
@@ -125,10 +152,12 @@ public final class VoiceCaptureShellController {
                 title: nil
             )
             isPanelExpanded = true
-            updatePollingLoop(for: server.id, using: container)
+            await syncLiveActivity(serverID: server.id, workspaceName: server.name, using: container)
+            updatePollingLoop(for: server.id, workspaceName: server.name, using: container)
         } catch {
             snapshot = await engine.snapshot()
             isPanelExpanded = true
+            await syncLiveActivity(serverID: server.id, workspaceName: server.name, using: container)
         }
     }
 
@@ -136,7 +165,8 @@ public final class VoiceCaptureShellController {
         let engine = container.voiceCaptureEngine(for: server.id)
         try? await engine.resumeAfterInterruption()
         snapshot = await engine.snapshot()
-        updatePollingLoop(for: server.id, using: container)
+        await syncLiveActivity(serverID: server.id, workspaceName: server.name, using: container)
+        updatePollingLoop(for: server.id, workspaceName: server.name, using: container)
     }
 
     public func retryPendingUploads(server: ServerProfile, using container: AppContainer) async {
@@ -148,6 +178,7 @@ public final class VoiceCaptureShellController {
             }
         }
         snapshot = await engine.snapshot()
+        await syncLiveActivity(serverID: server.id, workspaceName: server.name, using: container)
     }
 
     public func stopAndFinalize(
@@ -159,7 +190,8 @@ public final class VoiceCaptureShellController {
         do {
             let result = try await engine.finalizeSession(autoTranscribe: true)
             snapshot = await engine.snapshot()
-            updatePollingLoop(for: server.id, using: container)
+            await syncLiveActivity(serverID: server.id, workspaceName: server.name, using: container)
+            updatePollingLoop(for: server.id, workspaceName: server.name, using: container)
 
             let teamOptions = VoiceCaptureToneBridge.promotionSpaceOptions(from: availableSpaces)
             if let remoteMeetingID = result.remoteSession?.meetingID,
@@ -179,7 +211,8 @@ public final class VoiceCaptureShellController {
             }
         } catch {
             snapshot = await engine.snapshot()
-            updatePollingLoop(for: server.id, using: container)
+            await syncLiveActivity(serverID: server.id, workspaceName: server.name, using: container)
+            updatePollingLoop(for: server.id, workspaceName: server.name, using: container)
         }
     }
 
@@ -223,7 +256,27 @@ public final class VoiceCaptureShellController {
         pollTask = nil
     }
 
-    private func updatePollingLoop(for serverID: String, using container: AppContainer) {
+    private func syncLiveActivity(
+        serverID: String,
+        workspaceName: String,
+        using container: AppContainer
+    ) async {
+        let liveState = VoiceCaptureToneBridge.liveActivityState(
+            from: snapshot,
+            workspaceName: workspaceName
+        )
+        await container.liveActivityController.syncVoiceCaptureActivity(
+            serverID: serverID,
+            workspaceName: workspaceName,
+            state: liveState
+        )
+    }
+
+    private func updatePollingLoop(
+        for serverID: String,
+        workspaceName: String,
+        using container: AppContainer
+    ) {
         let shouldPoll = snapshot.state == .recording
             || snapshot.state == .reconnecting
             || snapshot.state == .finalizing
@@ -239,6 +292,11 @@ public final class VoiceCaptureShellController {
                 let engine = container.voiceCaptureEngine(for: serverID)
                 let latest = await engine.snapshot()
                 self.snapshot = latest
+                await self.syncLiveActivity(
+                    serverID: serverID,
+                    workspaceName: workspaceName,
+                    using: container
+                )
                 if latest.state != .recording && latest.state != .reconnecting && latest.state != .finalizing {
                     self.stopPolling()
                     break

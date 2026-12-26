@@ -22,6 +22,7 @@ let package = Package(
         .library(name: "FDBPersistence", targets: ["FDBPersistence"]),
         .library(name: "FDBDiagnostics", targets: ["FDBDiagnostics"]),
         .library(name: "FDBVoiceCapture", targets: ["FDBVoiceCapture"]),
+        .library(name: "FDBSystemIntegrations", targets: ["FDBSystemIntegrations"]),
         .library(name: "FeatureOnboarding", targets: ["FeatureOnboarding"]),
         .library(name: "FeatureHub", targets: ["FeatureHub"]),
         .library(name: "FeatureChat", targets: ["FeatureChat"]),
@@ -67,6 +68,11 @@ let package = Package(
         ),
         .target(
             name: "FDBVoiceCapture",
+            dependencies: ["FDBCore"],
+            swiftSettings: swift6Settings
+        ),
+        .target(
+            name: "FDBSystemIntegrations",
             dependencies: ["FDBCore"],
             swiftSettings: swift6Settings
         ),
@@ -122,6 +128,7 @@ let package = Package(
                 "FDBPersistence",
                 "FDBDiagnostics",
                 "FDBVoiceCapture",
+                "FDBSystemIntegrations",
                 "FeatureOnboarding",
                 "FeatureHub",
                 "FeatureChat",
@@ -174,6 +181,11 @@ let package = Package(
             swiftSettings: swift6Settings
         ),
         .testTarget(
+            name: "FDBSystemIntegrationsTests",
+            dependencies: ["FDBSystemIntegrations", "FDBCore"],
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
             name: "FeatureOnboardingTests",
             dependencies: ["FeatureOnboarding", "FDBCore"],
             swiftSettings: swift6Settings
@@ -205,7 +217,7 @@ let package = Package(
         ),
         .testTarget(
             name: "FDBAppShellTests",
-            dependencies: ["FDBAppShell", "FDBCore", "FDBSecurity", "FDBNetworking", "FDBPersistence", "FeatureOnboarding"],
+            dependencies: ["FDBAppShell", "FDBCore", "FDBSecurity", "FDBNetworking", "FDBPersistence", "FDBSystemIntegrations", "FeatureOnboarding"],
             swiftSettings: swift6Settings
         ),
     ]
