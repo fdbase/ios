@@ -770,6 +770,8 @@ public final class FDBAppShellRouter {
     public static func resetOnboardingState(_ viewModel: OnboardingViewModel) {
         viewModel.passwordInput = ""
         viewModel.pairCodeInput = ""
+        viewModel.isPresentingQRScanner = false
+        viewModel.qrScannerError = nil
         viewModel.pairConfirmation = nil
         viewModel.untrustedCertificate = nil
         viewModel.authenticatedProfile = nil
@@ -1092,6 +1094,14 @@ public struct FDBAppRootView: View {
             oidcLauncher: container.oidcAuthenticator,
             spkiPinRegistrar: container.spkiPinningDelegate,
             diagnosticsService: container.diagnosticsService,
+            pairURIValidator: { rawURI, allowLoopback in
+                switch PairCodeURIValidator.validate(rawURI, allowDebugLoopbackHTTP: allowLoopback) {
+                case let .valid(parsed):
+                    return .valid(origin: parsed.origin, code: parsed.code, spkiPin: parsed.spkiPin)
+                case let .invalid(reason):
+                    return .invalid(reason: reason.rawValue)
+                }
+            },
             clientVersion: container.clientVersion,
             allowLoopbackHTTP: container.allowLoopbackHTTP,
             deviceName: container.deviceName,

@@ -131,7 +131,10 @@ private struct SpacesContentView: View {
         case .tree:
             return viewModel.activeSpace?.name ?? "目录"
         case .filePreview:
-            return viewModel.previewFile?.name ?? "文档预览"
+            return viewModel.previewFile?.name
+                ?? viewModel.previewMedia?.title
+                ?? viewModel.unsupportedPreviewMetadata?.name
+                ?? "文档预览"
         case .search:
             return "搜索结果"
         }
@@ -143,6 +146,8 @@ private struct SpacesContentView: View {
             return viewModel.currentPath.isEmpty ? nil : viewModel.currentPath
         case .filePreview:
             return viewModel.previewFile?.path
+                ?? viewModel.previewMedia?.filename
+                ?? viewModel.unsupportedPreviewMetadata?.path
         default:
             return nil
         }
@@ -321,7 +326,7 @@ private struct SpacesContentView: View {
                             Task { await viewModel.openTreeNode(node) }
                         } label: {
                             HStack(spacing: ToneTokens.Spacing.space3) {
-                                Image(systemName: node.kind == .directory ? "folder" : "doc.text")
+                                Image(systemName: treeNodeIcon(for: node))
                                     .font(.system(size: ToneTokens.TouchTargets.iconMd, weight: .regular))
                                     .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
                                     .accessibilityHidden(true)
@@ -368,6 +373,55 @@ private struct SpacesContentView: View {
                         .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
                 }
             }
+        } else if let media = viewModel.previewMedia {
+            ToneCard {
+                VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
+                    HStack(spacing: ToneTokens.Spacing.space2) {
+                        Text(HumanFormat.byteSize(media.sizeBytes))
+                            .toneFont(.xs, weight: .medium, monospacedDigits: true)
+                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                        if let mimeLabel = HumanFormat.mimeTypeLabel(media.mimeType) {
+                            ToneBadge(mimeLabel, tone: .neutral)
+                        }
+                        Spacer()
+                        ToneBadge("只读预览", tone: .neutral)
+                    }
+
+                    ToneDivider(subtle: true)
+
+                    switch media.kind {
+                    case .image:
+                        ToneImagePreviewView(media: media)
+                    case .pdf:
+                        TonePDFPreviewView(media: media, compactInline: false)
+                    }
+                }
+            }
+        } else if let meta = viewModel.unsupportedPreviewMetadata {
+            ToneCard {
+                VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
+                    HStack(spacing: ToneTokens.Spacing.space2) {
+                        Text(HumanFormat.byteSize(meta.sizeBytes))
+                            .toneFont(.xs, weight: .medium, monospacedDigits: true)
+                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                        if let mimeLabel = HumanFormat.mimeTypeLabel(meta.mimeType) {
+                            ToneBadge(mimeLabel, tone: .neutral)
+                        }
+                        Spacer()
+                        ToneBadge("只读安全保护", tone: .neutral)
+                    }
+
+                    ToneDivider(subtle: true)
+
+                    ToneEmptyState(
+                        systemImage: meta.isBlockedActiveType ? "shield.slash" : "doc",
+                        title: meta.isBlockedActiveType ? "不支持内联渲染此文件类型" : "暂不支持移动端内联预览",
+                        message: meta.isBlockedActiveType
+                            ? "为防范脚本风险，此类活动文档不会在移动端内联执行，请在桌面端受控环境中查看。"
+                            : "此二进制文件暂不支持移动端直接预览，请在电脑端打开查看。"
+                    )
+                }
+            }
         } else if let file = viewModel.previewFile {
             ToneCard {
                 VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
@@ -390,8 +444,16 @@ private struct SpacesContentView: View {
                             .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
                             .frame(maxWidth: .infinity, alignment: .leading)
                     } else if isMarkdownFile(file) {
-                        SpaceMarkdownPreviewView(content: file.content)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        ToneMarkdownView(
+                            content: file.content,
+                            onLoadMedia: { reference in
+                                await viewModel.loadInlineMarkdownMedia(
+                                    rawSource: reference.source,
+                                    altText: reference.alt
+                                )
+                            }
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
                         Text(file.content)
                             .toneFont(.base, weight: .regular)
@@ -464,61 +526,20 @@ private struct SpacesContentView: View {
     }
 
     private func isMarkdownFile(_ file: FileContent) -> Bool {
-        if let mime = file.mimeType?.lowercased(), mime.contains("markdown") {
-            return true
-        }
-        return file.path.lowercased().hasSuffix(".md")
-    }
-}
-
-private struct SpaceMarkdownPreviewView: View {
-    @Environment(\.toneTheme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
-
-    let content: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
-            ForEach(Array(content.components(separatedBy: .newlines).enumerated()), id: \.offset) { _, rawLine in
-                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-                if trimmed.isEmpty {
-                    Spacer().frame(height: ToneTokens.Spacing.space1)
-                } else if trimmed.hasPrefix("# ") {
-                    renderInline(String(trimmed.dropFirst(2)))
-                        .toneFont(.lg, weight: .semibold)
-                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
-                } else if trimmed.hasPrefix("## ") || trimmed.hasPrefix("### ") {
-                    let dropCount = trimmed.hasPrefix("### ") ? 4 : 3
-                    renderInline(String(trimmed.dropFirst(dropCount)))
-                        .toneFont(.base, weight: .semibold)
-                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
-                        .padding(.top, ToneTokens.Spacing.space1)
-                } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
-                    HStack(alignment: .firstTextBaseline, spacing: ToneTokens.Spacing.space2) {
-                        Text("•")
-                            .toneFont(.base, weight: .semibold)
-                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
-                        renderInline(String(trimmed.dropFirst(2)))
-                            .toneFont(.base, weight: .regular)
-                            .foregroundStyle(theme.colors.ink.color(for: colorScheme))
-                    }
-                } else {
-                    renderInline(rawLine)
-                        .toneFont(.base, weight: .regular)
-                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
-                }
-            }
-        }
-        .textSelection(.enabled)
+        SpaceMediaSafetyPolicy.classify(path: file.path, mimeType: file.mimeType) == .markdown
     }
 
-    private func renderInline(_ text: String) -> Text {
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-        if let attributed = try? AttributedString(markdown: text, options: options) {
-            return Text(attributed)
+    private func treeNodeIcon(for node: FileTreeNode) -> String {
+        guard node.kind == .file else { return "folder" }
+        switch SpaceMediaSafetyPolicy.classify(path: node.path, mimeType: node.mimeType) {
+        case .image:
+            return "photo"
+        case .pdf:
+            return "doc.richtext"
+        case .markdown, .text:
+            return "doc.text"
+        case .unsupportedBinary:
+            return "doc"
         }
-        return Text(text)
     }
 }

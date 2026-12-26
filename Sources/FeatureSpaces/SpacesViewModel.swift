@@ -1,6 +1,7 @@
 import FDBCore
 import Foundation
 import ToneIR
+import ToneUI
 
 public enum SpacesPane: String, Sendable, Equatable, Hashable {
     case list
@@ -53,6 +54,30 @@ public struct SpaceFallbackCardItem: Sendable, Equatable, Hashable, Identifiable
     }
 }
 
+/// Safe read-only metadata shown when a file is binary or active/scriptable (e.g. `.svg`, `.html`)
+/// and must not be rendered inline on mobile.
+public struct SpaceBinaryPreviewMetadata: Sendable, Equatable, Hashable {
+    public let path: String
+    public let name: String
+    public let mimeType: String?
+    public let sizeBytes: Int64
+    public let isBlockedActiveType: Bool
+
+    public init(
+        path: String,
+        name: String,
+        mimeType: String? = nil,
+        sizeBytes: Int64 = 0,
+        isBlockedActiveType: Bool = false
+    ) {
+        self.path = path
+        self.name = name
+        self.mimeType = mimeType
+        self.sizeBytes = sizeBytes
+        self.isBlockedActiveType = isBlockedActiveType
+    }
+}
+
 @Observable
 @MainActor
 public final class SpacesViewModel {
@@ -70,6 +95,8 @@ public final class SpacesViewModel {
     public var pathStack: [String] = []
     public var treeNodes: [FileTreeNode] = []
     public var previewFile: FileContent?
+    public var previewMedia: ToneLoadedMedia?
+    public var unsupportedPreviewMetadata: SpaceBinaryPreviewMetadata?
     public var searchQuery: String = ""
     public var searchHits: [SearchHit] = []
     public var nativeWidgets: [SpaceNativeWidgetItem] = []
@@ -90,6 +117,7 @@ public final class SpacesViewModel {
     private let onOpenDeepLink: (@MainActor (String) -> Void)?
     private let onSessionExpired: (@MainActor () -> Void)?
     private var dynamicControllers: [String: DynamicToneIRSlotController] = [:]
+    private var inlineMediaCache: [String: ToneLoadedMedia] = [:]
 
     public init(
         endpoint: ServerEndpoint,
@@ -187,7 +215,12 @@ public final class SpacesViewModel {
             let nextStack = pathStack + [currentPath]
             await loadTree(space: space, path: node.path, nextStack: nextStack)
         case .file:
-            await loadFilePreview(spaceSlug: space.slug, path: node.path)
+            await loadFilePreview(
+                spaceSlug: space.slug,
+                path: node.path,
+                mimeTypeHint: node.mimeType,
+                sizeBytesHint: node.sizeBytes
+            )
         }
     }
 
@@ -237,6 +270,9 @@ public final class SpacesViewModel {
         case .filePreview:
             pane = activeSpace != nil ? .tree : .list
             previewFile = nil
+            previewMedia = nil
+            unsupportedPreviewMetadata = nil
+            inlineMediaCache.removeAll(keepingCapacity: true)
             error = nil
             return true
 
@@ -332,6 +368,64 @@ public final class SpacesViewModel {
         error = nil
     }
 
+    /// Loads an authenticated inline Markdown image/PDF reference relative to the active space
+    /// document or via a same-origin `/api/v1/spaces/{slug}/download?path=...` URL.
+    public func loadInlineMarkdownMedia(
+        rawSource: String,
+        altText: String
+    ) async -> ToneMarkdownMediaLoadOutcome {
+        guard case let .spaceFile(spaceSlug, path)? = SpaceMediaSafetyPolicy.resolveAuthorizedMediaTarget(
+            rawSource: rawSource,
+            allowedBaseURL: endpoint.baseURL,
+            activeSpaceSlug: activeSpace?.slug,
+            documentPath: previewFile?.path
+        ) else {
+            return .blocked
+        }
+
+        let cacheKey = "\(spaceSlug)::\(path)"
+        if let cached = inlineMediaCache[cacheKey] {
+            return .loaded(cached)
+        }
+
+        do {
+            let binary = try await apiClient.downloadSpaceFile(
+                endpoint: endpoint,
+                spaceSlug: spaceSlug,
+                path: path,
+                maxBytes: SpaceMediaSafetyPolicy.defaultMaxPreviewBytes
+            )
+            guard let verifiedKind = SpaceMediaSafetyPolicy.validateSafeBinaryPayload(
+                data: binary.data,
+                declaredMimeType: binary.mimeType,
+                path: binary.path
+            ) else {
+                return .blocked
+            }
+
+            let previewKind: TonePreviewMediaKind = verifiedKind == .pdf ? .pdf : .image
+            let loaded = ToneLoadedMedia(
+                kind: previewKind,
+                title: altText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? binary.name : altText,
+                filename: SpaceMediaSafetyPolicy.sanitizedPreviewFilename(path: binary.path, fallbackKind: verifiedKind),
+                mimeType: binary.mimeType,
+                sizeBytes: binary.sizeBytes,
+                data: binary.data
+            )
+            if inlineMediaCache.count >= 24 {
+                inlineMediaCache.removeAll(keepingCapacity: true)
+            }
+            inlineMediaCache[cacheKey] = loaded
+            return .loaded(loaded)
+        } catch {
+            let presented = HumanError.present(anyError: error)
+            if presented.recoveryAction == .signInAgain {
+                onSessionExpired?()
+            }
+            return .failed
+        }
+    }
+
     // MARK: - Private Helpers
 
     private struct ResolvedSpaceSlots {
@@ -368,19 +462,126 @@ public final class SpacesViewModel {
         }
     }
 
-    private func loadFilePreview(spaceSlug: String, path: String) async {
+    private func loadFilePreview(
+        spaceSlug: String,
+        path: String,
+        mimeTypeHint: String? = nil,
+        sizeBytesHint: Int64 = 0
+    ) async {
         pane = .filePreview
         previewFile = nil
+        previewMedia = nil
+        unsupportedPreviewMetadata = nil
+        inlineMediaCache.removeAll(keepingCapacity: true)
         isLoading = true
         error = nil
 
+        let classified = SpaceMediaSafetyPolicy.classify(path: path, mimeType: mimeTypeHint)
+        let displayName = path.split(separator: "/").last.map(String.init) ?? path
+
+        switch classified {
+        case .image, .pdf:
+            await loadBinaryPreview(
+                spaceSlug: spaceSlug,
+                path: path,
+                displayName: displayName,
+                mimeTypeHint: mimeTypeHint,
+                sizeBytesHint: sizeBytesHint
+            )
+
+        case .unsupportedBinary:
+            isLoading = false
+            isOffline = false
+            unsupportedPreviewMetadata = SpaceBinaryPreviewMetadata(
+                path: path,
+                name: displayName,
+                mimeType: mimeTypeHint,
+                sizeBytes: sizeBytesHint,
+                isBlockedActiveType: isActiveScriptableFile(path: path, mimeType: mimeTypeHint)
+            )
+
+        case .markdown, .text:
+            do {
+                let file = try await apiClient.fetchSpaceFile(
+                    endpoint: endpoint,
+                    spaceSlug: spaceSlug,
+                    path: path
+                )
+                let serverKind = SpaceMediaSafetyPolicy.classify(path: file.path.isEmpty ? path : file.path, mimeType: file.mimeType)
+                if serverKind == .image || serverKind == .pdf {
+                    await loadBinaryPreview(
+                        spaceSlug: spaceSlug,
+                        path: path,
+                        displayName: file.name ?? displayName,
+                        mimeTypeHint: file.mimeType,
+                        sizeBytesHint: file.sizeBytes
+                    )
+                    return
+                }
+                if serverKind == .unsupportedBinary {
+                    isLoading = false
+                    isOffline = false
+                    unsupportedPreviewMetadata = SpaceBinaryPreviewMetadata(
+                        path: file.path.isEmpty ? path : file.path,
+                        name: file.name ?? displayName,
+                        mimeType: file.mimeType,
+                        sizeBytes: file.sizeBytes,
+                        isBlockedActiveType: isActiveScriptableFile(path: path, mimeType: file.mimeType)
+                    )
+                    return
+                }
+                previewFile = file
+                isLoading = false
+                isOffline = false
+                error = nil
+            } catch {
+                let presented = HumanError.present(anyError: error)
+                isLoading = false
+                self.error = presented
+                if presented.recoveryAction == .signInAgain {
+                    onSessionExpired?()
+                }
+            }
+        }
+    }
+
+    private func loadBinaryPreview(
+        spaceSlug: String,
+        path: String,
+        displayName: String,
+        mimeTypeHint: String?,
+        sizeBytesHint: Int64
+    ) async {
         do {
-            let file = try await apiClient.fetchSpaceFile(
+            let binary = try await apiClient.downloadSpaceFile(
                 endpoint: endpoint,
                 spaceSlug: spaceSlug,
-                path: path
+                path: path,
+                maxBytes: SpaceMediaSafetyPolicy.defaultMaxPreviewBytes
             )
-            previewFile = file
+            if let verifiedKind = SpaceMediaSafetyPolicy.validateSafeBinaryPayload(
+                data: binary.data,
+                declaredMimeType: binary.mimeType,
+                path: binary.path
+            ) {
+                let previewKind: TonePreviewMediaKind = verifiedKind == .pdf ? .pdf : .image
+                previewMedia = ToneLoadedMedia(
+                    kind: previewKind,
+                    title: binary.name,
+                    filename: SpaceMediaSafetyPolicy.sanitizedPreviewFilename(path: binary.path, fallbackKind: verifiedKind),
+                    mimeType: binary.mimeType,
+                    sizeBytes: binary.sizeBytes,
+                    data: binary.data
+                )
+            } else {
+                unsupportedPreviewMetadata = SpaceBinaryPreviewMetadata(
+                    path: binary.path,
+                    name: binary.name,
+                    mimeType: binary.mimeType,
+                    sizeBytes: binary.sizeBytes,
+                    isBlockedActiveType: true
+                )
+            }
             isLoading = false
             isOffline = false
             error = nil
@@ -392,6 +593,18 @@ public final class SpacesViewModel {
                 onSessionExpired?()
             }
         }
+    }
+
+    private func isActiveScriptableFile(path: String, mimeType: String?) -> Bool {
+        if let ext = SpaceMediaSafetyPolicy.fileExtension(for: path),
+           SpaceMediaSafetyPolicy.blockedActiveExtensions.contains(ext) {
+            return true
+        }
+        if let mime = SpaceMediaSafetyPolicy.normalizedMimeType(mimeType),
+           SpaceMediaSafetyPolicy.blockedActiveMimeTypes.contains(mime) || mime.contains("svg") {
+            return true
+        }
+        return false
     }
 
     private static func resolveSpaceSlots(_ manifest: UIManifest) -> ResolvedSpaceSlots {

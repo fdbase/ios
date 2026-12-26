@@ -572,4 +572,210 @@ struct DynamicPluginsAndActionsTests {
         #expect(allCalls.last?.body == nil)
         #expect(allCalls.last?.queryItems == [URLQueryItem(name: "filter", value: "active")])
     }
+
+    @Test("trusted_esm render_tier and tone_ir_compact mobile_fallback decode and route to native Tone IR instead of hiding")
+    func trustedEsmAndToneIRCompactResolutionParity() throws {
+        // 1. MobileFallbackMode decodes both shorthand and structured tone_ir_compact
+        let shorthand = try JSONDecoder().decode(MobileFallbackPolicy.self, from: Data(#""tone_ir_compact""#.utf8))
+        #expect(shorthand.mode == .toneIRCompact)
+        let structured = try JSONDecoder().decode(
+            MobileFallbackPolicy.self,
+            from: Data(#"{"mode":"tone_ir_compact","title_zh":"高级表格摘要","hint_zh":"移动端展示精简指标视图"}"#.utf8)
+        )
+        #expect(structured.mode == .toneIRCompact)
+        #expect(structured.titleZh == "高级表格摘要")
+
+        // 2. UIManifest decodes top-level trusted_esm descriptors with tone_ir_compact fallback
+        let manifestJSON = """
+        {
+          "version": 12,
+          "trusted_esm": [
+            {
+              "plugin_id": "plugin-tables-pro",
+              "version": "0.15.0",
+              "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "entry": "index.mjs",
+              "entry_url": "/api/v1/ext/trusted-esm/plugin-tables-pro/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/index.mjs",
+              "slots": ["table.view", "table.recordSidebar"],
+              "sdk_version": "1.0.0",
+              "mobile_fallback": "tone_ir_compact",
+              "official_signed": true,
+              "render_mode": "trusted_esm"
+            }
+          ]
+        }
+        """
+        let manifest = try JSONDecoder().decode(UIManifest.self, from: Data(manifestJSON.utf8))
+        #expect(manifest.trustedESM.count == 1)
+        #expect(manifest.trustedESM[0].pluginID == "plugin-tables-pro")
+        #expect(manifest.trustedESM[0].mobileFallback?.mode == .toneIRCompact)
+        #expect(manifest.trustedESM[0].officialSigned == true)
+
+        // 3. trusted_esm slot (in-table slot `table.view`) with `tone_ir_compact` and NO explicit tone_ir_endpoint
+        //    derives `/api/v1/ext/routes/<slug>/mobile/summary` and routes to `.renderDynamicToneIR` (never `.hideSlot`)
+        let trustedSlotJSON = """
+        {
+          "id": "tables-pro.gantt",
+          "slot": "table.view",
+          "extension": "fdbase.plugin-tables-pro",
+          "title": "Gantt View",
+          "title_zh": "甘特图视图",
+          "entry_url": "/api/v1/ext/trusted-esm/plugin-tables-pro/abc/index.mjs",
+          "meta": {
+            "render_mode": "trusted_esm",
+            "platforms": ["web", "desktop"],
+            "mobile_fallback": "tone_ir_compact"
+          }
+        }
+        """
+        let trustedSlot = try JSONDecoder().decode(UIManifestSlot.self, from: Data(trustedSlotJSON.utf8))
+        #expect(trustedSlot.renderTier == "trusted_esm")
+        let trustedDecision = SlotDegrader.resolve(slot: trustedSlot)
+        guard case let .renderDynamicToneIR(resolvedTrusted, compactEndpoint, fallback, safeEntryURL) = trustedDecision else {
+            Issue.record("Expected trusted_esm + tone_ir_compact to resolve to .renderDynamicToneIR, got \(trustedDecision)")
+            return
+        }
+        #expect(resolvedTrusted.id == "tables-pro.gantt")
+        #expect(compactEndpoint == "/api/v1/ext/routes/plugin-tables-pro/mobile/summary")
+        #expect(fallback?.mode == .toneIRCompact)
+        #expect(safeEntryURL == "/api/v1/ext/trusted-esm/plugin-tables-pro/abc/index.mjs")
+
+        // 4. Explicit tone_ir_endpoint on trusted_esm + tone_ir_compact takes precedence over default /mobile/summary
+        let customCompactSlot = UIManifestSlot(
+            id: "tables-pro.sidebar",
+            slot: "table.recordSidebar",
+            extensionID: "plugin-tables-pro",
+            title: "Record Insights",
+            renderTier: "trusted_esm",
+            entryURL: "/api/v1/ext/trusted-esm/plugin-tables-pro/abc/index.mjs",
+            meta: UIManifestSlotMeta(
+                platforms: ["web", "desktop"],
+                mobileFallback: MobileFallbackPolicy(mode: .toneIRCompact, titleZh: "记录摘要"),
+                toneIREndpoint: "/api/v1/ext/routes/plugin-tables-pro/mobile/compact-sidebar"
+            )
+        )
+        let customDecision = SlotDegrader.resolve(slot: customCompactSlot)
+        guard case let .renderDynamicToneIR(_, customPath, customFallback, _) = customDecision else {
+            Issue.record("Expected explicit compact tone_ir_endpoint to resolve to .renderDynamicToneIR, got \(customDecision)")
+            return
+        }
+        #expect(customPath == "/api/v1/ext/routes/plugin-tables-pro/mobile/compact-sidebar")
+        #expect(customFallback?.mode == .toneIRCompact)
+
+        // 5. l2_iframe slot with tone_ir_compact also routes to /mobile/summary instead of hiding
+        let l2CompactSlot = UIManifestSlot(
+            id: "cockpit.nav",
+            slot: "nav.workspace",
+            extensionID: "ext-ceo-cockpit",
+            title: "CEO Cockpit",
+            renderTier: "l2_iframe",
+            entryURL: "/apps/ext-ceo-cockpit/index.html",
+            meta: UIManifestSlotMeta(
+                platforms: ["web", "desktop"],
+                mobileFallback: MobileFallbackPolicy(mode: .toneIRCompact)
+            )
+        )
+        let l2Decision = SlotDegrader.resolve(slot: l2CompactSlot)
+        guard case let .renderDynamicToneIR(_, l2Path, l2Fallback, l2Entry) = l2Decision else {
+            Issue.record("Expected l2_iframe + tone_ir_compact to resolve to .renderDynamicToneIR, got \(l2Decision)")
+            return
+        }
+        #expect(l2Path == "/api/v1/ext/routes/ext-ceo-cockpit/mobile/summary")
+        #expect(l2Fallback?.mode == .toneIRCompact)
+        #expect(l2Entry == "/apps/ext-ceo-cockpit/index.html")
+
+        // 6. Fail-closed: unsafe entry_url or cross-plugin tone_ir_endpoint on trusted_esm MUST be rejected
+        let badTrustedSlot = UIManifestSlot(
+            id: "bad-esm",
+            slot: "table.view",
+            extensionID: "plugin-tables-pro",
+            title: "Bad ESM",
+            renderTier: "trusted_esm",
+            entryURL: "javascript:alert(1)",
+            meta: UIManifestSlotMeta(mobileFallback: MobileFallbackPolicy(mode: .toneIRCompact))
+        )
+        if case .rejected = SlotDegrader.resolve(slot: badTrustedSlot) {
+            // Expected
+        } else {
+            Issue.record("Expected unsafe entry_url on trusted_esm to be rejected")
+        }
+
+        // 7. Non-trusted_esm slot (l2_iframe) MUST NOT be allowed to mount table.view
+        let unauthorizedTableSlot = UIManifestSlot(
+            id: "untrusted-table",
+            slot: "table.view",
+            extensionID: "third-party-app",
+            title: "Untrusted",
+            renderTier: "l2_iframe",
+            meta: UIManifestSlotMeta(mobileFallback: MobileFallbackPolicy(mode: .summaryCard))
+        )
+        if case .rejected = SlotDegrader.resolve(slot: unauthorizedTableSlot) {
+            // Expected
+        } else {
+            Issue.record("Expected l2_iframe on table.view to be rejected")
+        }
+    }
+
+    @MainActor
+    @Test("trusted_esm tone_ir_compact fetches /mobile/summary live and degrades cleanly to summary card when offline")
+    func trustedEsmToneIRCompactFetchAndOfflineFallback() async throws {
+        let api = MockToneIRAPIClient()
+        let slot = UIManifestSlot(
+            id: "tables-pro.gantt",
+            slot: "table.view",
+            extensionID: "plugin-tables-pro",
+            title: "Tables Pro",
+            titleZh: "多维表格专业版",
+            renderTier: "trusted_esm",
+            entryURL: "/api/v1/ext/trusted-esm/plugin-tables-pro/deadbeef/index.mjs",
+            meta: UIManifestSlotMeta(
+                platforms: ["web", "desktop"],
+                mobileFallback: MobileFallbackPolicy(
+                    mode: .toneIRCompact,
+                    titleZh: "多维表格精简视图",
+                    hintZh: "离线时展示摘要卡片"
+                )
+            )
+        )
+
+        let decision = SlotDegrader.resolve(slot: slot)
+        guard case let .renderDynamicToneIR(resolvedSlot, endpointPath, fallback, safeEntryURL) = decision else {
+            Issue.record("Expected .renderDynamicToneIR, got \(decision)")
+            return
+        }
+        #expect(endpointPath == "/api/v1/ext/routes/plugin-tables-pro/mobile/summary")
+
+        let controller = DynamicToneIRSlotController(
+            slot: resolvedSlot,
+            endpointPath: endpointPath,
+            fallback: fallback,
+            safeEntryURL: safeEntryURL,
+            endpoint: endpoint,
+            apiClient: api
+        )
+
+        // 1. Offline failure degrades cleanly to summary card state with retryable HumanError
+        await api.setToneIRResponse(.failure(URLError(.notConnectedToInternet)), for: endpointPath)
+        await controller.load()
+        if case let .degraded(humanErr) = controller.state {
+            #expect(humanErr.isRetryable)
+        } else {
+            Issue.record("Expected .degraded offline fallback state, got \(controller.state)")
+        }
+
+        // 2. Online recovery loads validated compact Tone IR document natively
+        let compactDocJSON = """
+        {
+          "schema_version": "tone.blocks/v1",
+          "title": "多维表格精简视图",
+          "blocks": [
+            { "id": "kpi", "type": "MetricStrip", "title": "关键指标" }
+          ]
+        }
+        """
+        await api.setToneIRResponse(.success(Data(compactDocJSON.utf8)), for: endpointPath)
+        await controller.load()
+        #expect(controller.state.loadedDocument?.title == "多维表格精简视图")
+        #expect(await api.requestedToneIRPaths == [endpointPath, endpointPath])
+    }
 }

@@ -83,6 +83,12 @@ public protocol FDBAPIClientProtocol: Sendable {
     func listSpaces(endpoint: ServerEndpoint) async throws -> [SpaceSummary]
     func fetchSpaceTree(endpoint: ServerEndpoint, spaceSlug: String, path: String?) async throws -> [FileTreeNode]
     func fetchSpaceFile(endpoint: ServerEndpoint, spaceSlug: String, path: String) async throws -> FileContent
+    func downloadSpaceFile(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        path: String,
+        maxBytes: Int
+    ) async throws -> SpaceBinaryFile
     func search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?) async throws -> [SearchHit]
 
     // Conversations (proxied via /api/v1/ext/routes/workspace-hub-chat/*)
@@ -155,6 +161,28 @@ public protocol FDBAPIClientProtocol: Sendable {
 }
 
 public extension FDBAPIClientProtocol {
+    func downloadSpaceFile(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        path: String,
+        maxBytes: Int
+    ) async throws -> SpaceBinaryFile {
+        throw FDBAppError.unexpected(typeName: "UnimplementedSpaceDownloadAPI", detail: "downloadSpaceFile")
+    }
+
+    func downloadSpaceFile(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        path: String
+    ) async throws -> SpaceBinaryFile {
+        try await downloadSpaceFile(
+            endpoint: endpoint,
+            spaceSlug: spaceSlug,
+            path: path,
+            maxBytes: SpaceMediaSafetyPolicy.defaultMaxPreviewBytes
+        )
+    }
+
     func triggerConversationAgentRun(
         endpoint: ServerEndpoint,
         conversationID: String,

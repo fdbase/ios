@@ -47,7 +47,7 @@
 		<string>_fdbase._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>FDBase 需要使用相机扫描桌面端或网页端生成的工作区配对二维码。</string>
+	<string>FDBase 需要使用相机扫描电脑端显示的配对二维码，以快速安全地连接工作区。</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>FDBase 需要通过面容 ID 核验本人身份，以保护高风险审批确认操作。</string>
 	<key>NSLocalNetworkUsageDescription</key>

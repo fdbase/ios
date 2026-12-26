@@ -16,6 +16,7 @@ public enum MobileFallbackMode: String, Sendable, Codable, Equatable, Hashable {
     case hide
     case summaryCard = "summary_card"
     case link
+    case toneIRCompact = "tone_ir_compact"
 
     public static func fromWire(_ raw: String?) -> MobileFallbackMode {
         switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -23,6 +24,8 @@ public enum MobileFallbackMode: String, Sendable, Codable, Equatable, Hashable {
             return .summaryCard
         case "link":
             return .link
+        case "tone_ir_compact":
+            return .toneIRCompact
         case "hide", "hidden":
             return .hide
         default:
@@ -260,6 +263,14 @@ public struct UIManifestSlot: Sendable, Codable, Equatable, Hashable, Identifiab
         Self.normalizeExtensionSlug(extensionID)
     }
 
+    /// Canonical compact mobile Tone IR summary endpoint derived from `normalizedExtensionSlug`
+    /// when a slot requests `mobile_fallback == "tone_ir_compact"` without an explicit `tone_ir_endpoint`.
+    public var defaultCompactToneIREndpoint: String? {
+        let slug = normalizedExtensionSlug
+        guard !slug.isEmpty else { return nil }
+        return "/api/v1/ext/routes/\(slug)/mobile/summary"
+    }
+
     public static func normalizeExtensionSlug(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if trimmed.hasPrefix("fdbase.") {
@@ -269,7 +280,8 @@ public struct UIManifestSlot: Sendable, Codable, Equatable, Hashable, Identifiab
     }
 
     /// Derives the canonical `render_tier` when `render_tier` is absent, preserving compatibility
-    /// with manifests that declare `render_mode == "iframe"` or `/apps/...` entry paths.
+    /// with manifests that declare `render_mode == "trusted_esm"` / `"iframe"` or
+    /// `/api/v1/ext/trusted-esm/...` / `/apps/...` entry paths.
     public static func inferEffectiveRenderTier(
         explicitRenderTier: String?,
         renderMode: String?,
@@ -280,11 +292,17 @@ public struct UIManifestSlot: Sendable, Codable, Equatable, Hashable, Identifiab
             return explicit
         }
         let normalizedMode = renderMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalizedMode == "trusted_esm" {
+            return "trusted_esm"
+        }
         if normalizedMode == "iframe" {
             return "l2_iframe"
         }
         if let entry = ResilientDecode.nonBlank(entryURL), !hasEmbeddedToneIR {
             let lowerEntry = entry.lowercased()
+            if lowerEntry.hasPrefix("/api/v1/ext/trusted-esm/") {
+                return "trusted_esm"
+            }
             if lowerEntry.hasPrefix("/apps/") {
                 return "l2_iframe"
             }
@@ -431,6 +449,74 @@ public struct UIManifestExtension: Sendable, Codable, Equatable, Hashable, Ident
     }
 }
 
+/// Installed, official Ed25519-signed Tier 1.5 Trusted ESM plugin descriptor returned in
+/// `GET /api/v1/extensions/ui-manifest` (`trusted_esm[]`). Pure-native mobile clients NEVER
+/// execute ESM bundles directly and instead route mobile views via `mobile_fallback` / Tone IR.
+public struct UIManifestTrustedESMPlugin: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public var id: String { pluginID }
+    public let pluginID: String
+    public let version: String
+    public let sha256: String
+    public let entry: String
+    public let entryURL: String
+    public let slots: [String]
+    public let sdkVersion: String
+    public let mobileFallback: MobileFallbackPolicy?
+    public let officialSigned: Bool
+    public let renderMode: String
+
+    public init(
+        pluginID: String,
+        version: String = "",
+        sha256: String = "",
+        entry: String = "",
+        entryURL: String = "",
+        slots: [String] = [],
+        sdkVersion: String = "",
+        mobileFallback: MobileFallbackPolicy? = nil,
+        officialSigned: Bool = false,
+        renderMode: String = "trusted_esm"
+    ) {
+        self.pluginID = pluginID
+        self.version = version
+        self.sha256 = sha256
+        self.entry = entry
+        self.entryURL = entryURL
+        self.slots = slots
+        self.sdkVersion = sdkVersion
+        self.mobileFallback = mobileFallback
+        self.officialSigned = officialSigned
+        self.renderMode = renderMode
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case pluginID = "plugin_id"
+        case version
+        case sha256
+        case entry
+        case entryURL = "entry_url"
+        case slots
+        case sdkVersion = "sdk_version"
+        case mobileFallback = "mobile_fallback"
+        case officialSigned = "official_signed"
+        case renderMode = "render_mode"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        pluginID = try container.decodeIfPresent(String.self, forKey: .pluginID) ?? ""
+        version = try container.decodeIfPresent(String.self, forKey: .version) ?? ""
+        sha256 = try container.decodeIfPresent(String.self, forKey: .sha256) ?? ""
+        entry = try container.decodeIfPresent(String.self, forKey: .entry) ?? ""
+        entryURL = try container.decodeIfPresent(String.self, forKey: .entryURL) ?? ""
+        slots = try container.decodeIfPresent([String].self, forKey: .slots) ?? []
+        sdkVersion = try container.decodeIfPresent(String.self, forKey: .sdkVersion) ?? ""
+        mobileFallback = try container.decodeIfPresent(MobileFallbackPolicy.self, forKey: .mobileFallback)
+        officialSigned = try container.decodeIfPresent(Bool.self, forKey: .officialSigned) ?? false
+        renderMode = try container.decodeIfPresent(String.self, forKey: .renderMode) ?? "trusted_esm"
+    }
+}
+
 public struct UIManifest: Sendable, Codable, Equatable, Hashable {
     public let version: UInt64?
     public let profile: String?
@@ -438,6 +524,7 @@ public struct UIManifest: Sendable, Codable, Equatable, Hashable {
     public let capabilities: [String: Bool]
     public let extensions: [UIManifestExtension]
     public let slots: [UIManifestSlot]
+    public let trustedESM: [UIManifestTrustedESMPlugin]
     public let allowedEntryOrigins: [String]
 
     public init(
@@ -447,6 +534,7 @@ public struct UIManifest: Sendable, Codable, Equatable, Hashable {
         capabilities: [String: Bool] = [:],
         extensions: [UIManifestExtension] = [],
         slots: [UIManifestSlot] = [],
+        trustedESM: [UIManifestTrustedESMPlugin] = [],
         allowedEntryOrigins: [String] = []
     ) {
         self.version = version
@@ -455,6 +543,7 @@ public struct UIManifest: Sendable, Codable, Equatable, Hashable {
         self.capabilities = capabilities
         self.extensions = extensions
         self.slots = slots
+        self.trustedESM = trustedESM
         self.allowedEntryOrigins = allowedEntryOrigins
     }
 
@@ -465,6 +554,7 @@ public struct UIManifest: Sendable, Codable, Equatable, Hashable {
         case capabilities
         case extensions
         case slots
+        case trustedESM = "trusted_esm"
         case allowedEntryOrigins = "allowed_entry_origins"
     }
 
@@ -476,6 +566,7 @@ public struct UIManifest: Sendable, Codable, Equatable, Hashable {
         capabilities = try container.decodeIfPresent([String: Bool].self, forKey: .capabilities) ?? [:]
         extensions = try container.decodeIfPresent([UIManifestExtension].self, forKey: .extensions) ?? []
         slots = try container.decodeIfPresent([UIManifestSlot].self, forKey: .slots) ?? []
+        trustedESM = try container.decodeIfPresent([UIManifestTrustedESMPlugin].self, forKey: .trustedESM) ?? []
         allowedEntryOrigins = try container.decodeIfPresent([String].self, forKey: .allowedEntryOrigins) ?? []
     }
 

@@ -74,9 +74,9 @@
 		FDB000040000000000000003 /* Resources */ = {
 			isa = PBXGroup;
 			children = (
-				FDB000020000000000000005 /* Assets.xcassets */,
 				FDB000020000000000000002 /* Info.plist */,
 				FDB000020000000000000003 /* PrivacyInfo.xcprivacy */,
+				FDB000020000000000000005 /* Assets.xcassets */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -186,8 +186,8 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				FDB000010000000000000004 /* Assets.xcassets in Resources */,
 				FDB000010000000000000002 /* PrivacyInfo.xcprivacy in Resources */,
+				FDB000010000000000000004 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
