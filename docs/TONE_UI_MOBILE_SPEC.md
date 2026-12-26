@@ -33,7 +33,7 @@
 
 ## 2. 全量 Token 映射表（Light / Dark · OKLCH → Display P3 → sRGB）
 
-> 所有色值均经 `tone.mjs` 导出并由确定性 D65 色域矩阵换算，与 [tone-tokens.json](../contracts/tone-tokens.json) 保持 4 位小数完全一致。
+> 所有色值均经 `tone.mjs` 导出并由确定性 D65 色域矩阵换算，与 [tone-tokens.json](../contracts/tone-tokens.json) 保持 4 位小数完全一致。iOS 端由 `scripts/generate-tone-tokens.py` 全量生成 `ToneTokens.swift`（覆盖 `NeutralScale`、`Colors`、`MediaGlass`、`Spacing`、`Radii`、`TouchTargets`、`Typography`、`Elevation`/`ZIndex` 与 `Motion`/`Contract`/`DurationsMs`/`PressScale`，并在运行时自适应 `Display P3` 广色域与 `High Contrast` 辅助对比度）。
 
 ### 2.1 表面（Surfaces）与单调深色海拔
 
@@ -127,11 +127,11 @@
 
 ### 3.2 9 种标准图表（Tone UI L3 Charts）原生映射与色板规则
 
-统一使用 `tone-tokens.json` 的 `colors.charts` 色板（`chart1..chart8`、`chartSeq1..5`、`chartDivNeg/Mid/Pos`），空数据时统一展示虚线中性空态卡（「暂无可展示的图表数据」）：
+统一使用 `tone-tokens.json` 的 `colors.charts` 色板（`chart1..chart8`、`chartSeq1..5`、`chartDivNeg/Mid/Pos`），空数据时统一展示虚线中性空态卡（「暂无可展示的图表数据」）。iOS 端对高密度时序数据通过 `ToneChartLTTB` 执行单遍 `O(N)` LTTB 降采样，并保留 Apple Audio Graph 无障碍语义：
 
 | # | `chart_type` | Android Compose 实现 | iOS SwiftUI 实现 | 移动端交互约定 |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | `LineArea` | Compose `Canvas` 折线 + `0.14` 面积填充 | Swift Charts `LineMark` + `AreaMark` | 触摸拖动吸附最近数据点并显示数值浮标 |
+| 1 | `LineArea` | Compose `Canvas` 折线 + `0.14` 面积填充 | Swift Charts 向量化 `LinePlot`/`AreaPlot`（iOS 18）+ `ToneChartLTTB` 降采样 | 触摸拖动十字准星吸附最近数据点并显示等宽数值浮标 |
 | 2 | `Bar` | Compose `Canvas` 圆角柱状图（`rx=4dp`） | Swift Charts `BarMark`（圆角 `4pt`） | 超 6 项支持水平滑动或自动转为水平条形 |
 | 3 | `Combo` | 双轴 `Bar` + 叠加折线 `Canvas` | Swift Charts `BarMark` + `LineMark` | 左轴主量、右轴比率，图例顶置清晰区分 |
 | 4 | `Donut` | `Canvas` `drawArc`（中心总计 + 下方列表图例） | Swift Charts `SectorMark(innerRadius: .ratio(0.62))` | 中心 `tabular-nums` 总计，下方列出各项与百分比 |
@@ -147,11 +147,12 @@
 
 服务端 `GET /api/v1/extensions/ui-manifest` 覆盖 **12 个标准槽位**（`nav.workspace`、`nav.operations`、`view.route`、`space.rightPanel`、`space.previewTab`、`space.fileBadge`、`space.fileAction`、`resource.drawer`、`hub.toolRenderer`、`hub.contextProvider`、`command.provider`、`settings.opsSection`）。移动端消费规则如下：
 
-1. **L1 声明式积木（`render_tier == "l1_block"`）**：只要通过本地 Tone IR 安全校验且未在 `meta.platforms` 中显式排除 `"mobile"`，100% 原生渲染（零 WebView 开销）。
-2. **L2/L3 外部 iframe（`render_tier == "l2_iframe" | "l3_iframe"`）**：
-   - 未声明 `meta.platforms` 或数组不含 `"mobile"` 时，按 `meta.mobile_fallback.mode` 处理：
+1. **L1 声明式积木（`render_tier == "l1_block"`）与动态拉取（`tone_ir_endpoint`）**：只要通过本地 Tone IR 安全校验且未在 `meta.platforms` 中显式排除 `"mobile"`，100% 原生渲染（零 WebView 开销），并由 `DynamicToneIRSlotController` 支持实时拉取 `tone_ir_endpoint` 与 `ToneIRActionDispatcher` 动作回写。
+2. **`trusted_esm` 与 L2/L3 外部 iframe（`render_tier == "trusted_esm" | "l2_iframe" | "l3_iframe"`）**：
+   - 若槽位附带移动端精简声明载荷 **`tone_ir_compact`**，优先原生渲染该精简 Tone IR 视图；
+   - 否则在未声明 `meta.platforms` 或不含 `"mobile"` 时，按 `meta.mobile_fallback.mode` 处理：
      - `"hide"`（默认对 `settings.opsSection` 等纯运维重面板）：在导航与入口列表中直接隐藏；
-     - `"summary_card"`（如 Office WOPI 复杂表格编辑）：展示原生 Tone 摘要卡片，说明原因并提供受 `allowed_entry_origins` 校验的「在浏览器中打开」按钮（跳系统浏览器，绝不在 App 内加载未授权页面）。
+     - `"summary_card"`（如 Office WOPI 复杂表格编辑）：展示原生 Tone 摘要卡片，说明原因并提供受 `allowed_entry_origins` 校验的「在浏览器中打开」按钮（iOS 经隔离 `SFSafariViewController` 打开，绝不在 App 内加载未授权页面）。
    - 严禁加载任意非标准槽位名或未通过 `ValidateUIEntryURL`（拒绝 `http:`、`javascript:`、`data:`、`..` 路径穿越）的 `entry_url`。
 
 ---
@@ -168,10 +169,11 @@
    - `borderLight` / `borderDark` → 覆写 `border`
    - `accentColor` / `accentColorDark` → 覆写 `accent`、`accentSolid`、`primary`（并自动计算 WCAG AA `≥ 4.5:1` 对比度，动态选择 `inkOnPrimary` 为 `#ffffff` 或 `#09090b`！）
    - `inkMutedLight` / `inkMutedDark` → 覆写 `inkMuted`
-3. **运行时安全校验与零闪烁**：
+3. **运行时安全校验、Zero-FOUC 启动与 120Hz 流式排版**：
    - 解析 `brand.json` / 个人皮肤 JSON 时，所有颜色字段必须通过与 `server/internal/core/brand/inject.go` 同构的白名单正则（`^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$` 或 `^(oklch|rgb|rgba|hsl|hsla)\([0-9a-zA-Z.,%\s/+-]{1,64}\)$`），非法值静默回退至默认 Tone Token；
    - 对比度熔断：若白标 `accentColor` 与底色对比度 `< 3.0:1`（大控件）或正文文字与画布对比度 `< 4.5:1`，自动调暗/调亮至达标或回退默认墨色，防止客户误配导致界面不可读；
-   - **Zero-FOUC 冷启动**：按 `serverId` 将最近一次 `BrandConfig` 与 `ColorModePreference` 同步缓存于轻量本地启动配置（iOS `UserDefaults` App Group / Android 同步首帧读取），首帧 `Window` / `Activity` 背景直接渲染对应明暗 `bg`，杜绝暗色模式冷启动白屏闪屏。
+   - **Zero-FOUC 冷启动**：iOS 通过 `Assets.xcassets` 内确定性 Tone UI v1.3 `AppIcon`（Light/Dark/Tinted）与 `LaunchBackground` 色板，配合按 `serverId` 同步读取的 `BrandConfig` / `ColorModePreference`，首帧即渲染对应明暗 `bg`，杜绝暗色模式冷启动白屏闪屏；
+   - **120Hz 流式 Markdown 排版**：AI 对话流经独立 `StreamingTurnBuffer`（`8.33ms` 帧合并）驱动 `O(1)/token` `StreamingMarkdownAccumulator` 与 `ToneMarkdownView`（已闭合块永久冻结，原生渲染可复制 GFM 代码块、横向滚动管道表格与任务列表），保证 ProMotion 120Hz 下零历史气泡重排。
 
 ---
 
