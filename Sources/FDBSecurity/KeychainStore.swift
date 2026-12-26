@@ -66,8 +66,14 @@ public struct SystemKeychainBackend: KeychainBackendProtocol, Sendable {
                 matchQuery as CFDictionary,
                 attributesToUpdate as CFDictionary
             )
-            guard updateStatus == errSecSuccess else {
-                throw KeychainError.osStatus(updateStatus)
+            if updateStatus == errSecSuccess {
+                return
+            }
+            // Fallback delete + re-add if accessibility attribute transition rejected SecItemUpdate
+            _ = SecItemDelete(matchQuery as CFDictionary)
+            let retryStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            guard retryStatus == errSecSuccess else {
+                throw KeychainError.osStatus(retryStatus)
             }
             return
         }
@@ -118,15 +124,48 @@ public final class InMemoryKeychainBackend: KeychainBackendProtocol, Sendable {
         storage.withLock { $0.count }
     }
 
+    public func hasAccount(service: String = KeychainStore.defaultService, account: String) -> Bool {
+        storage.withLock { $0[Self.compositeKey(service: service, account: account)] != nil }
+    }
+
     private static func compositeKey(service: String, account: String) -> String {
         "\(service)::\(account)"
     }
 }
 
-/// Hardware-backed per-server credential vault isolating every server under
-/// `fdbase.server.<serverID>`. Corrupted payloads are wiped cleanly and return `nil`.
+/// Hardware-backed per-server credential vault physically splitting:
+/// - `fdbase.session.<serverID>`: short-lived auth secrets (`bearerToken`, `sessionCookie`, `refreshHint`, `sessionID`, `tokenExpiresAt`)
+/// - `fdbase.trust.<serverID>`: long-lived server SPKI TLS trust pins (`spkiPins`), preserved across
+///   session logout (`clearServer`) so logging out never downgrades a pinned server back to TOFU.
+///
+/// Automatically and transparently migrates legacy combined `fdbase.server.<serverID>` records on first access.
 public actor KeychainStore: CredentialVaultProtocol {
     public static let defaultService = "com.fdbase.mobile.credentials"
+
+    private struct StoredSessionPayload: Codable, Sendable, Equatable {
+        let bearerToken: String?
+        let sessionCookie: String?
+        let refreshHint: String?
+        let sessionID: String?
+        let tokenExpiresAt: String?
+
+        var isEmpty: Bool {
+            Self.isBlank(bearerToken)
+                && Self.isBlank(sessionCookie)
+                && Self.isBlank(refreshHint)
+                && Self.isBlank(sessionID)
+                && Self.isBlank(tokenExpiresAt)
+        }
+
+        private static func isBlank(_ value: String?) -> Bool {
+            guard let value else { return true }
+            return value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    private struct StoredTrustPayload: Codable, Sendable, Equatable {
+        let spkiPins: Set<String>
+    }
 
     private let backend: any KeychainBackendProtocol
     private let service: String
@@ -145,93 +184,253 @@ public actor KeychainStore: CredentialVaultProtocol {
         self.decoder = JSONDecoder()
     }
 
+    /// Legacy v0 combined Keychain account identifier (kept for migration and diagnostics).
     public static func accountName(for serverID: String) throws -> String {
-        let trimmed = serverID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw KeychainError.invalidServerID
-        }
+        let trimmed = try cleanServerID(serverID)
         return "fdbase.server.\(trimmed)"
     }
 
+    /// Short-lived session token/cookie Keychain account identifier.
+    public static func sessionAccountName(for serverID: String) throws -> String {
+        let trimmed = try cleanServerID(serverID)
+        return "fdbase.session.\(trimmed)"
+    }
+
+    /// Long-lived TLS SPKI trust anchor Keychain account identifier (preserved across logout).
+    public static func trustAccountName(for serverID: String) throws -> String {
+        let trimmed = try cleanServerID(serverID)
+        return "fdbase.trust.\(trimmed)"
+    }
+
     public func saveCredentials(_ credentials: ServerCredentials, for serverID: String) async throws {
-        let account = try Self.accountName(for: serverID)
-        let data = try encoder.encode(credentials)
-        try backend.write(data, service: service, account: account)
+        let cleanID = try Self.cleanServerID(serverID)
+        try migrateLegacyRecordIfNeeded(for: cleanID)
+
+        let sessionPayload = StoredSessionPayload(
+            bearerToken: Self.nonBlank(credentials.bearerToken),
+            sessionCookie: Self.nonBlank(credentials.sessionCookie),
+            refreshHint: Self.nonBlank(credentials.refreshHint),
+            sessionID: Self.nonBlank(credentials.sessionID),
+            tokenExpiresAt: Self.nonBlank(credentials.tokenExpiresAt)
+        )
+        try writeSessionPayload(sessionPayload, for: cleanID)
+
+        let normalizedPins = Self.normalizePins(credentials.spkiPins)
+        if !normalizedPins.isEmpty {
+            try writeTrustPins(normalizedPins, for: cleanID)
+        }
     }
 
     public func readCredentials(for serverID: String) async throws -> ServerCredentials? {
-        let account = try Self.accountName(for: serverID)
+        let cleanID = try Self.cleanServerID(serverID)
+        try migrateLegacyRecordIfNeeded(for: cleanID)
+
+        let sessionPayload = try readSessionPayload(for: cleanID)
+        let trustPins = try readTrustPinsInternal(for: cleanID)
+
+        if sessionPayload == nil && trustPins.isEmpty {
+            return nil
+        }
+
+        return ServerCredentials(
+            bearerToken: sessionPayload?.bearerToken,
+            sessionCookie: sessionPayload?.sessionCookie,
+            refreshHint: sessionPayload?.refreshHint,
+            sessionID: sessionPayload?.sessionID,
+            tokenExpiresAt: sessionPayload?.tokenExpiresAt,
+            spkiPins: trustPins
+        )
+    }
+
+    public func saveBearerToken(_ token: String, for serverID: String) async throws {
+        let cleanID = try Self.cleanServerID(serverID)
+        try migrateLegacyRecordIfNeeded(for: cleanID)
+        let existing = try readSessionPayload(for: cleanID)
+        let updated = StoredSessionPayload(
+            bearerToken: Self.nonBlank(token),
+            sessionCookie: existing?.sessionCookie,
+            refreshHint: existing?.refreshHint,
+            sessionID: existing?.sessionID,
+            tokenExpiresAt: existing?.tokenExpiresAt
+        )
+        try writeSessionPayload(updated, for: cleanID)
+    }
+
+    public func readBearerToken(for serverID: String) async throws -> String? {
+        let cleanID = try Self.cleanServerID(serverID)
+        try migrateLegacyRecordIfNeeded(for: cleanID)
+        return try readSessionPayload(for: cleanID)?.bearerToken
+    }
+
+    public func saveSessionCookie(_ cookie: String, for serverID: String) async throws {
+        let cleanID = try Self.cleanServerID(serverID)
+        try migrateLegacyRecordIfNeeded(for: cleanID)
+        let existing = try readSessionPayload(for: cleanID)
+        let updated = StoredSessionPayload(
+            bearerToken: existing?.bearerToken,
+            sessionCookie: Self.nonBlank(cookie),
+            refreshHint: existing?.refreshHint,
+            sessionID: existing?.sessionID,
+            tokenExpiresAt: existing?.tokenExpiresAt
+        )
+        try writeSessionPayload(updated, for: cleanID)
+    }
+
+    public func readSessionCookie(for serverID: String) async throws -> String? {
+        let cleanID = try Self.cleanServerID(serverID)
+        try migrateLegacyRecordIfNeeded(for: cleanID)
+        return try readSessionPayload(for: cleanID)?.sessionCookie
+    }
+
+    public func saveSPKIPins(_ pins: Set<String>, for serverID: String) async throws {
+        let cleanID = try Self.cleanServerID(serverID)
+        try migrateLegacyRecordIfNeeded(for: cleanID)
+        try writeTrustPins(Self.normalizePins(pins), for: cleanID)
+    }
+
+    public func readSPKIPins(for serverID: String) async throws -> Set<String> {
+        let cleanID = try Self.cleanServerID(serverID)
+        try migrateLegacyRecordIfNeeded(for: cleanID)
+        return try readTrustPinsInternal(for: cleanID)
+    }
+
+    /// Clears short-lived session secrets (`fdbase.session.<serverID>`) while preserving
+    /// long-lived SPKI TLS pins (`fdbase.trust.<serverID>`) so logout never downgrades TOFU protection.
+    public func clearServer(_ serverID: String) async throws {
+        let cleanID = try Self.cleanServerID(serverID)
+        try migrateLegacyRecordIfNeeded(for: cleanID)
+        let sessionAccount = try Self.sessionAccountName(for: cleanID)
+        try backend.delete(service: service, account: sessionAccount)
+    }
+
+    /// Explicitly deletes pinned SPKI TLS trust anchors (`fdbase.trust.<serverID>`).
+    public func clearTrustPins(for serverID: String) async throws {
+        let cleanID = try Self.cleanServerID(serverID)
+        try migrateLegacyRecordIfNeeded(for: cleanID)
+        let trustAccount = try Self.trustAccountName(for: cleanID)
+        try backend.delete(service: service, account: trustAccount)
+    }
+
+    /// Permanently removes both session credentials and TLS trust anchors when a server workspace
+    /// profile is completely deleted from the device.
+    public func deleteServerCompletely(_ serverID: String) async throws {
+        let cleanID = try Self.cleanServerID(serverID)
+        let legacyAccount = try Self.accountName(for: cleanID)
+        let sessionAccount = try Self.sessionAccountName(for: cleanID)
+        let trustAccount = try Self.trustAccountName(for: cleanID)
+        try backend.delete(service: service, account: legacyAccount)
+        try backend.delete(service: service, account: sessionAccount)
+        try backend.delete(service: service, account: trustAccount)
+    }
+
+    // MARK: - Private Split Storage & Legacy Migration
+
+    private func migrateLegacyRecordIfNeeded(for cleanServerID: String) throws {
+        let legacyAccount = try Self.accountName(for: cleanServerID)
+        guard let legacyData = try backend.read(service: service, account: legacyAccount) else {
+            return
+        }
+        defer {
+            try? backend.delete(service: service, account: legacyAccount)
+        }
+
+        guard let legacy = try? decoder.decode(ServerCredentials.self, from: legacyData) else {
+            // Corrupted legacy payload: defer block deletes it safely.
+            return
+        }
+
+        let sessionAccount = try Self.sessionAccountName(for: cleanServerID)
+        if try backend.read(service: service, account: sessionAccount) == nil {
+            let migratedSession = StoredSessionPayload(
+                bearerToken: Self.nonBlank(legacy.bearerToken),
+                sessionCookie: Self.nonBlank(legacy.sessionCookie),
+                refreshHint: Self.nonBlank(legacy.refreshHint),
+                sessionID: Self.nonBlank(legacy.sessionID),
+                tokenExpiresAt: Self.nonBlank(legacy.tokenExpiresAt)
+            )
+            if !migratedSession.isEmpty {
+                let encoded = try encoder.encode(migratedSession)
+                try backend.write(encoded, service: service, account: sessionAccount)
+            }
+        }
+
+        let normalizedPins = Self.normalizePins(legacy.spkiPins)
+        let trustAccount = try Self.trustAccountName(for: cleanServerID)
+        if !normalizedPins.isEmpty, try backend.read(service: service, account: trustAccount) == nil {
+            let encoded = try encoder.encode(StoredTrustPayload(spkiPins: normalizedPins))
+            try backend.write(encoded, service: service, account: trustAccount)
+        }
+    }
+
+    private func readSessionPayload(for cleanServerID: String) throws -> StoredSessionPayload? {
+        let account = try Self.sessionAccountName(for: cleanServerID)
         guard let data = try backend.read(service: service, account: account) else {
             return nil
         }
         do {
-            return try decoder.decode(ServerCredentials.self, from: data)
+            let decoded = try decoder.decode(StoredSessionPayload.self, from: data)
+            return decoded.isEmpty ? nil : decoded
         } catch {
-            // Wipe corrupted payloads safely so recovery never loops or crashes.
+            // Wipe only the corrupted session record; trust pins in fdbase.trust.<id> stay intact!
             try? backend.delete(service: service, account: account)
             return nil
         }
     }
 
-    public func saveBearerToken(_ token: String, for serverID: String) async throws {
-        let existing = try await readCredentials(for: serverID) ?? ServerCredentials()
-        let cleaned = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        let updated = ServerCredentials(
-            bearerToken: cleaned.isEmpty ? nil : cleaned,
-            sessionCookie: existing.sessionCookie,
-            refreshHint: existing.refreshHint,
-            sessionID: existing.sessionID,
-            tokenExpiresAt: existing.tokenExpiresAt,
-            spkiPins: existing.spkiPins
-        )
-        try await saveCredentials(updated, for: serverID)
+    private func writeSessionPayload(_ payload: StoredSessionPayload, for cleanServerID: String) throws {
+        let account = try Self.sessionAccountName(for: cleanServerID)
+        if payload.isEmpty {
+            try backend.delete(service: service, account: account)
+            return
+        }
+        let data = try encoder.encode(payload)
+        try backend.write(data, service: service, account: account)
     }
 
-    public func readBearerToken(for serverID: String) async throws -> String? {
-        try await readCredentials(for: serverID)?.bearerToken
+    private func readTrustPinsInternal(for cleanServerID: String) throws -> Set<String> {
+        let account = try Self.trustAccountName(for: cleanServerID)
+        guard let data = try backend.read(service: service, account: account) else {
+            return []
+        }
+        do {
+            let decoded = try decoder.decode(StoredTrustPayload.self, from: data)
+            return Self.normalizePins(decoded.spkiPins)
+        } catch {
+            try? backend.delete(service: service, account: account)
+            return []
+        }
     }
 
-    public func saveSessionCookie(_ cookie: String, for serverID: String) async throws {
-        let existing = try await readCredentials(for: serverID) ?? ServerCredentials()
-        let cleaned = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
-        let updated = ServerCredentials(
-            bearerToken: existing.bearerToken,
-            sessionCookie: cleaned.isEmpty ? nil : cleaned,
-            refreshHint: existing.refreshHint,
-            sessionID: existing.sessionID,
-            tokenExpiresAt: existing.tokenExpiresAt,
-            spkiPins: existing.spkiPins
-        )
-        try await saveCredentials(updated, for: serverID)
+    private func writeTrustPins(_ pins: Set<String>, for cleanServerID: String) throws {
+        let account = try Self.trustAccountName(for: cleanServerID)
+        if pins.isEmpty {
+            try backend.delete(service: service, account: account)
+            return
+        }
+        let data = try encoder.encode(StoredTrustPayload(spkiPins: pins))
+        try backend.write(data, service: service, account: account)
     }
 
-    public func readSessionCookie(for serverID: String) async throws -> String? {
-        try await readCredentials(for: serverID)?.sessionCookie
+    private static func cleanServerID(_ serverID: String) throws -> String {
+        let trimmed = serverID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw KeychainError.invalidServerID
+        }
+        return trimmed
     }
 
-    public func saveSPKIPins(_ pins: Set<String>, for serverID: String) async throws {
-        let existing = try await readCredentials(for: serverID) ?? ServerCredentials()
-        let normalized = Set(
+    private static func nonBlank(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func normalizePins(_ pins: Set<String>) -> Set<String> {
+        Set(
             pins.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
         )
-        let updated = ServerCredentials(
-            bearerToken: existing.bearerToken,
-            sessionCookie: existing.sessionCookie,
-            refreshHint: existing.refreshHint,
-            sessionID: existing.sessionID,
-            tokenExpiresAt: existing.tokenExpiresAt,
-            spkiPins: normalized
-        )
-        try await saveCredentials(updated, for: serverID)
-    }
-
-    public func readSPKIPins(for serverID: String) async throws -> Set<String> {
-        try await readCredentials(for: serverID)?.spkiPins ?? []
-    }
-
-    public func clearServer(_ serverID: String) async throws {
-        let account = try Self.accountName(for: serverID)
-        try backend.delete(service: service, account: account)
     }
 }

@@ -4,8 +4,9 @@ import Foundation
 import MetricKit
 #endif
 
-/// Native iOS crash & hang observer subscribing to Apple MetricKit (`MXMetricManagerSubscriber`)
-/// on supported iOS targets, plus an explicit redacted capture API for caught fatal errors.
+/// Native iOS crash, hang, CPU-exception, and disk-write-exception observer subscribing to
+/// Apple MetricKit (`MXMetricManagerSubscriber`) on supported iOS targets, plus an explicit
+/// redacted capture API for caught fatal errors.
 public final class MetricKitCrashObserver: NSObject, Sendable {
     private let store: DiagnosticsStore
     private let appVersion: String
@@ -45,10 +46,9 @@ public final class MetricKitCrashObserver: NSObject, Sendable {
         reportID: String = UUID().uuidString.lowercased(),
         occurredAt: Date = Date()
     ) async throws -> PendingCrashReport {
-        let formatter = ISO8601DateFormatter()
         let report = PendingCrashReport(
             id: reportID,
-            occurredAtISO8601: formatter.string(from: occurredAt),
+            occurredAtISO8601: DiagnosticsClient.formatISO8601(occurredAt),
             platform: "ios",
             appVersion: appVersion,
             osVersion: DiagnosticsRedactor.redact(osVersion),
@@ -93,6 +93,28 @@ extension MetricKitCrashObserver: MXMetricManagerSubscriber {
                     ))
                 }
             }
+            if let cpuExceptions = payload.cpuExceptionDiagnostics {
+                for cpu in cpuExceptions {
+                    let rawJSON = String(data: cpu.jsonRepresentation(), encoding: .utf8) ?? "{}"
+                    captured.append((
+                        kind: "metrickit_cpu_exception",
+                        summary: "iOS CPU 持续高负载异常",
+                        json: rawJSON,
+                        timestamp: stamp
+                    ))
+                }
+            }
+            if let diskExceptions = payload.diskWriteExceptionDiagnostics {
+                for disk in diskExceptions {
+                    let rawJSON = String(data: disk.jsonRepresentation(), encoding: .utf8) ?? "{}"
+                    captured.append((
+                        kind: "metrickit_disk_write_exception",
+                        summary: "iOS 磁盘写入量超限异常",
+                        json: rawJSON,
+                        timestamp: stamp
+                    ))
+                }
+            }
         }
 
         guard !captured.isEmpty else { return }
@@ -100,11 +122,10 @@ extension MetricKitCrashObserver: MXMetricManagerSubscriber {
         Task {
             let prefs = await storeRef.loadPreferences()
             guard prefs.crashReportingEnabled else { return }
-            let formatter = ISO8601DateFormatter()
             for item in immutableCaptured {
                 let report = PendingCrashReport(
                     id: UUID().uuidString.lowercased(),
-                    occurredAtISO8601: formatter.string(from: item.timestamp),
+                    occurredAtISO8601: DiagnosticsClient.formatISO8601(item.timestamp),
                     platform: "ios",
                     appVersion: appVer,
                     osVersion: DiagnosticsRedactor.redact(osVer),

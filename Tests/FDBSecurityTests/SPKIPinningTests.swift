@@ -2,6 +2,7 @@ import CryptoKit
 import FDBCore
 import FDBSecurity
 import Foundation
+import Security
 import Testing
 
 @Suite("SPKI Pinning & X.509 DER Parser")
@@ -26,41 +27,38 @@ struct SPKIPinningTests {
 
     private static func makeSyntheticCertDER(
         commonName: String,
+        commonNameTag: UInt8 = 0x0C,
+        commonNameBytesOverride: [UInt8]? = nil,
         spkiKeyBytes: [UInt8],
+        validityTag: UInt8 = 0x17,
         notBeforeUTC: String = "250101000000Z",
         notAfterUTC: String = "350101000000Z",
         isCA: Bool = false
     ) -> (certDER: Data, spkiDER: Data) {
-        // version [0] EXPLICIT INTEGER v3 (2)
         let version = derTLV(tag: 0xA0, content: derTLV(tag: 0x02, content: [0x02]))
-        // serialNumber INTEGER 1
         let serial = derTLV(tag: 0x02, content: [0x01])
-        // signature AlgorithmIdentifier SEQUENCE { OID 1.2.840.10045.4.3.2 (ecdsa-with-SHA256) }
         let sigAlg = derTLV(tag: 0x30, content: derTLV(tag: 0x06, content: [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]))
-        // Name SEQUENCE { SET { SEQUENCE { OID 2.5.4.3 (CN), UTF8String } } }
+        let cnBytes = commonNameBytesOverride ?? Array(commonName.utf8)
         let cnAtv = derTLV(
             tag: 0x30,
             content: derTLV(tag: 0x06, content: [0x55, 0x04, 0x03])
-                + derTLV(tag: 0x0C, content: Array(commonName.utf8))
+                + derTLV(tag: commonNameTag, content: cnBytes)
         )
         let nameSeq = derTLV(tag: 0x30, content: derTLV(tag: 0x31, content: cnAtv))
-        // Validity SEQUENCE { UTCTime, UTCTime }
         let validity = derTLV(
             tag: 0x30,
-            content: derTLV(tag: 0x17, content: Array(notBeforeUTC.utf8))
-                + derTLV(tag: 0x17, content: Array(notAfterUTC.utf8))
+            content: derTLV(tag: validityTag, content: Array(notBeforeUTC.utf8))
+                + derTLV(tag: validityTag, content: Array(notAfterUTC.utf8))
         )
-        // SubjectPublicKeyInfo SEQUENCE { AlgorithmIdentifier, BIT STRING }
         let keyAlg = derTLV(tag: 0x30, content: derTLV(tag: 0x06, content: [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]))
         let pubKeyBitString = derTLV(tag: 0x03, content: [0x00] + spkiKeyBytes)
         let spkiBytes = derTLV(tag: 0x30, content: keyAlg + pubKeyBitString)
 
-        // Extensions [3] EXPLICIT SEQUENCE { Extension(basicConstraints) }
         let bcValue = derTLV(tag: 0x30, content: isCA ? derTLV(tag: 0x01, content: [0xFF]) : [])
         let bcExt = derTLV(
             tag: 0x30,
             content: derTLV(tag: 0x06, content: [0x55, 0x1D, 0x13])
-                + derTLV(tag: 0x01, content: [0xFF]) // critical = true
+                + derTLV(tag: 0x01, content: [0xFF])
                 + derTLV(tag: 0x04, content: bcValue)
         )
         let extensions = derTLV(tag: 0xA3, content: derTLV(tag: 0x30, content: bcExt))
@@ -74,12 +72,92 @@ struct SPKIPinningTests {
         return (Data(cert), Data(spkiBytes))
     }
 
-    @Test("DER parser extracts exact SPKI TLV bytes and computes canonical sha256/ pin")
-    func derParserExtractsExactSPKI() throws {
+    /// Generates a real cryptographically signed ECDSA P-256 X.509 v3 `SecCertificate`
+    /// accepted by Apple's `SecTrustEvaluateWithError` (zero mocks).
+    private static func makeRealSignedP256Certificate(
+        subjectCN: String,
+        issuerCN: String,
+        subjectKey: P256.Signing.PrivateKey,
+        issuerSigner: P256.Signing.PrivateKey,
+        isCA: Bool,
+        notBeforeUTC: String = "250101000000Z",
+        notAfterUTC: String = "260601000000Z",
+        sanDNS: String? = nil
+    ) throws -> SecCertificate {
+        let version = derTLV(tag: 0xA0, content: derTLV(tag: 0x02, content: [0x02]))
+        let serial = derTLV(tag: 0x02, content: [0x01, UInt8.random(in: 1...120)])
+        let sigAlg = derTLV(tag: 0x30, content: derTLV(tag: 0x06, content: [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]))
+        let makeName: (String) -> [UInt8] = { cn in
+            let atv = derTLV(tag: 0x30, content: derTLV(tag: 0x06, content: [0x55, 0x04, 0x03]) + derTLV(tag: 0x0C, content: Array(cn.utf8)))
+            return derTLV(tag: 0x30, content: derTLV(tag: 0x31, content: atv))
+        }
+        let validity = derTLV(
+            tag: 0x30,
+            content: derTLV(tag: 0x17, content: Array(notBeforeUTC.utf8))
+                + derTLV(tag: 0x17, content: Array(notAfterUTC.utf8))
+        )
+        let spkiAlg = derTLV(
+            tag: 0x30,
+            content: derTLV(tag: 0x06, content: [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01])
+                + derTLV(tag: 0x06, content: [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07])
+        )
+        let spki = derTLV(
+            tag: 0x30,
+            content: spkiAlg + derTLV(tag: 0x03, content: [0x00] + Array(subjectKey.publicKey.x963Representation))
+        )
+        let bcVal = derTLV(tag: 0x30, content: isCA ? derTLV(tag: 0x01, content: [0xFF]) : [])
+        var exts = derTLV(
+            tag: 0x30,
+            content: derTLV(tag: 0x06, content: [0x55, 0x1D, 0x13])
+                + derTLV(tag: 0x01, content: [0xFF])
+                + derTLV(tag: 0x04, content: bcVal)
+        )
+        if !isCA {
+            // extKeyUsage = serverAuth (1.3.6.1.5.5.7.3.1)
+            let ekuVal = derTLV(tag: 0x30, content: derTLV(tag: 0x06, content: [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]))
+            exts += derTLV(tag: 0x30, content: derTLV(tag: 0x06, content: [0x55, 0x1D, 0x25]) + derTLV(tag: 0x04, content: ekuVal))
+        }
+        if let sanDNS {
+            // subjectAltName [2] dNSName
+            let sanSeq = derTLV(tag: 0x30, content: derTLV(tag: 0x82, content: Array(sanDNS.utf8)))
+            exts += derTLV(tag: 0x30, content: derTLV(tag: 0x06, content: [0x55, 0x1D, 0x11]) + derTLV(tag: 0x04, content: sanSeq))
+        }
+        let tbs = derTLV(
+            tag: 0x30,
+            content: version + serial + sigAlg + makeName(issuerCN) + validity + makeName(subjectCN) + spki
+                + derTLV(tag: 0xA3, content: derTLV(tag: 0x30, content: exts))
+        )
+        let signature = try issuerSigner.signature(for: Data(tbs)).derRepresentation
+        let certDER = Data(derTLV(tag: 0x30, content: tbs + sigAlg + derTLV(tag: 0x03, content: [0x00] + Array(signature))))
+        return try #require(SecCertificateCreateWithData(nil, certDER as CFData))
+    }
+
+    private static func makeSecTrust(chain: [SecCertificate], host: String) throws -> SecTrust {
+        let policy = SecPolicyCreateSSL(true, host as CFString)
+        var trust: SecTrust?
+        let status = SecTrustCreateWithCertificates(chain as CFArray, policy, &trust)
+        #expect(status == errSecSuccess)
+        return try #require(trust)
+    }
+
+    @Test("DER parser extracts SPKI, decodes UTF-16BE BMPString subjects, and parses fractional GeneralizedTime")
+    func derParserExtractsSPKIAndBMPStringAndGeneralizedTime() throws {
+        let utf16Subject = "星核企业内网 CA"
+        var utf16BEBytes: [UInt8] = []
+        for codeUnit in utf16Subject.utf16 {
+            utf16BEBytes.append(UInt8((codeUnit >> 8) & 0xFF))
+            utf16BEBytes.append(UInt8(codeUnit & 0xFF))
+        }
+
         let (certDER, expectedSPKI) = Self.makeSyntheticCertDER(
-            commonName: "fdbase.corp.local",
+            commonName: utf16Subject,
+            commonNameTag: 0x1E, // ASN.1 BMPString (UTF-16BE)
+            commonNameBytesOverride: utf16BEBytes,
             spkiKeyBytes: Array(repeating: 0x42, count: 65),
-            isCA: false
+            validityTag: 0x18, // ASN.1 GeneralizedTime with fractional seconds
+            notBeforeUTC: "20250101000000.250Z",
+            notAfterUTC: "20350101000000.750Z",
+            isCA: true
         )
 
         let extracted = try X509SPKIExtractor.extractSPKIDERBytes(fromCertificateDER: certDER)
@@ -91,34 +169,112 @@ struct SPKIPinningTests {
         #expect(X509SPKIExtractor.isValidSPKIPin(computedPin))
 
         let inspection = try X509SPKIExtractor.inspect(certificateDER: certDER)
-        #expect(inspection.subject == "fdbase.corp.local")
+        #expect(inspection.subject == utf16Subject)
         #expect(inspection.spkiSHA256 == expectedHash)
-        #expect(inspection.isCA == false)
+        #expect(inspection.isCA == true)
         #expect(inspection.notBefore != nil)
         #expect(inspection.notAfter != nil)
     }
 
-    @Test("Accepts valid pinned leaf directly even when OS trust store rejects self-signed cert")
-    func acceptsPinnedLeafWithinValidityWindow() throws {
-        let (leafDER, _) = Self.makeSyntheticCertDER(
-            commonName: "lan.fdbase.local",
-            spkiKeyBytes: Array(repeating: 0x11, count: 65)
-        )
-        let leafPin = try X509SPKIExtractor.computeSPKISHA256Pin(fromCertificateDER: leafDER)
-        let now = Date(timeIntervalSince1970: 1_800_000_000) // ~2027
+    @Test("REAL SecTrust: Private Root CA SPKI pinning succeeds via SecTrustSetAnchorCertificates and enforces leaf SAN & cryptographic signature")
+    func realSecTrustPrivateCAPinningAndLeafSANEnforcement() throws {
+        let caKey = P256.Signing.PrivateKey()
+        let leafKey = P256.Signing.PrivateKey()
+        let rogueCAKey = P256.Signing.PrivateKey()
 
-        let outcome = SPKIPinningEvaluator.evaluate(
-            host: "lan.fdbase.local",
-            certificateChainDER: [leafDER],
-            approvedPins: [leafPin],
-            now: now,
-            systemTrustEvaluator: { false }
+        let privateCA = try Self.makeRealSignedP256Certificate(
+            subjectCN: "Corp Internal Root CA",
+            issuerCN: "Corp Internal Root CA",
+            subjectKey: caKey,
+            issuerSigner: caKey,
+            isCA: true,
+            notAfterUTC: "350101000000Z"
         )
-        #expect(outcome == .useCredential)
+        let validLeaf = try Self.makeRealSignedP256Certificate(
+            subjectCN: "lan.fdbase.local",
+            issuerCN: "Corp Internal Root CA",
+            subjectKey: leafKey,
+            issuerSigner: caKey,
+            isCA: false,
+            notAfterUTC: "260601000000Z",
+            sanDNS: "lan.fdbase.local"
+        )
+        let forgedLeaf = try Self.makeRealSignedP256Certificate(
+            subjectCN: "lan.fdbase.local",
+            issuerCN: "Corp Internal Root CA",
+            subjectKey: leafKey,
+            issuerSigner: rogueCAKey,
+            isCA: false,
+            notAfterUTC: "260601000000Z",
+            sanDNS: "lan.fdbase.local"
+        )
+
+        let caPin = try X509SPKIExtractor.computeSPKISHA256Pin(from: privateCA)
+        let leafPin = try X509SPKIExtractor.computeSPKISHA256Pin(from: validLeaf)
+        let evalDate = Date(timeIntervalSince1970: 1_750_000_000) // June 2025
+
+        // 1. Private Root CA SPKI pinned + authentic CA-signed leaf + matching host -> ACCEPTED
+        let validCATrust = try Self.makeSecTrust(chain: [validLeaf, privateCA], host: "lan.fdbase.local")
+        let caAccepted = SPKIPinningEvaluator.evaluateServerTrust(
+            validCATrust,
+            host: "lan.fdbase.local",
+            approvedPins: [caPin],
+            now: evalDate
+        )
+        #expect(caAccepted == .useCredential)
+
+        // 2. Private Root CA SPKI pinned + authentic leaf presented for WRONG host (SAN mismatch) -> REJECTED
+        let wrongHostTrust = try Self.makeSecTrust(chain: [validLeaf, privateCA], host: "other.fdbase.local")
+        let wrongHostOutcome = SPKIPinningEvaluator.evaluateServerTrust(
+            wrongHostTrust,
+            host: "other.fdbase.local",
+            approvedPins: [caPin],
+            now: evalDate
+        )
+        if case .reject(.pinMismatch) = wrongHostOutcome {
+            // Expected SAN mismatch rejection
+        } else {
+            Issue.record("Expected pinMismatch on SAN hostname mismatch, got \(wrongHostOutcome)")
+        }
+
+        // 3. Private Root CA SPKI pinned + forged leaf NOT signed by CA -> REJECTED
+        let forgedTrust = try Self.makeSecTrust(chain: [forgedLeaf, privateCA], host: "lan.fdbase.local")
+        let forgedOutcome = SPKIPinningEvaluator.evaluateServerTrust(
+            forgedTrust,
+            host: "lan.fdbase.local",
+            approvedPins: [caPin],
+            now: evalDate
+        )
+        if case .reject(.pinMismatch) = forgedOutcome {
+            // Expected cryptographic signature rejection
+        } else {
+            Issue.record("Expected pinMismatch on forged leaf signature, got \(forgedOutcome)")
+        }
+
+        // 4. Direct Leaf SPKI pinned: matching SAN accepted, wrong SAN rejected!
+        let leafGoodHost = SPKIPinningEvaluator.evaluateServerTrust(
+            try Self.makeSecTrust(chain: [validLeaf], host: "lan.fdbase.local"),
+            host: "lan.fdbase.local",
+            approvedPins: [leafPin],
+            now: evalDate
+        )
+        #expect(leafGoodHost == .useCredential)
+
+        let leafBadHost = SPKIPinningEvaluator.evaluateServerTrust(
+            try Self.makeSecTrust(chain: [validLeaf], host: "spoofed.fdbase.local"),
+            host: "spoofed.fdbase.local",
+            approvedPins: [leafPin],
+            now: evalDate
+        )
+        if case .reject(.pinMismatch) = leafBadHost {
+            // Expected leaf SAN mismatch rejection
+        } else {
+            Issue.record("Expected leaf SAN mismatch rejection, got \(leafBadHost)")
+        }
     }
 
-    @Test("Rejects expired pinned leaf certificate")
-    func rejectsExpiredPinnedLeaf() throws {
+    @Test("Rejects expired and malformed-date pinned leaf certificates fail-closed")
+    func rejectsExpiredAndMalformedValidityLeaf() throws {
         let (expiredDER, _) = Self.makeSyntheticCertDER(
             commonName: "expired.fdbase.local",
             spkiKeyBytes: Array(repeating: 0x22, count: 65),
@@ -126,39 +282,32 @@ struct SPKIPinningTests {
             notAfterUTC: "220101000000Z"
         )
         let leafPin = try X509SPKIExtractor.computeSPKISHA256Pin(fromCertificateDER: expiredDER)
-        let now = Date(timeIntervalSince1970: 1_800_000_000) // 2027
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
 
-        let outcome = SPKIPinningEvaluator.evaluate(
+        let expiredOutcome = SPKIPinningEvaluator.evaluate(
             host: "expired.fdbase.local",
             certificateChainDER: [expiredDER],
             approvedPins: [leafPin],
             now: now,
             systemTrustEvaluator: { false }
         )
-        #expect(outcome == .reject(.expiredOrNotYetValid(host: "expired.fdbase.local", spkiSHA256: leafPin)))
-    }
+        #expect(expiredOutcome == .reject(.expiredOrNotYetValid(host: "expired.fdbase.local", spkiSHA256: leafPin)))
 
-    @Test("Fail-closed: rejects pinned leaf certificate with malformed/unparseable ASN.1 validity dates")
-    func rejectsMalformedValidityDatesFailClosed() throws {
-        let (malformedValidityDER, _) = Self.makeSyntheticCertDER(
-            commonName: "malformed-date.fdbase.local",
+        let (malformedDER, _) = Self.makeSyntheticCertDER(
+            commonName: "malformed.fdbase.local",
             spkiKeyBytes: Array(repeating: 0x33, count: 65),
-            notBeforeUTC: "NOT_A_VALID_DATE",
-            notAfterUTC: "ALSO_INVALID"
+            notBeforeUTC: "NOT_A_DATE",
+            notAfterUTC: "ALSO_BAD"
         )
-        let leafPin = try X509SPKIExtractor.computeSPKISHA256Pin(fromCertificateDER: malformedValidityDER)
-        let inspection = try X509SPKIExtractor.inspect(certificateDER: malformedValidityDER)
-        #expect(inspection.notBefore == nil)
-        #expect(inspection.notAfter == nil)
-
-        let outcome = SPKIPinningEvaluator.evaluate(
-            host: "malformed-date.fdbase.local",
-            certificateChainDER: [malformedValidityDER],
-            approvedPins: [leafPin],
-            now: Date(timeIntervalSince1970: 1_800_000_000),
+        let malformedPin = try X509SPKIExtractor.computeSPKISHA256Pin(fromCertificateDER: malformedDER)
+        let malformedOutcome = SPKIPinningEvaluator.evaluate(
+            host: "malformed.fdbase.local",
+            certificateChainDER: [malformedDER],
+            approvedPins: [malformedPin],
+            now: now,
             systemTrustEvaluator: { false }
         )
-        #expect(outcome == .reject(.expiredOrNotYetValid(host: "malformed-date.fdbase.local", spkiSHA256: leafPin)))
+        #expect(malformedOutcome == .reject(.expiredOrNotYetValid(host: "malformed.fdbase.local", spkiSHA256: malformedPin)))
     }
 
     @Test("CRITICAL ANTI-MITM: Rejects forged [attackerLeaf, victimPinnedLeafCert] chain")
@@ -177,7 +326,6 @@ struct SPKIPinningTests {
         let attackerPin = try X509SPKIExtractor.computeSPKISHA256Pin(fromCertificateDER: attackerLeaf)
         let now = Date(timeIntervalSince1970: 1_800_000_000)
 
-        // Even if systemTrustEvaluator returned true, a non-CA cert in position 1 cannot vouch for attackerLeaf!
         let outcome = SPKIPinningEvaluator.evaluate(
             host: "victim.corp.local",
             certificateChainDER: [attackerLeaf, victimLeaf],
@@ -199,53 +347,6 @@ struct SPKIPinningTests {
         )
     }
 
-    @Test("CRITICAL ANTI-MITM: Rejects forged [attackerLeaf, victimPinnedCA] when SecTrust fails")
-    func rejectsForgedChainWithPinnedCAWhenTrustFails() throws {
-        let (attackerLeaf, _) = Self.makeSyntheticCertDER(
-            commonName: "attacker.evil",
-            spkiKeyBytes: Array(repeating: 0xCC, count: 65),
-            isCA: false
-        )
-        let (pinnedCA, _) = Self.makeSyntheticCertDER(
-            commonName: "Corp Internal Root CA",
-            spkiKeyBytes: Array(repeating: 0xDD, count: 65),
-            isCA: true
-        )
-        let caPin = try X509SPKIExtractor.computeSPKISHA256Pin(fromCertificateDER: pinnedCA)
-        let attackerPin = try X509SPKIExtractor.computeSPKISHA256Pin(fromCertificateDER: attackerLeaf)
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-
-        let rejected = SPKIPinningEvaluator.evaluate(
-            host: "victim.corp.local",
-            certificateChainDER: [attackerLeaf, pinnedCA],
-            approvedPins: [caPin],
-            now: now,
-            systemTrustEvaluator: { false }
-        )
-        #expect(
-            rejected == .reject(
-                .pinMismatch(
-                    SPKIPinMismatchInfo(
-                        host: "victim.corp.local",
-                        subject: "attacker.evil",
-                        expectedPins: [caPin],
-                        actualSPKISHA256: attackerPin
-                    )
-                )
-            )
-        )
-
-        // When SecTrust DOES cryptographically verify the chain + CA basicConstraints is true, accept!
-        let accepted = SPKIPinningEvaluator.evaluate(
-            host: "victim.corp.local",
-            certificateChainDER: [attackerLeaf, pinnedCA],
-            approvedPins: [caPin],
-            now: now,
-            systemTrustEvaluator: { true }
-        )
-        #expect(accepted == .useCredential)
-    }
-
     @Test("Unpinned untrusted certificate produces UntrustedCertificateInfo for TOFU prompt")
     func unpinnedUntrustedCertProducesTOFUInfo() throws {
         let (selfSigned, _) = Self.makeSyntheticCertDER(
@@ -255,54 +356,61 @@ struct SPKIPinningTests {
         let expectedPin = try X509SPKIExtractor.computeSPKISHA256Pin(fromCertificateDER: selfSigned)
 
         let outcome = SPKIPinningEvaluator.evaluate(
-            host: "selfsigned.local",
+            host: "[FD00::99]",
             certificateChainDER: [selfSigned],
             approvedPins: [],
             systemTrustEvaluator: { false }
         )
 
         if case let .reject(.untrustedCertificate(info)) = outcome {
-            #expect(info.host == "selfsigned.local")
+            #expect(info.host == "fd00::99")
             #expect(info.subject == "selfsigned.local")
             #expect(info.spkiSHA256 == expectedPin)
         } else {
             Issue.record("Expected untrustedCertificate rejection, got \(outcome)")
         }
-
-        // System-trusted unpinned cert uses default handling
-        let trustedOutcome = SPKIPinningEvaluator.evaluate(
-            host: "public.fdbase.io",
-            certificateChainDER: [selfSigned],
-            approvedPins: [],
-            systemTrustEvaluator: { true }
-        )
-        #expect(trustedOutcome == .performDefaultHandling)
     }
 
-    @Test("SPKIPinningDelegate registers, hydrates, clears pins and records TLS rejections")
-    func delegateRegistrarRoundTrip() async throws {
+    @Test("SPKIPinningDelegate isolates pins by (canonicalHost, port) with host fallback, strips IPv6 brackets, and queues concurrent TLS errors")
+    func delegateHostPortIsolationIPv6AndFIFOErrorQueue() async throws {
         let vault = KeychainStore(backend: InMemoryKeychainBackend())
         let delegate = SPKIPinningDelegate(credentialVault: vault)
-        let pin = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        let pin8443 = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        let pin9443 = "sha256/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+        let pinFallback = "sha256/CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC="
 
-        try await delegate.registerPins([pin], for: "srv-1", host: "LAN.FDBASE.LOCAL")
-        #expect(try await delegate.pins(for: "srv-1") == [pin])
-        #expect(delegate.approvedPins(forHost: "lan.fdbase.local") == [pin])
-        #expect(try await vault.readSPKIPins(for: "srv-1") == [pin])
+        // 1. Same IPv6 host on different ports MUST NOT collide or bleed pins
+        try await delegate.registerPins([pin8443], for: "srv-8443", host: "[FD00::1]", port: 8443)
+        try await delegate.registerPins([pin9443], for: "srv-9443", host: "fd00::1", port: 9443)
 
-        // Fresh delegate hydrates pins cleanly from KeychainStore
+        #expect(delegate.approvedPins(forHost: "fd00::1", port: 8443) == [pin8443])
+        #expect(delegate.approvedPins(forHost: "[fd00::1]", port: 9443) == [pin9443])
+        #expect(delegate.approvedPins(forHost: "fd00::1", port: 7443).isEmpty)
+
+        // 2. Host-level registration acts as port fallback
+        try await delegate.registerPins([pinFallback], for: "srv-default", host: "LAN.FDBASE.LOCAL")
+        #expect(delegate.approvedPins(forHost: "lan.fdbase.local", port: 443) == [pinFallback])
+        #expect(delegate.approvedPins(forHost: "lan.fdbase.local") == [pinFallback])
+
+        // 3. Concurrent requests hitting TLS errors consume queued errors in FIFO order without losing slots
+        let e1 = SPKIPinningError.emptyCertificateChain(host: "fd00::1")
+        let e2 = SPKIPinningError.invalidCertificateDER
+        let e3 = SPKIPinningError.expiredOrNotYetValid(host: "fd00::1", spkiSHA256: pin8443)
+        delegate.recordTLSError(e1, forHost: "[FD00::1]")
+        delegate.recordTLSError(e2, forHost: "fd00::1")
+        delegate.recordTLSError(e3, forHost: "[fd00::1]")
+
+        #expect(delegate.consumeLastTLSError(forHost: "fd00::1") == e1)
+        #expect(delegate.consumeLastTLSError(forHost: "[FD00::1]") == e2)
+        #expect(delegate.consumeLastTLSError(forHost: "fd00::1") == e3)
+        #expect(delegate.consumeLastTLSError(forHost: "fd00::1") == nil)
+
+        // 4. Hydration from vault preserves canonical host + port
         let restored = SPKIPinningDelegate(credentialVault: vault)
-        try await restored.hydratePinsFromVault(serverID: "srv-1", host: "lan.fdbase.local")
-        #expect(restored.approvedPins(forHost: "lan.fdbase.local") == [pin])
+        try await restored.hydratePinsFromVault(serverID: "srv-8443", host: "https://[fd00::1]:8443")
+        #expect(restored.approvedPins(forHost: "fd00::1", port: 8443) == [pin8443])
 
-        let err = SPKIPinningError.untrustedCertificate(
-            UntrustedCertificateInfo(host: "lan.fdbase.local", subject: "CN=lan", spkiSHA256: pin)
-        )
-        restored.recordTLSError(err, forHost: "lan.fdbase.local")
-        #expect(restored.consumeLastTLSError(forHost: "lan.fdbase.local") == err)
-        #expect(restored.consumeLastTLSError(forHost: "lan.fdbase.local") == nil)
-
-        try await restored.clearPins(for: "srv-1")
-        #expect(restored.approvedPins(forHost: "lan.fdbase.local").isEmpty)
+        try await restored.clearPins(for: "srv-8443")
+        #expect(restored.approvedPins(forHost: "fd00::1", port: 8443).isEmpty)
     }
 }

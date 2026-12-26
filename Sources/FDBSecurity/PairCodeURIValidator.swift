@@ -45,15 +45,15 @@ public enum PairURIValidationResult: Sendable, Equatable, Hashable {
 
 /// Validates `fdb://pair?origin=...&code=...` deep links and server origins against
 /// scheme injection (`javascript:`, `data:`), userinfo spoofing (`https://evil@good`),
-/// malformed percent-encoding (`%ZZ`), and cleartext HTTP (permitted only for explicit
-/// debug loopback hosts).
+/// malformed percent-encoding (`%ZZ`), IPv6 bracket corruption, and cleartext HTTP
+/// (permitted only for explicit debug loopback hosts).
 public enum PairCodeURIValidator: Sendable {
     private static let loopbackHosts: Set<String> = [
         "127.0.0.1",
         "10.0.2.2",
         "localhost",
         "::1",
-        "[::1]",
+        "0:0:0:0:0:0:0:1",
     ]
 
     private static let forbiddenSchemePrefixes: [String] = [
@@ -63,6 +63,18 @@ public enum PairCodeURIValidator: Sendable {
         "vbscript:",
         "intent:",
     ]
+
+    /// Strips any outer RFC 3986 IPv6 brackets (`[...]`) and lowercases the host string
+    /// so IPv6 literals from `URLComponents.host` (`"[::1]"`) and `URL.host` (`"::1"`)
+    /// normalize to the exact same canonical representation (`"::1"`).
+    public static func canonicalHost(_ rawHost: String) -> String {
+        var cleaned = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if cleaned.hasPrefix("[") && cleaned.hasSuffix("]"), cleaned.count >= 2 {
+            cleaned.removeFirst()
+            cleaned.removeLast()
+        }
+        return cleaned
+    }
 
     public static func validate(
         _ rawURI: String,
@@ -176,7 +188,14 @@ public enum PairCodeURIValidator: Sendable {
         guard let scheme = components.scheme?.lowercased(), !scheme.isEmpty else {
             return .invalid(.insecureOriginScheme)
         }
-        guard let host = components.host?.lowercased(), !host.isEmpty else {
+        guard let rawHost = components.host, !rawHost.isEmpty else {
+            return .invalid(.invalidOriginHost)
+        }
+
+        let bareHost = canonicalHost(rawHost)
+        guard !bareHost.isEmpty,
+              !bareHost.contains("["),
+              !bareHost.contains("]") else {
             return .invalid(.invalidOriginHost)
         }
 
@@ -184,14 +203,14 @@ public enum PairCodeURIValidator: Sendable {
         case "https":
             break
         case "http":
-            guard allowDebugLoopbackHTTP, loopbackHosts.contains(host) else {
+            guard allowDebugLoopbackHTTP, loopbackHosts.contains(bareHost) else {
                 return .invalid(.insecureOriginScheme)
             }
         default:
             return .invalid(.insecureOriginScheme)
         }
 
-        let formattedHost = host.contains(":") ? "[\(host)]" : host
+        let formattedHost = bareHost.contains(":") ? "[\(bareHost)]" : bareHost
         if let port = components.port {
             guard (1...65_535).contains(port) else {
                 return .invalid(.invalidOriginPort)

@@ -1082,4 +1082,212 @@ struct URLSessionFDBAPIClientTests {
         #expect(reqs[0].url.path == "/api/v1/ontology/spaces/sales/namespaces/crm/actions/approve_discount/execute")
         #expect(reqs[0].header("Authorization") == "Bearer fdb_tok_ont")
     }
+
+    @Test("All path-interpolated endpoints enforce validateSinglePathSegment with 0 network requests")
+    func allPathSegmentsRejectTraversalBeforeNetwork() async throws {
+        let networkHits = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let h = Self.makeHarness { _ in
+            networkHits.withLock { $0 += 1 }
+            return StubHTTPResponse(statusCode: 200, json: "{}")
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        let badSegments = ["", " ", "..", "../admin", "%2e%2e", "%252e%252e", "seg/nested", "seg\\nested", "seg?x=1", "seg#frag"]
+        for bad in badSegments {
+            await #expect(throws: FDBAppError.self) {
+                _ = try await h.client.revokeAuthSession(endpoint: h.endpoint, sessionID: bad)
+            }
+            await #expect(throws: FDBAppError.self) {
+                _ = try await h.client.fetchSpaceTree(endpoint: h.endpoint, spaceSlug: bad, path: nil)
+            }
+            await #expect(throws: FDBAppError.self) {
+                _ = try await h.client.fetchSpaceFile(endpoint: h.endpoint, spaceSlug: bad, path: "README.md")
+            }
+            await #expect(throws: FDBAppError.self) {
+                _ = try await h.client.fetchApproval(endpoint: h.endpoint, approvalID: bad)
+            }
+            await #expect(throws: FDBAppError.self) {
+                _ = try await h.client.fetchApprovalTimeline(endpoint: h.endpoint, approvalID: bad)
+            }
+            await #expect(throws: FDBAppError.self) {
+                _ = try await h.client.decideApproval(
+                    endpoint: h.endpoint,
+                    approvalID: bad,
+                    decision: ApprovalDecision(decision: .approve),
+                    idempotencyKey: UUID().uuidString
+                )
+            }
+            await #expect(throws: FDBAppError.self) {
+                _ = try await h.client.rotateAPIToken(endpoint: h.endpoint, tokenID: bad)
+            }
+        }
+        #expect(networkHits.withLock { $0 } == 0)
+    }
+
+    @Test("HTTP 429 Retry-After and idempotent GET/Idempotency-Key transient retry without duplicating non-idempotent POST")
+    func retryAfterAndIdempotentTransientRetryPolicy() async throws {
+        let host = "api-retry-\(UUID().uuidString.lowercased()).fdbase.test"
+        let endpoint = ServerEndpoint(serverID: "srv-\(host)", baseURL: "https://\(host)")
+        let vault = KeychainStore(backend: InMemoryKeychainBackend())
+        try await vault.saveBearerToken("fdb_retry_tok", for: endpoint.serverID)
+
+        let pathCounts = OSAllocatedUnfairLock<[String: Int]>(initialState: [:])
+        let sleptDurations = OSAllocatedUnfairLock<[UInt64]>(initialState: [])
+
+        StubURLProtocol.register(host: host) { req in
+            let key = "\(req.method) \(req.url.path)"
+            let attempt = pathCounts.withLock { dict -> Int in
+                let next = (dict[key] ?? 0) + 1
+                dict[key] = next
+                return next
+            }
+
+            switch (req.method, req.url.path) {
+            case ("GET", "/api/v1/spaces"):
+                if attempt == 1 {
+                    return StubHTTPResponse(
+                        statusCode: 429,
+                        headers: ["Content-Type": "application/json", "Retry-After": "2"],
+                        json: #"{"status":429,"title":"Too Many Requests"}"#
+                    )
+                }
+                if attempt == 2 {
+                    return StubHTTPResponse.failure(URLError(.networkConnectionLost))
+                }
+                return StubHTTPResponse(statusCode: 200, json: #"{"items":[{"id":"s1","slug":"eng","name":"Eng"}]}"#)
+
+            case ("POST", "/api/v1/approvals/apr_retry/decide"):
+                if attempt == 1 {
+                    return StubHTTPResponse(statusCode: 503, json: #"{"status":503}"#)
+                }
+                return StubHTTPResponse(statusCode: 200, json: #"{"id":"apr_retry","status":"approved"}"#)
+
+            case ("POST", "/api/v1/ext/routes/workspace-hub-chat/conversations/c1/messages"):
+                // Non-idempotent POST without Idempotency-Key MUST NOT auto-retry on 503
+                return StubHTTPResponse(statusCode: 503, json: #"{"status":503,"title":"Service Unavailable"}"#)
+
+            default:
+                return StubHTTPResponse(statusCode: 404)
+            }
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let client = URLSessionFDBAPIClient(
+            session: StubURLProtocol.makeSession(),
+            credentialVault: vault,
+            maxIdempotentRetries: 2,
+            retrySleep: { ns in
+                sleptDurations.withLock { $0.append(ns) }
+            }
+        )
+
+        // 1. Idempotent GET recovers from 429 Retry-After: 2 + transient networkConnectionLost
+        let spaces = try await client.listSpaces(endpoint: endpoint)
+        #expect(spaces.map(\.slug) == ["eng"])
+        #expect(pathCounts.withLock { $0["GET /api/v1/spaces"] } == 3)
+        #expect(sleptDurations.withLock { $0.first } == 2_000_000_000)
+
+        // 2. Mutation carrying explicit Idempotency-Key safely retries 503
+        let approved = try await client.decideApproval(
+            endpoint: endpoint,
+            approvalID: "apr_retry",
+            decision: ApprovalDecision(decision: .approve),
+            idempotencyKey: UUID().uuidString
+        )
+        #expect(approved.status == .approved)
+        #expect(pathCounts.withLock { $0["POST /api/v1/approvals/apr_retry/decide"] } == 2)
+
+        // 3. Non-idempotent POST without Idempotency-Key fails immediately after 1 attempt
+        await #expect(throws: FDBAppError.self) {
+            _ = try await client.sendMessage(
+                endpoint: endpoint,
+                conversationID: "c1",
+                request: SendMessageRequest(content: "Do not duplicate")
+            )
+        }
+        #expect(pathCounts.withLock { $0["POST /api/v1/ext/routes/workspace-hub-chat/conversations/c1/messages"] } == 1)
+    }
+
+    @Test("API token rotation (/api-tokens/{id}/rotate + /tokens fallback), refreshCredentials, and attachTokenRotationHandler")
+    func apiTokenRotationAndAutomatic401Recovery() async throws {
+        let host = "api-rotate-\(UUID().uuidString.lowercased()).fdbase.test"
+        let endpoint = ServerEndpoint(serverID: "srv-\(host)", baseURL: "https://\(host)")
+        let vault = KeychainStore(backend: InMemoryKeychainBackend())
+        let coordinator = UnauthorizedCoordinator()
+        let requests = OSAllocatedUnfairLock<[CapturedHTTPRequest]>(initialState: [])
+
+        StubURLProtocol.register(host: host) { req in
+            requests.withLock { $0.append(req) }
+            switch (req.method, req.url.path) {
+            case ("POST", "/api/v1/auth/api-tokens/tok_legacy/rotate"):
+                // Simulate older server where /api-tokens/ is unmounted (plain-text 404)
+                return StubHTTPResponse(
+                    statusCode: 404,
+                    headers: ["Content-Type": "text/plain"],
+                    body: Data("404 page not found\n".utf8)
+                )
+            case ("POST", "/api/v1/auth/tokens/tok_legacy/rotate"):
+                #expect(req.header("Cookie") == "fdbase_session=sess_cookie_rot")
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"desktop_token":"fdb_rotated_live_777","desktop_token_id":"tok_next","desktop_token_expires_at":"2027-01-01T00:00:00Z","desktop_token_scopes":["read","write"]}"#
+                )
+            case ("GET", "/api/v1/spaces"):
+                if req.header("Authorization") == "Bearer fdb_rotated_live_777" {
+                    return StubHTTPResponse(statusCode: 200, json: #"{"items":[{"id":"s1","slug":"rotated-ok","name":"Rotated"}]}"#)
+                }
+                return StubHTTPResponse(statusCode: 401, json: #"{"status":401}"#)
+            default:
+                return StubHTTPResponse(statusCode: 404)
+            }
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let client = URLSessionFDBAPIClient(
+            session: StubURLProtocol.makeSession(),
+            credentialVault: vault,
+            unauthorizedCoordinator: coordinator,
+            clientVersion: "1.3.0"
+        )
+        await client.attachTokenRotationHandler { serverID in
+            serverID == endpoint.serverID ? endpoint : nil
+        }
+
+        try await vault.saveCredentials(
+            ServerCredentials(
+                bearerToken: "fdb_stale_tok_000",
+                sessionCookie: "sess_cookie_rot",
+                refreshHint: "tok_legacy",
+                spkiPins: ["sha256/pin_preserved"]
+            ),
+            for: endpoint.serverID
+        )
+
+        let spaces = try await client.listSpaces(endpoint: endpoint)
+        #expect(spaces.map(\.slug) == ["rotated-ok"])
+
+        let updatedCreds = try #require(try await vault.readCredentials(for: endpoint.serverID))
+        #expect(updatedCreds.bearerToken == "fdb_rotated_live_777")
+        #expect(updatedCreds.refreshHint == "tok_next")
+        #expect(updatedCreds.spkiPins == ["sha256/pin_preserved"])
+
+        let captured = requests.withLock { $0 }
+        #expect(captured.first?.header("User-Agent") == "FDBase-iOS/1.3.0 (iOS; Apple)")
+    }
+
+    @Test("evaluateVersionSkew hard-blocks unsupported major api_version (e.g. v2)")
+    func evaluateVersionSkewBlocksIncompatibleAPIVersion() async throws {
+        let h = Self.makeHarness { _ in StubHTTPResponse(statusCode: 200, json: "{}") }
+        defer { StubURLProtocol.unregister(host: h.host) }
+
+        let v2Caps = ServerCapabilities(
+            serverVersion: "2.0.0",
+            apiVersion: "v2",
+            minMobileVersion: "2.0.0",
+            hardBlockBelow: "2.0.0"
+        )
+        #expect(throws: FDBAppError.versionHardBlocked(clientVersion: "1.0.0", requiredVersion: "2.0.0")) {
+            _ = try h.client.evaluateVersionSkew(clientVersion: "1.0.0", capabilities: v2Caps)
+        }
+    }
 }
