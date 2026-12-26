@@ -51,6 +51,7 @@ REQUIRED_FILES = (
     "contracts/tone-ir-golden.json",
     "contracts/diagnostics-redaction-golden.json",
     "contracts/upstream-lock.json",
+    "contracts/upstream-openapi-paths.json",
     "contracts/generated/ToneTokens.swift",
     "Sources/ToneUI/Generated/ToneTokens.swift",
 )
@@ -442,6 +443,25 @@ def check_ios_constitution(repo_root: Path, errors: list[str]) -> None:
         errors.append(f"iOS constitution gate failed:\n{detail}")
 
 
+def check_openapi_parity(repo_root: Path, errors: list[str]) -> None:
+    script = repo_root / "scripts" / "check-ios-openapi-parity.py"
+    if not script.is_file():
+        errors.append("Missing scripts/check-ios-openapi-parity.py")
+        return
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+    )
+    if proc.stdout.strip():
+        for line in proc.stdout.strip().splitlines():
+            print(line)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        errors.append(f"OpenAPI route parity gate failed:\n{detail}")
+
+
 def list_repo_files(repo_root: Path) -> list[Path]:
     tracked = subprocess.check_output(
         ["git", "-C", str(repo_root), "-c", "core.quotePath=false", "ls-files", "-z"]
@@ -549,6 +569,7 @@ def main() -> int:
     check_markdown_links(repo_root, errors)
     check_contracts_and_lock(repo_root, errors)
     check_ios_constitution(repo_root, errors)
+    check_openapi_parity(repo_root, errors)
     check_workflows_and_yaml(repo_root, args.require_yaml, errors)
     check_sanitization(repo_root, errors)
 

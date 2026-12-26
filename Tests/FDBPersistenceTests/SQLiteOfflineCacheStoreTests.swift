@@ -487,6 +487,14 @@ struct SQLiteOfflineCacheStoreTests {
         #expect(try await store.readBrand(for: "quota-srv")?.brandName == "Protected Brand")
         #expect(try await store.listPendingOutboxMutations(for: "quota-srv").map(\.idempotencyKey) == [protectedOutboxKey])
 
+        // Verify narrow ISP OfflineSearchStoreProtocol & OfflineMaintenanceStoreProtocol conformances on SQLiteOfflineCacheStore
+        let searchProtocolView: any OfflineSearchStoreProtocol = store
+        let maintenanceProtocolView: any OfflineMaintenanceStoreProtocol = store
+        _ = try await searchProtocolView.searchOffline(serverID: "quota-srv", query: "OfflineCachedMarkdownBlock")
+        try await maintenanceProtocolView.checkpointWAL(serverID: "quota-srv")
+        let ispQuota = try await maintenanceProtocolView.enforceDiskQuota(serverID: "quota-srv", maxBytes: 180_000)
+        #expect(ispQuota.bytesAfter <= 180_000)
+
         await store.closeAll()
     }
 }

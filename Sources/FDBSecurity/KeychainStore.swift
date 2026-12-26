@@ -167,8 +167,8 @@ public actor KeychainStore: CredentialVaultProtocol {
         let spkiPins: Set<String>
     }
 
-    private let backend: any KeychainBackendProtocol
-    private let service: String
+    nonisolated let backend: any KeychainBackendProtocol
+    nonisolated let service: String
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
@@ -200,6 +200,12 @@ public actor KeychainStore: CredentialVaultProtocol {
     public static func trustAccountName(for serverID: String) throws -> String {
         let trimmed = try cleanServerID(serverID)
         return "fdbase.trust.\(trimmed)"
+    }
+
+    /// Hardware/Keychain-backed P-256 approval attestation signing key account identifier.
+    public static func attestationAccountName(for serverID: String) throws -> String {
+        let trimmed = try cleanServerID(serverID)
+        return "fdbase.attestation.\(trimmed)"
     }
 
     public func saveCredentials(_ credentials: ServerCredentials, for serverID: String) async throws {
@@ -311,16 +317,18 @@ public actor KeychainStore: CredentialVaultProtocol {
         try backend.delete(service: service, account: trustAccount)
     }
 
-    /// Permanently removes both session credentials and TLS trust anchors when a server workspace
-    /// profile is completely deleted from the device.
+    /// Permanently removes session credentials, TLS trust anchors, and approval attestation keys
+    /// when a server workspace profile is completely deleted from the device.
     public func deleteServerCompletely(_ serverID: String) async throws {
         let cleanID = try Self.cleanServerID(serverID)
         let legacyAccount = try Self.accountName(for: cleanID)
         let sessionAccount = try Self.sessionAccountName(for: cleanID)
         let trustAccount = try Self.trustAccountName(for: cleanID)
+        let attestationAccount = try Self.attestationAccountName(for: cleanID)
         try backend.delete(service: service, account: legacyAccount)
         try backend.delete(service: service, account: sessionAccount)
         try backend.delete(service: service, account: trustAccount)
+        try backend.delete(service: service, account: attestationAccount)
     }
 
     // MARK: - Private Split Storage & Legacy Migration
