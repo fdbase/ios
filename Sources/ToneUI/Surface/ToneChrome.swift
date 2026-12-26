@@ -5,6 +5,7 @@ import SwiftUI
 public struct ToneHeaderBar<Leading: View, Trailing: View>: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let title: String
     private let subtitle: String?
@@ -35,7 +36,7 @@ public struct ToneHeaderBar<Leading: View, Trailing: View>: View {
                     if let subtitle, !subtitle.isEmpty {
                         Text(subtitle)
                             .toneFont(.xs, weight: .regular)
-                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                             .lineLimit(1)
                     }
                 }
@@ -47,7 +48,7 @@ public struct ToneHeaderBar<Leading: View, Trailing: View>: View {
             .background(theme.colors.bg.color(for: colorScheme))
 
             Rectangle()
-                .fill(theme.colors.borderSubtle.color(for: colorScheme))
+                .fill(theme.colors.borderColor(subtle: true, for: colorScheme, contrast: colorSchemeContrast))
                 .frame(height: 0.5)
         }
     }
@@ -78,6 +79,7 @@ public struct ToneTabItem: Identifiable, Sendable, Hashable {
 public struct ToneTabBar: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let items: [ToneTabItem]
@@ -91,7 +93,7 @@ public struct ToneTabBar: View {
     public var body: some View {
         VStack(spacing: 0) {
             Rectangle()
-                .fill(theme.colors.borderSubtle.color(for: colorScheme))
+                .fill(theme.colors.borderColor(subtle: true, for: colorScheme, contrast: colorSchemeContrast))
                 .frame(height: 0.5)
 
             HStack(spacing: 0) {
@@ -125,7 +127,7 @@ public struct ToneTabBar: View {
                         .foregroundStyle(
                             isSelected
                                 ? theme.colors.ink.color(for: colorScheme)
-                                : theme.colors.inkMuted.color(for: colorScheme)
+                                : theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast)
                         )
                         .frame(maxWidth: .infinity, minHeight: ToneTokens.TouchTargets.mobileTabBarHeight)
                         .contentShape(Rectangle())

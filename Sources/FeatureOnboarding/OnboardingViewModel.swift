@@ -22,6 +22,13 @@ public struct PairConfirmationState: Sendable, Equatable, Hashable, Identifiable
     }
 }
 
+/// Cryptographic cross-check outcome comparing a TLS certificate fingerprint against an out-of-band QR pairing code fingerprint.
+public enum QRFingerprintVerification: Sendable, Equatable, Hashable {
+    case none
+    case matched
+    case mismatched(expected: String)
+}
+
 public struct UntrustedCertificatePrompt: Sendable, Equatable, Hashable, Identifiable {
     public var id: String { "\(host)#\(actualFingerprint)" }
     public let host: String
@@ -29,17 +36,20 @@ public struct UntrustedCertificatePrompt: Sendable, Equatable, Hashable, Identif
     /// Always holds the NEW `actual` certificate SHA-256 fingerprint — never a stale expected pin.
     public let actualFingerprint: String
     public let isPinMismatch: Bool
+    public let qrFingerprintVerification: QRFingerprintVerification
 
     public init(
         host: String,
         subject: String,
         actualFingerprint: String,
-        isPinMismatch: Bool
+        isPinMismatch: Bool,
+        qrFingerprintVerification: QRFingerprintVerification = .none
     ) {
         self.host = host
         self.subject = subject
         self.actualFingerprint = actualFingerprint
         self.isPinMismatch = isPinMismatch
+        self.qrFingerprintVerification = qrFingerprintVerification
     }
 }
 
@@ -65,6 +75,9 @@ public final class OnboardingViewModel {
     public var usernameInput: String = ""
     public var passwordInput: String = ""
     public var pairCodeInput: String = ""
+    public var discoveredLANWorkspaces: [DiscoveredLANWorkspace] = []
+    public var isShowingQRScanner: Bool = false
+    public private(set) var expectedPairSPKI: String?
 
     public var isProbing: Bool = false
     public var isAuthenticating: Bool = false
@@ -90,6 +103,7 @@ public final class OnboardingViewModel {
     private let oidcLauncher: (any OIDCAuthLauncherProtocol)?
     private let spkiPinRegistrar: (any SPKIPinRegistrarProtocol)?
     private let diagnosticsService: (any DiagnosticsServiceProtocol)?
+    private let lanDiscoveryBrowser: (any LANDiscoveryBrowserProtocol)?
     private let clientVersion: String
     private let allowLoopbackHTTP: Bool
     private let deviceName: String
@@ -98,10 +112,17 @@ public final class OnboardingViewModel {
     private let onAuthenticated: (@MainActor (ServerProfile) -> Void)?
 
     private var pendingRetryAfterTrust: PendingTrustRetry = .probe
+    private var lastRetryableAction: LastRetryableAction = .probe
+    private var lanDiscoveryTask: Task<Void, Never>?
 
     private enum PendingTrustRetry {
         case probe
         case pairPreview(origin: String, code: String)
+    }
+
+    private enum LastRetryableAction {
+        case probe
+        case pairPreview(origin: String?, code: String?)
     }
 
     public init(
@@ -111,6 +132,7 @@ public final class OnboardingViewModel {
         oidcLauncher: (any OIDCAuthLauncherProtocol)? = nil,
         spkiPinRegistrar: (any SPKIPinRegistrarProtocol)? = nil,
         diagnosticsService: (any DiagnosticsServiceProtocol)? = nil,
+        lanDiscoveryBrowser: (any LANDiscoveryBrowserProtocol)? = nil,
         clientVersion: String = OnboardingViewModel.defaultClientVersion,
         allowLoopbackHTTP: Bool = OnboardingViewModel.defaultAllowLoopbackHTTP,
         deviceName: String = OnboardingViewModel.defaultDeviceName,
@@ -124,12 +146,96 @@ public final class OnboardingViewModel {
         self.oidcLauncher = oidcLauncher
         self.spkiPinRegistrar = spkiPinRegistrar
         self.diagnosticsService = diagnosticsService
+        self.lanDiscoveryBrowser = lanDiscoveryBrowser
         self.clientVersion = clientVersion
         self.allowLoopbackHTTP = allowLoopbackHTTP
         self.deviceName = deviceName
         self.deviceIDProvider = deviceIDProvider
         self.clockEpochMs = clockEpochMs
         self.onAuthenticated = onAuthenticated
+    }
+
+    public func resetForNewServer() {
+        serverURLInput = ""
+        normalizedServerURL = nil
+        serverID = nil
+        capabilities = nil
+        versionSkew = nil
+        skewWarningDismissed = false
+        oidcProviders = []
+        usernameInput = ""
+        passwordInput = ""
+        pairCodeInput = ""
+        expectedPairSPKI = nil
+        pairConfirmation = nil
+        untrustedCertificate = nil
+        isShowingQRScanner = false
+        error = nil
+    }
+
+    public func startLANDiscovery() {
+        guard let lanDiscoveryBrowser, lanDiscoveryTask == nil else { return }
+        let stream = lanDiscoveryBrowser.discoverWorkspaces()
+        lanDiscoveryTask = Task { @MainActor [weak self] in
+            for await workspaces in stream {
+                if Task.isCancelled { break }
+                self?.discoveredLANWorkspaces = workspaces
+            }
+        }
+    }
+
+    public func stopLANDiscovery() {
+        lanDiscoveryTask?.cancel()
+        lanDiscoveryTask = nil
+    }
+
+    public func selectDiscoveredWorkspace(_ workspace: DiscoveredLANWorkspace) async {
+        serverURLInput = workspace.origin
+        await probeServer()
+    }
+
+    public func presentQRScanner() {
+        error = nil
+        isShowingQRScanner = true
+    }
+
+    public func dismissQRScanner() {
+        isShowingQRScanner = false
+    }
+
+    /// Accepts either a full `fdb://pair?...` URI (from camera QR scan or clipboard paste)
+    /// or a plain one-time pair code.
+    public func handleScannedOrPastedPairInput(_ rawInput: String) async {
+        isShowingQRScanner = false
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if trimmed.lowercased().hasPrefix("fdb://") {
+            guard case let .pair(origin, code, spki) = FDBDeepLinkParser.parse(trimmed) else {
+                error = HumanError(
+                    title: "配对链接格式不正确",
+                    message: "请确认扫描或粘贴的是电脑端生成的完整工作区配对二维码。",
+                    recoveryAction: .fixInput,
+                    diagnostic: "invalid_pair_deep_link"
+                )
+                return
+            }
+            await handlePairDeepLink(origin: origin, code: code, spki: spki)
+            return
+        }
+
+        pairCodeInput = trimmed
+        await previewPairCode()
+    }
+
+    public func retryLastFailedAction() async {
+        error = nil
+        switch lastRetryableAction {
+        case .probe:
+            await probeServer()
+        case let .pairPreview(origin, code):
+            await previewPairCode(overrideOrigin: origin, overrideCode: code)
+        }
     }
 
     public func dismissSkewWarning() {
@@ -147,6 +253,12 @@ public final class OnboardingViewModel {
 
     public func probeServer() async {
         let trimmed = serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("fdb://") {
+            await handleScannedOrPastedPairInput(trimmed)
+            return
+        }
+
+        lastRetryableAction = .probe
         guard let normalized = validateAndNormalizeOrigin(trimmed) else { return }
         let derivedID = Self.deriveServerID(normalized)
 
@@ -178,7 +290,11 @@ public final class OnboardingViewModel {
             error = nil
         } catch {
             isProbing = false
-            if let certPrompt = Self.extractUntrustedCertificatePrompt(from: error, origin: normalized) {
+            if let certPrompt = Self.extractUntrustedCertificatePrompt(
+                from: error,
+                origin: normalized,
+                expectedPairSPKI: expectedPairSPKI
+            ) {
                 untrustedCertificate = certPrompt
                 self.error = nil
             } else {
@@ -189,6 +305,18 @@ public final class OnboardingViewModel {
 
     public func confirmTrustCertificate() async {
         guard let prompt = untrustedCertificate, let currentServerID = serverID else { return }
+        // Never allow trusting a TLS certificate that explicitly contradicts the signed QR pairing fingerprint.
+        if case .mismatched = prompt.qrFingerprintVerification {
+            untrustedCertificate = nil
+            error = HumanError(
+                title: "证书指纹与配对二维码不一致",
+                message: "已阻止连接以保护账号安全，请联系管理员核实工作区证书。",
+                recoveryAction: .contactAdmin,
+                diagnostic: "qr_spki_mismatch_blocked"
+            )
+            return
+        }
+
         let pin = prompt.actualFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pin.isEmpty else {
             untrustedCertificate = nil
@@ -351,8 +479,8 @@ public final class OnboardingViewModel {
     }
 
     /// Handles an incoming `fdb://pair` deep link strictly via two-step anti-CSRF flow:
-    /// validates origin & code, calls non-consuming preview ONLY, and waits for explicit
-    /// user tap on primary CTA「确认连接」before redeeming.
+    /// validates origin & code, records out-of-band `spki` fingerprint for TOFU cross-verification
+    /// (without blindly trusting it before TLS handshake), checks version skew, and calls non-consuming preview ONLY.
     public func handlePairDeepLink(origin: String, code: String, spki: String? = nil) async {
         guard let normalized = validateAndNormalizeOrigin(origin) else { return }
         let cleanCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -371,42 +499,83 @@ public final class OnboardingViewModel {
         normalizedServerURL = normalized
         serverID = derivedID
         pairCodeInput = cleanCode
+        expectedPairSPKI = Self.normalizeSPKIFingerprint(spki)
         error = nil
 
-        // Never blindly persist an unconfirmed deep-link SPKI pin into Keychain before user
-        // consent; self-signed LAN servers surface the explicit TOFU certificate confirmation sheet.
-        _ = spki
         await previewPairCode(overrideOrigin: normalized, overrideCode: cleanCode)
     }
 
-    /// Step 1 of two-step anti-CSRF pairing: calls non-consuming `POST /api/v1/auth/pair-codes/preview`.
-    /// NEVER redeems automatically.
+    /// Step 1 of two-step anti-CSRF pairing: verifies capabilities / version skew and calls
+    /// non-consuming `POST /api/v1/auth/pair-codes/preview`. NEVER redeems automatically.
     public func previewPairCode(
         overrideOrigin: String? = nil,
         overrideCode: String? = nil
     ) async {
+        let rawCodeCandidate = (overrideCode ?? pairCodeInput).trimmingCharacters(in: .whitespacesAndNewlines)
+        if overrideCode == nil && rawCodeCandidate.lowercased().hasPrefix("fdb://") {
+            await handleScannedOrPastedPairInput(rawCodeCandidate)
+            return
+        }
+
         let rawOrigin = overrideOrigin ?? normalizedServerURL ?? serverURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if overrideOrigin == nil && rawOrigin.lowercased().hasPrefix("fdb://") {
+            await handleScannedOrPastedPairInput(rawOrigin)
+            return
+        }
+
         guard let origin = validateAndNormalizeOrigin(rawOrigin) else { return }
-        let code = (overrideCode ?? pairCodeInput).trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = rawCodeCandidate
         guard !code.isEmpty else {
             error = HumanError(
                 title: "请输入配对码",
-                message: "请先在电脑端生成配对码后再输入。",
+                message: "请先在电脑端生成配对码或直接扫描配对二维码。",
                 recoveryAction: .fixInput,
                 diagnostic: "empty_pair_code"
             )
             return
         }
-        guard !isHardBlocked else { return }
+        if normalizedServerURL == origin && isHardBlocked {
+            return
+        }
 
         let derivedID = Self.deriveServerID(origin)
+        let originChanged = normalizedServerURL != origin
         normalizedServerURL = origin
         serverID = derivedID
+        if originChanged && overrideOrigin == nil {
+            expectedPairSPKI = nil
+        }
         isPreviewingPair = true
         error = nil
+        lastRetryableAction = .pairPreview(origin: origin, code: code)
         pendingRetryAfterTrust = .pairPreview(origin: origin, code: code)
 
         do {
+            // Check server capabilities & version skew before presenting pair confirmation so
+            // `hardBlockBelow` and `serverVersion` are always enforced on direct QR / pair flows.
+            if capabilities == nil || originChanged {
+                do {
+                    let capResp = try await apiClient.fetchCapabilities(baseURL: origin, ifNoneMatch: nil)
+                    let caps = capResp.value ?? ServerCapabilities()
+                    let skew = VersionSkewEvaluator.evaluate(clientVersion: clientVersion, capabilities: caps)
+                    capabilities = caps
+                    versionSkew = skew
+                    if case .hardBlock = skew {
+                        isPreviewingPair = false
+                        pairConfirmation = nil
+                        return
+                    }
+                } catch {
+                    if Self.extractUntrustedCertificatePrompt(
+                        from: error,
+                        origin: origin,
+                        expectedPairSPKI: expectedPairSPKI
+                    ) != nil {
+                        throw error
+                    }
+                }
+            }
+
             let preview = try await apiClient.previewPairCode(baseURL: origin, code: code)
             isPreviewingPair = false
             pairConfirmation = PairConfirmationState(
@@ -418,7 +587,11 @@ public final class OnboardingViewModel {
             error = nil
         } catch {
             isPreviewingPair = false
-            if let certPrompt = Self.extractUntrustedCertificatePrompt(from: error, origin: origin) {
+            if let certPrompt = Self.extractUntrustedCertificatePrompt(
+                from: error,
+                origin: origin,
+                expectedPairSPKI: expectedPairSPKI
+            ) {
                 untrustedCertificate = certPrompt
                 self.error = nil
             } else {
@@ -472,6 +645,7 @@ public final class OnboardingViewModel {
             )
             pairConfirmation = nil
             pairCodeInput = ""
+            expectedPairSPKI = nil
             error = nil
             authenticatedProfile = profile
             onAuthenticated?(profile)
@@ -491,10 +665,31 @@ public final class OnboardingViewModel {
         return "srv_\(hex.prefix(16))"
     }
 
+    public static func normalizeSPKIFingerprint(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.lowercased().hasPrefix("sha256/") {
+            let body = String(trimmed.dropFirst(7))
+            return body.isEmpty ? nil : "sha256/\(body)"
+        }
+        return "sha256/\(trimmed)"
+    }
+
     public static func extractUntrustedCertificatePrompt(
         from error: any Error,
-        origin: String
+        origin: String,
+        expectedPairSPKI: String? = nil
     ) -> UntrustedCertificatePrompt? {
+        let normalizedExpected = normalizeSPKIFingerprint(expectedPairSPKI)
+        func verificationState(for actualPin: String) -> QRFingerprintVerification {
+            guard let normalizedExpected else { return .none }
+            return normalizedExpected == actualPin
+                ? .matched
+                : .mismatched(expected: normalizedExpected)
+        }
+
         if let appError = error as? FDBAppError {
             switch appError {
             case let .spkiPinMismatch(_, actual):
@@ -507,7 +702,8 @@ public final class OnboardingViewModel {
                     host: host,
                     subject: host,
                     actualFingerprint: actualPin,
-                    isPinMismatch: true
+                    isPinMismatch: true,
+                    qrFingerprintVerification: verificationState(for: actualPin)
                 )
 
             case let .tlsError(detail):
@@ -529,7 +725,8 @@ public final class OnboardingViewModel {
                     host: host,
                     subject: subject,
                     actualFingerprint: extractedPin,
-                    isPinMismatch: false
+                    isPinMismatch: false,
+                    qrFingerprintVerification: verificationState(for: extractedPin)
                 )
 
             default:

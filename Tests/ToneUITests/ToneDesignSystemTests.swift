@@ -52,6 +52,13 @@ struct ToneDesignSystemTests {
         let oklchAccent = try #require(ToneColorParser.parse("oklch(55% 0.16 250 / 100%)"))
         #expect(oklchAccent.srgbBlue > oklchAccent.srgbRed)
         #expect(oklchAccent.alpha == 1.0)
+        #expect(oklchAccent.p3Blue != nil)
+
+        // Wide-gamut OKLCH emerald that clips sRGB red to 0.0 retains non-zero Display P3 red channel
+        let wideGamutEmerald = try #require(ToneColorParser.parse("oklch(0.68 0.23 150)"))
+        #expect(wideGamutEmerald.srgbRed == 0.0)
+        let p3Red = try #require(wideGamutEmerald.p3Red)
+        #expect(p3Red > 0.05)
 
         // Reject unsafe / CSS injection / non-allowlisted strings
         let rejected = [
@@ -190,5 +197,23 @@ struct ToneDesignSystemTests {
         }
         #expect(ToneMotion.preset(for: .snappy).settleMs <= 250)
         #expect(ToneMotion.preset(for: .pressRelease).settleMs <= 250)
+
+        // Proportional line-height spacing scales cleanly with Dynamic Type
+        let baseSpacing = ToneTypography.scaledLineSpacing(for: .base)
+        #expect(abs(baseSpacing - (22.5 - 15.0)) < 0.01)
+        let xxlSpacing = ToneTypography.scaledLineSpacing(for: .base, effectiveSize: 30.0)
+        #expect(abs(xxlSpacing - 15.0) < 0.01)
+
+        // High-contrast border step-up (ColorSchemeContrast.increased)
+        let palette = ToneColorPalette.default
+        #expect(palette.resolvedBorderToken(subtle: true, contrast: .standard) == palette.borderSubtle)
+        #expect(palette.resolvedBorderToken(subtle: true, contrast: .increased) == palette.border)
+        #expect(palette.resolvedBorderToken(subtle: false, contrast: .standard) == palette.border)
+        #expect(palette.resolvedBorderToken(subtle: false, contrast: .increased) == palette.borderStrong)
+
+        // Toast duration adapts to presence of undo/recovery action
+        let passiveToast = ToneToastModel(message: "已保存修改", tone: .success)
+        let undoToast = ToneToastModel(message: "已归档会话", tone: .neutral, actionTitle: "撤销")
+        #expect(undoToast.durationSeconds > passiveToast.durationSeconds)
     }
 }

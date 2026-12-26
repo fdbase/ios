@@ -414,6 +414,9 @@ def extract_touch_targets(data: dict[str, Any]) -> dict[str, float]:
                 for ik in sorted(val.keys()):
                     extracted[to_camel_case(f"icon_{ik}")] = parse_numeric(val[ik])
                 continue
+            if isinstance(val, dict) and "iosPt" in val and isinstance(val["iosPt"], (int, float)):
+                extracted[to_camel_case(k)] = float(val["iosPt"])
+                continue
             try:
                 extracted[to_camel_case(k)] = parse_numeric(val)
             except ValueError:
@@ -421,6 +424,109 @@ def extract_touch_targets(data: dict[str, Any]) -> dict[str, float]:
         if extracted:
             return extracted
     return {"iosMinPt": 44.0}
+
+
+def extract_neutral_scale(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    raw = data.get("neutralScale")
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    sorted_keys = sorted(
+        raw.keys(),
+        key=lambda x: (float(x) if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", str(x)) else 9999.0, str(x)),
+    )
+    for k in sorted_keys:
+        entry = raw[k]
+        if not isinstance(entry, (dict, str)):
+            continue
+        ident = to_camel_case(str(k), numeric_prefix="n")
+        out[ident] = parse_color_entry(entry)
+    return out
+
+
+def extract_elevation(data: dict[str, Any]) -> tuple[dict[str, dict[str, float]], dict[str, float]]:
+    raw = data.get("elevation")
+    if not isinstance(raw, dict) or not raw:
+        return {}, {}
+    levels_out: dict[str, dict[str, float]] = {}
+    levels_raw = raw.get("levels")
+    if isinstance(levels_raw, dict):
+        for k in sorted(levels_raw.keys()):
+            entry = levels_raw[k]
+            if not isinstance(entry, dict):
+                continue
+            levels_out[to_camel_case(k)] = {
+                "light_alpha": parse_numeric(entry.get("lightShadowAlpha", 0.0)),
+                "dark_alpha": parse_numeric(entry.get("darkShadowAlpha", 0.0)),
+                "blur": parse_numeric(entry.get("blurPtDp", entry.get("blur", 0.0))),
+                "offset_y": parse_numeric(entry.get("offsetYPtDp", entry.get("offsetY", 0.0))),
+            }
+    z_out: dict[str, float] = {}
+    z_raw = raw.get("zIndex")
+    if isinstance(z_raw, dict):
+        for k, v in sorted(z_raw.items(), key=lambda kv: (float(kv[1]) if isinstance(kv[1], (int, float)) else 0.0, kv[0])):
+            try:
+                z_out[to_camel_case(k)] = parse_numeric(v)
+            except ValueError:
+                continue
+    return levels_out, z_out
+
+
+def extract_motion_extras(data: dict[str, Any]) -> tuple[dict[str, int], dict[str, float], dict[str, float]]:
+    raw_motion = data.get("motion")
+    if not isinstance(raw_motion, dict):
+        return {}, {}, {}
+
+    durations_out: dict[str, int] = {}
+    dur_src = raw_motion.get("durationsMs")
+    if isinstance(dur_src, dict):
+        for k in sorted(dur_src.keys()):
+            try:
+                durations_out[to_camel_case(k)] = int(round(parse_numeric(dur_src[k])))
+            except ValueError:
+                continue
+
+    press_out: dict[str, float] = {}
+    press_src = raw_motion.get("pressScale")
+    if isinstance(press_src, dict):
+        for k in sorted(press_src.keys()):
+            try:
+                press_out[to_camel_case(k)] = round(parse_numeric(press_src[k]), 4)
+            except ValueError:
+                continue
+
+    contract_out: dict[str, float] = {}
+    contract_src = raw_motion.get("contract")
+    if isinstance(contract_src, dict):
+        for k in sorted(contract_src.keys()):
+            val = contract_src[k]
+            if isinstance(val, bool):
+                continue
+            try:
+                contract_out[to_camel_case(k)] = round(parse_numeric(val), 4)
+            except ValueError:
+                continue
+
+    return durations_out, press_out, contract_out
+
+
+def extract_media_glass_metrics(data: dict[str, Any]) -> dict[str, float]:
+    mg = data.get("mediaGlass")
+    if not isinstance(mg, dict):
+        return {}
+    out: dict[str, float] = {}
+    if "blurPtDp" in mg:
+        try:
+            out["blurRadius"] = parse_numeric(mg["blurPtDp"])
+        except ValueError:
+            pass
+    sat = mg.get("saturatePct")
+    if isinstance(sat, dict):
+        if "light" in sat:
+            out["saturateLightPct"] = parse_numeric(sat["light"])
+        if "dark" in sat:
+            out["saturateDarkPct"] = parse_numeric(sat["dark"])
+    return out
 
 
 def extract_meta(data: dict[str, Any]) -> tuple[str, str]:
@@ -464,10 +570,14 @@ def _swift_color_value_expr(c: dict[str, Any]) -> str:
 def generate_swift(data: dict[str, Any]) -> str:
     spec_version, brand_code = extract_meta(data)
     light_colors, dark_colors = extract_colors(data)
+    neutral_scale = extract_neutral_scale(data)
     spacing = extract_spacing(data)
     radii, corner_smoothing = extract_radii(data)
     typography = extract_typography(data)
     springs = extract_springs(data)
+    durations_ms, press_scale, motion_contract = extract_motion_extras(data)
+    elevation_levels, elevation_z = extract_elevation(data)
+    media_glass_metrics = extract_media_glass_metrics(data)
     touch_targets = extract_touch_targets(data)
 
     color_keys = sorted(light_colors.keys())
@@ -534,17 +644,46 @@ def generate_swift(data: dict[str, Any]) -> str:
         "        self.dark = dark",
         "    }",
         "",
+        "    public func value(for colorScheme: ColorScheme) -> ToneColorValue {",
+        "        colorScheme == .dark ? dark : light",
+        "    }",
+        "",
         "    public func color(for colorScheme: ColorScheme) -> Color {",
         "        colorScheme == .dark ? dark.color : light.color",
         "    }",
         "",
+        "    public func color(",
+        "        for colorScheme: ColorScheme,",
+        "        contrast: ColorSchemeContrast,",
+        "        highContrast fallbackHighContrast: ToneAdaptiveColor",
+        "    ) -> Color {",
+        "        let target = contrast == .increased ? fallbackHighContrast : self",
+        "        return target.color(for: colorScheme)",
+        "    }",
+        "",
         "    #if canImport(UIKit)",
         "    public var adaptiveColor: Color {",
+        "        adaptiveColor(highContrast: nil)",
+        "    }",
+        "",
+        "    public func adaptiveColor(highContrast: ToneAdaptiveColor?) -> Color {",
         "        let lightValue = light",
         "        let darkValue = dark",
+        "        let hcLight = highContrast?.light",
+        "        let hcDark = highContrast?.dark",
         "        return Color(UIColor { traits in",
-        "            let active = traits.userInterfaceStyle == .dark ? darkValue : lightValue",
-        "            if let r = active.p3Red, let g = active.p3Green, let b = active.p3Blue {",
+        "            let isDark = traits.userInterfaceStyle == .dark",
+        "            let active: ToneColorValue",
+        "            if traits.accessibilityContrast == .high,",
+        "               let hc = (isDark ? hcDark : hcLight) {",
+        "                active = hc",
+        "            } else {",
+        "                active = isDark ? darkValue : lightValue",
+        "            }",
+        "            if traits.displayGamut == .P3,",
+        "               let r = active.p3Red,",
+        "               let g = active.p3Green,",
+        "               let b = active.p3Blue {",
         "                return UIColor(displayP3Red: r, green: g, blue: b, alpha: active.alpha)",
         "            }",
         "            return UIColor(",
@@ -569,6 +708,25 @@ def generate_swift(data: dict[str, Any]) -> str:
         "        self.lineHeight = lineHeight",
         "        self.weight = weight",
         "        self.letterSpacingEm = letterSpacingEm",
+        "    }",
+        "}",
+        "",
+        "public struct ToneElevationSpec: Sendable, Hashable {",
+        "    public let lightShadowAlpha: Double",
+        "    public let darkShadowAlpha: Double",
+        "    public let blurRadius: CGFloat",
+        "    public let offsetY: CGFloat",
+        "",
+        "    public init(",
+        "        lightShadowAlpha: Double,",
+        "        darkShadowAlpha: Double,",
+        "        blurRadius: CGFloat,",
+        "        offsetY: CGFloat",
+        "    ) {",
+        "        self.lightShadowAlpha = lightShadowAlpha",
+        "        self.darkShadowAlpha = darkShadowAlpha",
+        "        self.blurRadius = blurRadius",
+        "        self.offsetY = offsetY",
         "    }",
         "}",
         "",
@@ -597,7 +755,7 @@ def generate_swift(data: dict[str, Any]) -> str:
         "    }",
         "",
         "    public var animation: Animation {",
-        "        .spring(duration: response, bounce: bounce)",
+        "        .spring(response: response, dampingFraction: dampingFraction)",
         "    }",
         "}",
         "",
@@ -607,8 +765,14 @@ def generate_swift(data: dict[str, Any]) -> str:
         "    public static let superellipseExponent: CGFloat = 1.75",
         f"    public static let cornerSmoothing: CGFloat = {fmt_float(corner_smoothing)}",
         "",
-        "    public enum Colors: Sendable {",
     ]
+    if neutral_scale:
+        lines.append("    public enum NeutralScale: Sendable {")
+        for key, c in neutral_scale.items():
+            lines.append(f"        public static let {safe_swift_ident(key)} = {_swift_color_value_expr(c)}")
+        lines.extend(["    }", ""])
+
+    lines.append("    public enum Colors: Sendable {")
     for key in color_keys:
         ident = safe_swift_ident(key)
         lines.append(
@@ -620,8 +784,15 @@ def generate_swift(data: dict[str, Any]) -> str:
     lines.extend([
         "    }",
         "",
-        "    public enum Spacing: Sendable {",
     ])
+
+    if media_glass_metrics:
+        lines.append("    public enum MediaGlass: Sendable {")
+        for key, val in media_glass_metrics.items():
+            lines.append(f"        public static let {safe_swift_ident(key)}: CGFloat = {fmt_float(val)}")
+        lines.extend(["    }", ""])
+
+    lines.append("    public enum Spacing: Sendable {")
     for key, val in spacing.items():
         lines.append(f"        public static let {safe_swift_ident(key)}: CGFloat = {fmt_float(val)}")
     lines.extend([
@@ -654,8 +825,28 @@ def generate_swift(data: dict[str, Any]) -> str:
     lines.extend([
         "    }",
         "",
-        "    public enum Motion: Sendable {",
     ])
+
+    if elevation_levels or elevation_z:
+        lines.append("    public enum Elevation: Sendable {")
+        for key, lv in elevation_levels.items():
+            lines.append(
+                f"        public static let {safe_swift_ident(key)} = ToneElevationSpec("
+                f"lightShadowAlpha: {fmt_float(lv['light_alpha'])}, "
+                f"darkShadowAlpha: {fmt_float(lv['dark_alpha'])}, "
+                f"blurRadius: {fmt_float(lv['blur'])}, "
+                f"offsetY: {fmt_float(lv['offset_y'])})"
+            )
+        if elevation_z:
+            if elevation_levels:
+                lines.append("")
+            lines.append("        public enum ZIndex: Sendable {")
+            for key, zv in elevation_z.items():
+                lines.append(f"            public static let {safe_swift_ident(key)}: Double = {fmt_float(zv)}")
+            lines.append("        }")
+        lines.extend(["    }", ""])
+
+    lines.append("    public enum Motion: Sendable {")
     for key, sp in springs.items():
         lines.append(
             f"        public static let {safe_swift_ident(key)} = ToneSpringPreset("
@@ -666,6 +857,24 @@ def generate_swift(data: dict[str, Any]) -> str:
             f"damping: {fmt_float(float(sp['damping']))}, "
             f"settleMs: {int(sp['duration_ms'])})"
         )
+    if motion_contract:
+        lines.append("")
+        lines.append("        public enum Contract: Sendable {")
+        for key, cv in motion_contract.items():
+            lines.append(f"            public static let {safe_swift_ident(key)}: CGFloat = {fmt_float(cv)}")
+        lines.append("        }")
+    if durations_ms:
+        lines.append("")
+        lines.append("        public enum DurationsMs: Sendable {")
+        for key, dv in durations_ms.items():
+            lines.append(f"            public static let {safe_swift_ident(key)}: Int = {dv}")
+        lines.append("        }")
+    if press_scale:
+        lines.append("")
+        lines.append("        public enum PressScale: Sendable {")
+        for key, pv in press_scale.items():
+            lines.append(f"            public static let {safe_swift_ident(key)}: CGFloat = {fmt_float(pv)}")
+        lines.append("        }")
     lines.extend([
         "    }",
         "}",

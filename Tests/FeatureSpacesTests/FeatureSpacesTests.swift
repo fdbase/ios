@@ -199,4 +199,47 @@ struct FeatureSpacesTests {
         #expect(vm.previewFile?.path == "docs/release.md")
         #expect(vm.previewFile?.content == "1. 跑全量单测")
     }
+
+    @MainActor
+    @Test("Resolves human-readable spaceDisplayName and routes non-file search hits via resourceURI / routeHint deep links")
+    func humanSpaceDisplayNameAndNonFileSearchHitRouting() async {
+        let api = MockSpacesAPIClient()
+        let cache = MockSpacesCache()
+        var openedDeepLinks: [String] = []
+
+        let approvalHit = SearchHit(
+            id: "h_appr",
+            spaceSlug: "eng",
+            path: nil,
+            title: "数据库变更审批",
+            snippet: "待审批申请",
+            resourceURI: "fdb://approvals/appr_77"
+        )
+        let chatRouteHit = SearchHit(
+            id: "h_chat",
+            spaceSlug: "eng",
+            path: nil,
+            title: "架构讨论记录",
+            snippet: "上周会议纪要",
+            routeHint: "/conversations/conv_88"
+        )
+
+        await api.configure(
+            spaces: [SpaceSummary(id: "sp1", slug: "eng", name: "工程知识库")],
+            searchHits: [approvalHit, chatRouteHit]
+        )
+
+        let vm = SpacesViewModel(
+            endpoint: endpoint,
+            apiClient: api,
+            offlineCacheStore: cache,
+            onOpenDeepLink: { openedDeepLinks.append($0) }
+        )
+        await vm.loadSpaces()
+        #expect(vm.spaceDisplayName(for: "eng") == "工程知识库")
+
+        await vm.openSearchHit(approvalHit)
+        await vm.openSearchHit(chatRouteHit)
+        #expect(openedDeepLinks == ["fdb://approvals/appr_77", "fdb://chat/conv_88"])
+    }
 }

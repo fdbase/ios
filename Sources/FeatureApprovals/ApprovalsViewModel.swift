@@ -38,6 +38,9 @@ public final class ApprovalsViewModel {
     public var feedbackMessage: String?
     public var error: HumanError?
 
+    public private(set) var lastCompletedDecisionAction: ApprovalDecisionAction?
+    public private(set) var completedDecisionCounter: Int = 0
+
     private let endpoint: ServerEndpoint
     private let apiClient: any FDBAPIClientProtocol
     private let offlineCacheStore: any OfflineCacheStoreProtocol
@@ -204,9 +207,23 @@ public final class ApprovalsViewModel {
             do {
                 let verified = try await biometricAuth.authenticate(reason: "确认\(actionLabel)：\(approval.title)")
                 if !verified {
+                    error = HumanError(
+                        title: "未完成身份验证",
+                        message: "高风险审批需通过面容或指纹验证后才能提交，请重试。",
+                        recoveryAction: .retry,
+                        diagnostic: "biometric_not_verified",
+                        isRetryable: true
+                    )
                     return
                 }
             } catch {
+                self.error = HumanError(
+                    title: "身份验证未能完成",
+                    message: "无法完成本机生物识别验证，请检查系统面容或指纹设置后重试。",
+                    recoveryAction: .retry,
+                    diagnostic: "biometric_auth_error",
+                    isRetryable: true
+                )
                 return
             }
         }
@@ -217,6 +234,7 @@ public final class ApprovalsViewModel {
     public func submitDecision(_ action: ApprovalDecisionAction) async {
         guard let approval = selectedApproval, !isOffline, !isSubmittingDecision else { return }
 
+        let wasInLoadedList = items.contains { $0.id == approval.id }
         let idempotencyKey = idempotencyKeyGenerator()
         let trimmedNote = decisionNote.trimmingCharacters(in: .whitespacesAndNewlines)
         let noteValue = trimmedNote.isEmpty ? nil : trimmedNote
@@ -266,14 +284,30 @@ public final class ApprovalsViewModel {
             if filter == .pending {
                 updatedItems = updatedItems.filter { $0.status == .pending }
             }
-            try? await offlineCacheStore.cacheApprovals(updatedItems, for: endpoint.serverID)
+            if wasInLoadedList {
+                try? await offlineCacheStore.cacheApprovals(updatedItems, for: endpoint.serverID)
+            }
 
-            let pendingCount = updatedItems.filter { $0.status == .pending }.count
+            let pendingCount: Int
+            if wasInLoadedList {
+                pendingCount = updatedItems.filter { $0.status == .pending }.count
+            } else if let summary = try? await apiClient.fetchApprovalCount(
+                endpoint: endpoint,
+                status: "pending",
+                spaceSlug: nil
+            ) {
+                pendingCount = max(summary.pending, summary.count)
+            } else {
+                pendingCount = updatedItems.filter { $0.status == .pending }.count
+            }
+
             items = updatedItems
             selectedApproval = updatedApproval
             timeline = refreshedTimeline
             decisionNote = ""
             isSubmittingDecision = false
+            lastCompletedDecisionAction = action
+            completedDecisionCounter += 1
             feedbackMessage = action == .approve ? "已批准该项申请" : "已拒绝该项申请"
             error = nil
             onPendingCountChanged?(pendingCount)
@@ -293,5 +327,92 @@ public final class ApprovalsViewModel {
 
     public func clearFeedback() {
         feedbackMessage = nil
+    }
+
+    /// Extracts structured `before -> after` payload diffs into a native `DiffReviewBlock` for HITL inspection.
+    public static func extractDiffReviewBlock(from approval: ApprovalItem) -> ToneIRBlock? {
+        guard let payload = approval.payload, !payload.isEmpty else { return nil }
+        var diffItems: [[String: AnyJSONValue]] = []
+
+        let arrayKeys = ["diff", "diffs", "changes"]
+        for key in arrayKeys {
+            if let arr = payload[key]?.arrayValue {
+                for element in arr {
+                    guard let obj = element.objectValue else { continue }
+                    let beforeVal = obj["before"] ?? obj["old"] ?? obj["from"]
+                    let afterVal = obj["after"] ?? obj["new"] ?? obj["to"]
+                    guard beforeVal != nil || afterVal != nil else { continue }
+                    let rawLabel = obj["label"]?.displayString
+                        ?? obj["field"]?.displayString
+                        ?? obj["field_key"]?.displayString
+                        ?? "变更项"
+                    diffItems.append([
+                        "label": .string(HumanFormat.approvalParameterLabel(rawLabel)),
+                        "before": .string(beforeVal?.displayString ?? "—"),
+                        "after": .string(afterVal?.displayString ?? "—"),
+                    ])
+                }
+            }
+        }
+
+        if diffItems.isEmpty,
+           let beforeRoot = payload["before"] ?? payload["old"],
+           let afterRoot = payload["after"] ?? payload["new"] {
+            if let beforeObj = beforeRoot.objectValue, let afterObj = afterRoot.objectValue {
+                let allKeys = Set(beforeObj.keys).union(afterObj.keys).sorted()
+                for key in allKeys {
+                    let bStr = beforeObj[key]?.displayString ?? "—"
+                    let aStr = afterObj[key]?.displayString ?? "—"
+                    guard bStr != aStr else { continue }
+                    diffItems.append([
+                        "label": .string(HumanFormat.approvalParameterLabel(key)),
+                        "before": .string(bStr),
+                        "after": .string(aStr),
+                    ])
+                }
+            } else {
+                let bStr = beforeRoot.displayString
+                let aStr = afterRoot.displayString
+                if bStr != aStr {
+                    diffItems.append([
+                        "label": .string("变更值"),
+                        "before": .string(bStr),
+                        "after": .string(aStr),
+                    ])
+                }
+            }
+        }
+
+        guard !diffItems.isEmpty else { return nil }
+        return ToneIRBlock(
+            id: "appr_diff_\(approval.id)",
+            type: "DiffReviewBlock",
+            title: "变更内容对比",
+            items: diffItems
+        )
+    }
+
+    public static func formattedExpiryBadge(
+        expiresAt: String?,
+        now: Date = Date()
+    ) -> (label: String, isUrgent: Bool)? {
+        guard let raw = expiresAt?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let date = HumanFormat.parseISO8601(raw) else {
+            return nil
+        }
+        let deltaSeconds = date.timeIntervalSince(now)
+        if deltaSeconds <= 0 {
+            return ("已过期", true)
+        }
+        let minutes = Int((deltaSeconds / 60.0).rounded(.up))
+        if minutes < 60 {
+            return ("剩余 \(max(1, minutes)) 分钟到期", true)
+        }
+        let hours = minutes / 60
+        if hours < 24 {
+            return ("剩余 \(hours) 小时到期", hours <= 3)
+        }
+        return ("有效期至 \(HumanFormat.shortDateTime(date))", false)
     }
 }

@@ -11,6 +11,7 @@ public enum ToneCardElevation: Sendable, Hashable {
 public struct ToneCard<Content: View>: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let elevation: ToneCardElevation
     private let padding: CGFloat
@@ -47,7 +48,11 @@ public struct ToneCard<Content: View>: View {
                         .padding(.horizontal, radius * 0.5)
                 }
             }
-            .toneBorder(theme.colors.border.color(for: colorScheme), radius: radius, lineWidth: 1.0)
+            .toneBorder(
+                theme.colors.borderColor(subtle: false, for: colorScheme, contrast: colorSchemeContrast),
+                radius: radius,
+                lineWidth: 1.0
+            )
     }
 }
 
@@ -55,6 +60,7 @@ public struct ToneCard<Content: View>: View {
 public struct ToneDivider: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let subtle: Bool
 
@@ -64,11 +70,7 @@ public struct ToneDivider: View {
 
     public var body: some View {
         Rectangle()
-            .fill(
-                subtle
-                    ? theme.colors.borderSubtle.color(for: colorScheme)
-                    : theme.colors.border.color(for: colorScheme)
-            )
+            .fill(theme.colors.borderColor(subtle: subtle, for: colorScheme, contrast: colorSchemeContrast))
             .frame(height: subtle ? 0.5 : 1.0)
             .accessibilityHidden(true)
     }

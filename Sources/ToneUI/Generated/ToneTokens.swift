@@ -59,17 +59,46 @@ public struct ToneAdaptiveColor: Sendable, Hashable {
         self.dark = dark
     }
 
+    public func value(for colorScheme: ColorScheme) -> ToneColorValue {
+        colorScheme == .dark ? dark : light
+    }
+
     public func color(for colorScheme: ColorScheme) -> Color {
         colorScheme == .dark ? dark.color : light.color
     }
 
+    public func color(
+        for colorScheme: ColorScheme,
+        contrast: ColorSchemeContrast,
+        highContrast fallbackHighContrast: ToneAdaptiveColor
+    ) -> Color {
+        let target = contrast == .increased ? fallbackHighContrast : self
+        return target.color(for: colorScheme)
+    }
+
     #if canImport(UIKit)
     public var adaptiveColor: Color {
+        adaptiveColor(highContrast: nil)
+    }
+
+    public func adaptiveColor(highContrast: ToneAdaptiveColor?) -> Color {
         let lightValue = light
         let darkValue = dark
+        let hcLight = highContrast?.light
+        let hcDark = highContrast?.dark
         return Color(UIColor { traits in
-            let active = traits.userInterfaceStyle == .dark ? darkValue : lightValue
-            if let r = active.p3Red, let g = active.p3Green, let b = active.p3Blue {
+            let isDark = traits.userInterfaceStyle == .dark
+            let active: ToneColorValue
+            if traits.accessibilityContrast == .high,
+               let hc = (isDark ? hcDark : hcLight) {
+                active = hc
+            } else {
+                active = isDark ? darkValue : lightValue
+            }
+            if traits.displayGamut == .P3,
+               let r = active.p3Red,
+               let g = active.p3Green,
+               let b = active.p3Blue {
                 return UIColor(displayP3Red: r, green: g, blue: b, alpha: active.alpha)
             }
             return UIColor(
@@ -94,6 +123,25 @@ public struct ToneTypeScaleSpec: Sendable, Hashable {
         self.lineHeight = lineHeight
         self.weight = weight
         self.letterSpacingEm = letterSpacingEm
+    }
+}
+
+public struct ToneElevationSpec: Sendable, Hashable {
+    public let lightShadowAlpha: Double
+    public let darkShadowAlpha: Double
+    public let blurRadius: CGFloat
+    public let offsetY: CGFloat
+
+    public init(
+        lightShadowAlpha: Double,
+        darkShadowAlpha: Double,
+        blurRadius: CGFloat,
+        offsetY: CGFloat
+    ) {
+        self.lightShadowAlpha = lightShadowAlpha
+        self.darkShadowAlpha = darkShadowAlpha
+        self.blurRadius = blurRadius
+        self.offsetY = offsetY
     }
 }
 
@@ -122,7 +170,7 @@ public struct ToneSpringPreset: Sendable, Hashable {
     }
 
     public var animation: Animation {
-        .spring(duration: response, bounce: bounce)
+        .spring(response: response, dampingFraction: dampingFraction)
     }
 }
 
@@ -131,6 +179,23 @@ public enum ToneTokens: Sendable {
     public static let brandCode: String = "TN-BRAND-111"
     public static let superellipseExponent: CGFloat = 1.75
     public static let cornerSmoothing: CGFloat = 0.65
+
+    public enum NeutralScale: Sendable {
+        public static let n0 = ToneColorValue(hex: "#FFFFFF", srgbRed: 1.0, srgbGreen: 1.0, srgbBlue: 1.0, alpha: 1.0, p3Red: 1.0, p3Green: 1.0, p3Blue: 1.0)
+        public static let n50 = ToneColorValue(hex: "#FAFAFA", srgbRed: 0.9804, srgbGreen: 0.9804, srgbBlue: 0.9804, alpha: 1.0, p3Red: 0.9804, p3Green: 0.9804, p3Blue: 0.9804)
+        public static let n100 = ToneColorValue(hex: "#F4F4F5", srgbRed: 0.9569, srgbGreen: 0.9569, srgbBlue: 0.9608, alpha: 1.0, p3Red: 0.9569, p3Green: 0.9569, p3Blue: 0.9604)
+        public static let n150 = ToneColorValue(hex: "#EBEBEE", srgbRed: 0.9216, srgbGreen: 0.9216, srgbBlue: 0.9333, alpha: 1.0, p3Red: 0.9216, p3Green: 0.9216, p3Blue: 0.9323)
+        public static let n200 = ToneColorValue(hex: "#E4E4E7", srgbRed: 0.8941, srgbGreen: 0.8941, srgbBlue: 0.9059, alpha: 1.0, p3Red: 0.8941, p3Green: 0.8941, p3Blue: 0.9048)
+        public static let n300 = ToneColorValue(hex: "#D4D4D8", srgbRed: 0.8314, srgbGreen: 0.8314, srgbBlue: 0.8471, alpha: 1.0, p3Red: 0.8314, p3Green: 0.8314, p3Blue: 0.8457)
+        public static let n400 = ToneColorValue(hex: "#A1A1AA", srgbRed: 0.6314, srgbGreen: 0.6314, srgbBlue: 0.6667, alpha: 1.0, p3Red: 0.6314, p3Green: 0.6314, p3Blue: 0.6636)
+        public static let n500 = ToneColorValue(hex: "#71717A", srgbRed: 0.4431, srgbGreen: 0.4431, srgbBlue: 0.4784, alpha: 1.0, p3Red: 0.4431, p3Green: 0.4431, p3Blue: 0.4754)
+        public static let n600 = ToneColorValue(hex: "#52525B", srgbRed: 0.3216, srgbGreen: 0.3216, srgbBlue: 0.3569, alpha: 1.0, p3Red: 0.3216, p3Green: 0.3216, p3Blue: 0.3539)
+        public static let n700 = ToneColorValue(hex: "#3F3F46", srgbRed: 0.2471, srgbGreen: 0.2471, srgbBlue: 0.2745, alpha: 1.0, p3Red: 0.2471, p3Green: 0.2471, p3Blue: 0.2722)
+        public static let n800 = ToneColorValue(hex: "#27272A", srgbRed: 0.1529, srgbGreen: 0.1529, srgbBlue: 0.1647, alpha: 1.0, p3Red: 0.1529, p3Green: 0.1529, p3Blue: 0.1637)
+        public static let n850 = ToneColorValue(hex: "#1C1C1F", srgbRed: 0.1098, srgbGreen: 0.1098, srgbBlue: 0.1216, alpha: 1.0, p3Red: 0.1098, p3Green: 0.1098, p3Blue: 0.1206)
+        public static let n900 = ToneColorValue(hex: "#141416", srgbRed: 0.0784, srgbGreen: 0.0784, srgbBlue: 0.0863, alpha: 1.0, p3Red: 0.0784, p3Green: 0.0784, p3Blue: 0.0856)
+        public static let n950 = ToneColorValue(hex: "#0A0A0B", srgbRed: 0.0392, srgbGreen: 0.0392, srgbBlue: 0.0431, alpha: 1.0, p3Red: 0.0392, p3Green: 0.0392, p3Blue: 0.0428)
+    }
 
     public enum Colors: Sendable {
         public static let accent = ToneAdaptiveColor(
@@ -515,6 +580,12 @@ public enum ToneTokens: Sendable {
         )
     }
 
+    public enum MediaGlass: Sendable {
+        public static let blurRadius: CGFloat = 16.0
+        public static let saturateLightPct: CGFloat = 145.0
+        public static let saturateDarkPct: CGFloat = 135.0
+    }
+
     public enum Spacing: Sendable {
         public static let space0_5: CGFloat = 2.0
         public static let space1: CGFloat = 4.0
@@ -558,6 +629,7 @@ public enum ToneTokens: Sendable {
         public static let iconStrokePtDp: CGFloat = 1.5
         public static let iosMinPt: CGFloat = 44.0
         public static let mobileHeaderHeight: CGFloat = 52.0
+        public static let mobileInteractiveMinHeight: CGFloat = 44.0
         public static let mobileTabBarHeight: CGFloat = 56.0
         public static let sheetHandleHeight: CGFloat = 4.0
         public static let sheetHandleWidth: CGFloat = 36.0
@@ -575,11 +647,55 @@ public enum ToneTokens: Sendable {
         public static let xs = ToneTypeScaleSpec(size: 12.0, lineHeight: 15.6, weight: 500, letterSpacingEm: 0.0)
     }
 
+    public enum Elevation: Sendable {
+        public static let card = ToneElevationSpec(lightShadowAlpha: 0.035, darkShadowAlpha: 0.32, blurRadius: 3.0, offsetY: 1.0)
+        public static let modal = ToneElevationSpec(lightShadowAlpha: 0.13, darkShadowAlpha: 0.64, blurRadius: 44.0, offsetY: 20.0)
+        public static let popover = ToneElevationSpec(lightShadowAlpha: 0.11, darkShadowAlpha: 0.56, blurRadius: 28.0, offsetY: 12.0)
+        public static let sm = ToneElevationSpec(lightShadowAlpha: 0.06, darkShadowAlpha: 0.42, blurRadius: 10.0, offsetY: 4.0)
+
+        public enum ZIndex: Sendable {
+            public static let base: Double = 0.0
+            public static let sticky: Double = 20.0
+            public static let header: Double = 30.0
+            public static let dock: Double = 40.0
+            public static let modal: Double = 50.0
+            public static let popover: Double = 60.0
+            public static let toast: Double = 70.0
+            public static let tooltip: Double = 80.0
+        }
+    }
+
     public enum Motion: Sendable {
         public static let fluid = ToneSpringPreset(response: 0.283, dampingFraction: 0.9, bounce: 0.1003, stiffness: 420.0, damping: 34.0, settleMs: 260)
         public static let gentle = ToneSpringPreset(response: 0.351, dampingFraction: 0.95, bounce: 0.0497, stiffness: 320.0, damping: 34.0, settleMs: 370)
         public static let pressRelease = ToneSpringPreset(response: 0.196, dampingFraction: 0.802, bounce: 0.1982, stiffness: 720.0, damping: 36.0, settleMs: 230)
         public static let snappy = ToneSpringPreset(response: 0.261, dampingFraction: 0.878, bounce: 0.1217, stiffness: 520.0, damping: 38.0, settleMs: 240)
         public static let tactile = ToneSpringPreset(response: 0.251, dampingFraction: 0.75, bounce: 0.25, stiffness: 500.0, damping: 30.0, settleMs: 290)
+
+        public enum Contract: Sendable {
+            public static let pageEnterMs: CGFloat = 180.0
+            public static let pageExitMs: CGFloat = 120.0
+            public static let pageTravelPtDp: CGFloat = 14.0
+            public static let uiMaxMs: CGFloat = 250.0
+        }
+
+        public enum DurationsMs: Sendable {
+            public static let control: Int = 160
+            public static let instant: Int = 75
+            public static let micro: Int = 110
+            public static let pageEnter: Int = 180
+            public static let pageExit: Int = 120
+            public static let panel: Int = 220
+            public static let pressIn: Int = 90
+            public static let pressOut: Int = 230
+            public static let sheet: Int = 300
+            public static let surface: Int = 220
+        }
+
+        public enum PressScale: Sendable {
+            public static let button: CGFloat = 0.98
+            public static let card: CGFloat = 0.99
+            public static let icon: CGFloat = 0.95
+        }
     }
 }

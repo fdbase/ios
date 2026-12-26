@@ -1,16 +1,54 @@
 import FDBCore
 import Foundation
 import ToneIR
+import ToneUI
 
 public struct ChatMessageUIItem: Sendable, Equatable, Hashable, Identifiable {
-    public var id: String { message.id }
+    public var id: String { uiID }
+    public let uiID: String
     public let message: ChatMessage
     public let inlineToneIR: ToneIRDocument?
+    public let validatedToneIR: ToneIRValidatedDocument?
+    public let markdownBlocks: [ToneMarkdownBlock]
+    public let isPendingOfflineOutbox: Bool
+    public let outboxIdempotencyKey: String?
 
-    public init(message: ChatMessage, inlineToneIR: ToneIRDocument? = nil) {
+    public init(
+        message: ChatMessage,
+        inlineToneIR: ToneIRDocument? = nil,
+        uiID: String? = nil,
+        markdownBlocks: [ToneMarkdownBlock]? = nil,
+        validatedToneIR: ToneIRValidatedDocument? = nil,
+        isPendingOfflineOutbox: Bool = false,
+        outboxIdempotencyKey: String? = nil
+    ) {
+        self.uiID = uiID ?? message.id
         self.message = message
         self.inlineToneIR = inlineToneIR
+        if let validatedToneIR {
+            self.validatedToneIR = validatedToneIR
+        } else if let inlineToneIR,
+                  case let .success(validated) = ToneIRValidatedDocument.validate(inlineToneIR) {
+            self.validatedToneIR = validated
+        } else {
+            self.validatedToneIR = nil
+        }
+        if let markdownBlocks {
+            self.markdownBlocks = markdownBlocks
+        } else if message.role != .user && !message.content.isEmpty {
+            self.markdownBlocks = ToneMarkdownParser.parse(message.content)
+        } else {
+            self.markdownBlocks = []
+        }
+        self.isPendingOfflineOutbox = isPendingOfflineOutbox
+        self.outboxIdempotencyKey = outboxIdempotencyKey
     }
+}
+
+private struct OfflineChatDraftPayload: Codable, Sendable, Equatable {
+    let conversationID: String
+    let content: String
+    let optimisticMessageID: String
 }
 
 @Observable
@@ -31,6 +69,7 @@ public final class ChatViewModel {
     public let conversationID: String
     public var title: String
     public var messages: [ChatMessageUIItem] = []
+    public private(set) var streamingTurn: StreamingTurnBuffer?
     public var composerInput: String = ""
     public var isLoading: Bool = false
     public var isSending: Bool = false
@@ -46,17 +85,23 @@ public final class ChatViewModel {
     public private(set) var lastMarkedReadSeq: Int64?
     public let toneIRActionSession: ToneIRActionSession
 
+    public var pendingOfflineDraftCount: Int {
+        messages.filter(\.isPendingOfflineOutbox).count
+    }
+
     private let endpoint: ServerEndpoint
     private let apiClient: any FDBAPIClientProtocol
     private let sseClient: any FDBSSEClientProtocol
     private let offlineCacheStore: any OfflineCacheStoreProtocol
     private let readReceiptDebounceNanoseconds: UInt64
+    private let streamCoalesceNanoseconds: UInt64
     private let onSessionRevoked: (@MainActor () -> Void)?
     private let onOpenDeepLink: (@MainActor (String) -> Void)?
     private let onOpenExternalURL: (@MainActor (String) -> Void)?
 
     private var sseTask: Task<Void, Never>?
     private var readReceiptTask: Task<Void, Never>?
+    private var inlineToneIRByMessageKey: [String: ToneIRDocument] = [:]
 
     public init(
         endpoint: ServerEndpoint,
@@ -66,6 +111,7 @@ public final class ChatViewModel {
         offlineCacheStore: any OfflineCacheStoreProtocol,
         initialTitle: String = "对话",
         readReceiptDebounceNanoseconds: UInt64 = 350_000_000,
+        streamCoalesceNanoseconds: UInt64 = StreamingTurnBuffer.defaultCoalesceNanoseconds,
         onSessionRevoked: (@MainActor () -> Void)? = nil,
         onOpenDeepLink: (@MainActor (String) -> Void)? = nil,
         onOpenExternalURL: (@MainActor (String) -> Void)? = nil
@@ -77,6 +123,7 @@ public final class ChatViewModel {
         self.offlineCacheStore = offlineCacheStore
         self.title = initialTitle
         self.readReceiptDebounceNanoseconds = readReceiptDebounceNanoseconds
+        self.streamCoalesceNanoseconds = streamCoalesceNanoseconds
         self.onSessionRevoked = onSessionRevoked
         self.onOpenDeepLink = onOpenDeepLink
         self.onOpenExternalURL = onOpenExternalURL
@@ -105,7 +152,8 @@ public final class ChatViewModel {
                 limit: nil
             )
             try? await offlineCacheStore.cacheMessages(fetched, conversationID: conversationID, for: endpoint.serverID)
-            messages = fetched.map { ChatMessageUIItem(message: $0) }
+            let pendingDraftItems = await readPendingOfflineDraftUIItems()
+            messages = fetched.map { makeRestoredUIItem(from: $0) } + pendingDraftItems
             if let maxSeq = fetched.compactMap(\.seq).max() {
                 updateLastSeq(maxSeq)
                 updateLastMessageSeq(maxSeq)
@@ -115,6 +163,10 @@ public final class ChatViewModel {
             isOffline = false
             isChatPluginUnavailable = false
             error = nil
+
+            if !pendingDraftItems.isEmpty {
+                await flushPendingOutboxDrafts()
+            }
         } catch {
             if await isHubChatPluginAbsent(for: error) {
                 isLoading = false
@@ -126,16 +178,15 @@ public final class ChatViewModel {
             let presented = HumanError.present(anyError: error)
             if presented.recoveryAction == .signInAgain {
                 isLoading = false
-                sessionRevoked = true
-                self.error = presented
-                onSessionRevoked?()
+                handleRevokedSession(presented: presented)
                 return
             }
             let cached = (try? await offlineCacheStore.readMessages(conversationID: conversationID, for: endpoint.serverID)) ?? []
-            messages = cached.map { ChatMessageUIItem(message: $0) }
+            let pendingDraftItems = await readPendingOfflineDraftUIItems()
+            messages = cached.map { makeRestoredUIItem(from: $0) } + pendingDraftItems
             isLoading = false
             isOffline = true
-            self.error = cached.isEmpty ? presented : nil
+            self.error = (cached.isEmpty && pendingDraftItems.isEmpty) ? presented : nil
         }
     }
 
@@ -151,114 +202,116 @@ public final class ChatViewModel {
             content: trimmed
         )
 
+        if isOffline {
+            composerInput = ""
+            error = nil
+            await enqueueOfflineDraft(message: optimistic, uiID: optimisticID)
+            return
+        }
+
         composerInput = ""
         isSending = true
         error = nil
-        messages.append(ChatMessageUIItem(message: optimistic))
+        messages.append(ChatMessageUIItem(message: optimistic, uiID: optimisticID))
 
-        do {
-            let result = try await apiClient.sendMessage(
-                endpoint: endpoint,
-                conversationID: conversationID,
-                request: SendMessageRequest(content: trimmed, message: trimmed)
-            )
-            if let serverUserMsg = result.userMessage {
-                messages = messages.map { item in
-                    item.message.id == optimisticID ? ChatMessageUIItem(message: serverUserMsg) : item
+        await performOnlineSend(content: trimmed, optimisticMessage: optimistic, uiID: optimisticID)
+    }
+
+    /// Replays queued offline `.chatMessageDraft` items for this conversation in FIFO order.
+    public func flushPendingOutboxDrafts() async {
+        guard !isSending, !sessionRevoked, !isChatPluginUnavailable else { return }
+        let allPending = (try? await offlineCacheStore.listPendingOutboxMutations(for: endpoint.serverID)) ?? []
+        let matching = allPending
+            .filter { $0.mutationType == .chatMessageDraft }
+            .sorted { $0.createdAtEpochMs < $1.createdAtEpochMs }
+            .compactMap { mutation -> (OutboxMutation, OfflineChatDraftPayload)? in
+                guard let data = mutation.payloadJSON.data(using: .utf8),
+                      let payload = try? JSONDecoder().decode(OfflineChatDraftPayload.self, from: data),
+                      payload.conversationID == conversationID else {
+                    return nil
                 }
-            }
-            if let updatedTitle = result.conversation?.title.trimmingCharacters(in: .whitespacesAndNewlines),
-               !updatedTitle.isEmpty {
-                title = updatedTitle
-            }
-            if let responseSeq = result.lastSeq ?? result.userMessage?.seq {
-                updateLastSeq(responseSeq)
+                return (mutation, payload)
             }
 
-            if let existingRun = result.run {
-                isSending = false
-                isStreaming = true
-                activeRunID = existingRun.id
-                startSSEStream(runID: existingRun.id)
-                return
-            }
+        guard !matching.isEmpty else { return }
 
-            // workspace-hub-chat POST /conversations/{id}/messages appends the user message only;
-            // trigger headless AI inference via POST /conversations/{id}/trigger-run.
+        for (index, pair) in matching.enumerated() {
+            let (mutation, payload) = pair
+            let isLastDraft = index == matching.count - 1
+            isSending = true
             do {
-                let triggerResult = try await apiClient.triggerConversationAgentRun(
+                let result = try await apiClient.sendMessage(
                     endpoint: endpoint,
                     conversationID: conversationID,
-                    request: TriggerAgentRunRequest(prompt: trimmed)
+                    request: SendMessageRequest(content: payload.content, message: payload.content)
                 )
-                let runStatus = triggerResult.run.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let triggeredRunID = triggerResult.run.id.isEmpty ? nil : triggerResult.run.id
-                if let replyMsg = triggerResult.message,
-                   let replySeq = replyMsg.seq {
-                    updateLastSeq(replySeq)
-                    updateLastMessageSeq(replySeq)
-                }
+                try? await offlineCacheStore.removeOutboxMutation(idempotencyKey: mutation.idempotencyKey)
+                isOffline = false
+                error = nil
 
-                if (runStatus == "completed" || runStatus == "complete"),
-                   let replyMsg = triggerResult.message,
-                   !replyMsg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    isSending = false
-                    isStreaming = false
-                    activeRunID = nil
-                    messages.append(ChatMessageUIItem(message: replyMsg))
-                    try? await offlineCacheStore.cacheMessages(
-                        messages.map(\.message),
-                        conversationID: conversationID,
-                        for: endpoint.serverID
-                    )
-                    if let readSeq = replyMsg.seq ?? lastMessageSeq {
-                        scheduleMarkConversationRead(lastReadSeq: readSeq)
+                let resolvedMsg = result.userMessage ?? ChatMessage(
+                    id: payload.optimisticMessageID,
+                    conversationID: conversationID,
+                    role: .user,
+                    content: payload.content
+                )
+                if messages.contains(where: { $0.outboxIdempotencyKey == mutation.idempotencyKey || $0.uiID == payload.optimisticMessageID }) {
+                    messages = messages.map { item in
+                        if item.outboxIdempotencyKey == mutation.idempotencyKey || item.uiID == payload.optimisticMessageID {
+                            return ChatMessageUIItem(
+                                message: resolvedMsg,
+                                uiID: item.uiID,
+                                isPendingOfflineOutbox: false,
+                                outboxIdempotencyKey: nil
+                            )
+                        }
+                        return item
                     }
-                    return
+                } else {
+                    messages.append(ChatMessageUIItem(message: resolvedMsg, uiID: payload.optimisticMessageID))
                 }
 
-                isSending = false
-                isStreaming = true
-                activeRunID = triggeredRunID
-                startSSEStream(runID: triggeredRunID)
-            } catch let appError as FDBAppError {
-                isSending = false
-                if case .pluginUnavailable = appError {
-                    isStreaming = false
-                    activeRunID = nil
-                    return
+                if let updatedTitle = result.conversation?.title.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !updatedTitle.isEmpty {
+                    title = updatedTitle
                 }
-                let presented = HumanError.present(appError)
+                if let responseSeq = result.lastSeq ?? result.userMessage?.seq {
+                    updateLastSeq(responseSeq)
+                }
+
+                if isLastDraft {
+                    await triggerOrFollowRunAfterSend(result: result, prompt: payload.content)
+                } else {
+                    isSending = false
+                }
+            } catch {
+                isSending = false
+                try? await offlineCacheStore.recordOutboxFailure(
+                    idempotencyKey: mutation.idempotencyKey,
+                    lastError: "draft_replay_failed"
+                )
+                let presented = HumanError.present(anyError: error)
                 if presented.recoveryAction == .signInAgain {
-                    sessionRevoked = true
-                    self.error = presented
-                    onSessionRevoked?()
+                    handleRevokedSession(presented: presented)
+                } else if presented.recoveryAction == .checkNetwork {
+                    isOffline = true
                 } else {
                     self.error = presented
                 }
+                break
             }
-        } catch {
-            if await isHubChatPluginAbsent(for: error) {
-                isSending = false
-                isStreaming = false
-                composerInput = trimmed
-                messages.removeAll { $0.message.id == optimisticID }
-                isChatPluginUnavailable = true
-                self.error = nil
-                return
-            }
-            let presented = HumanError.present(anyError: error)
-            if presented.recoveryAction == .signInAgain {
-                isSending = false
-                sessionRevoked = true
-                self.error = presented
-                onSessionRevoked?()
-            } else {
-                isSending = false
-                composerInput = trimmed
-                messages.removeAll { $0.message.id == optimisticID }
-                self.error = presented
-            }
+        }
+    }
+
+    /// Withdraws a queued offline draft from the local outbox and restores it into `composerInput` if empty.
+    public func cancelOfflineDraft(idempotencyKey: String) async {
+        let existingText = messages.first(where: { $0.outboxIdempotencyKey == idempotencyKey })?.message.content
+        try? await offlineCacheStore.removeOutboxMutation(idempotencyKey: idempotencyKey)
+        messages.removeAll { $0.outboxIdempotencyKey == idempotencyKey }
+        if composerInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let existingText,
+           !existingText.isEmpty {
+            composerInput = existingText
         }
     }
 
@@ -296,9 +349,7 @@ public final class ChatViewModel {
                 }
                 let presented = HumanError.present(anyError: error)
                 if presented.recoveryAction == .signInAgain {
-                    self.sessionRevoked = true
-                    self.error = presented
-                    self.onSessionRevoked?()
+                    self.handleRevokedSession(presented: presented)
                 } else {
                     self.error = presented
                 }
@@ -335,6 +386,7 @@ public final class ChatViewModel {
     public func disconnectStream() {
         sseTask?.cancel()
         sseTask = nil
+        streamingTurn?.cancelPendingFlush()
         readReceiptTask?.cancel()
         readReceiptTask = nil
     }
@@ -374,7 +426,7 @@ public final class ChatViewModel {
     }
 
     /// Processes a single SSE frame with full `fdbased` wire parity (`data` / `data.payload`
-    /// unwrapping, `activeRunID` filtering, dotted events, tool aggregation, and `auth_revoked`).
+    /// unwrapping, `activeRunID` filtering, dotted events, 120Hz delta coalescing, and `auth_revoked`).
     public func handleSSEFrame(_ frame: SSEFrame) async {
         if let seq = frame.seq ?? frame.id.flatMap(Int64.init) {
             updateLastSeq(seq)
@@ -400,14 +452,14 @@ public final class ChatViewModel {
             sseTask?.cancel()
             sseTask = nil
             finalizeStreamingAssistantMessage()
-            sessionRevoked = true
-            error = HumanError(
-                title: "登录状态已失效",
-                message: "为保障数据安全，实时连接已停止，请重新登录。",
-                recoveryAction: .signInAgain,
-                diagnostic: ev
+            handleRevokedSession(
+                presented: HumanError(
+                    title: "登录状态已失效",
+                    message: "为保障数据安全，实时连接已停止，请重新登录。",
+                    recoveryAction: .signInAgain,
+                    diagnostic: ev
+                )
             )
-            onSessionRevoked?()
 
         case "text_delta", "content_delta", "delta", "message_delta", "message":
             let delta = Self.extractString(nestedPayload, keys: ["delta", "text", "content"])
@@ -415,52 +467,27 @@ public final class ChatViewModel {
                 ?? Self.extractString(payloadObj, keys: ["delta", "text", "content"])
                 ?? (!frame.data.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") && !frame.data.isEmpty ? frame.data : nil)
             guard let delta else { return }
-            updateOrCreateStreamingAssistant(runID: frameRunID) { item in
-                ChatMessageUIItem(
-                    message: ChatMessage(
-                        id: item.message.id,
-                        conversationID: item.message.conversationID,
-                        role: .assistant,
-                        content: item.message.content + delta,
-                        thinking: item.message.thinking,
-                        toolCalls: item.message.toolCalls,
-                        createdAt: item.message.createdAt,
-                        runID: item.message.runID,
-                        isStreaming: true,
-                        seq: item.message.seq
-                    ),
-                    inlineToneIR: item.inlineToneIR
-                )
-            }
+            let turn = ensureStreamingTurn(runID: frameRunID)
+            turn.enqueueTextDelta(delta)
 
         case "message.created":
             guard let msgObj = dataObj else { return }
             let senderType = (Self.extractString(msgObj, keys: ["role", "sender_type"]) ?? "").lowercased()
             guard senderType == "assistant" || senderType == "agent" else { return }
             guard let content = Self.extractString(msgObj, keys: ["content", "content_md"]) else { return }
-            let serverMsgID = Self.extractIdentifier(msgObj, keys: ["id"])
+            let serverMsgID = Self.extractIdentifier(msgObj, keys: ["id", "message_id"])
             let msgSeq = Self.extractInt64(msgObj, keys: ["seq"])
             if let msgSeq {
                 updateLastMessageSeq(msgSeq)
             }
-            updateOrCreateStreamingAssistant(runID: frameRunID) { item in
-                let trimmedExisting = item.message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                return ChatMessageUIItem(
-                    message: ChatMessage(
-                        id: serverMsgID ?? item.message.id,
-                        conversationID: item.message.conversationID,
-                        role: .assistant,
-                        content: trimmedExisting.isEmpty ? content : item.message.content,
-                        thinking: item.message.thinking,
-                        toolCalls: item.message.toolCalls,
-                        createdAt: item.message.createdAt,
-                        runID: item.message.runID,
-                        isStreaming: true,
-                        seq: msgSeq ?? item.message.seq
-                    ),
-                    inlineToneIR: item.inlineToneIR
-                )
+            let turn = ensureStreamingTurn(runID: frameRunID)
+            if let serverMsgID {
+                turn.serverMessageID = serverMsgID
             }
+            if let msgSeq {
+                turn.seq = msgSeq
+            }
+            turn.applyAuthoritativeContentIfEmpty(content)
 
         case "thinking_delta", "reasoning_delta":
             guard let delta = Self.extractString(nestedPayload, keys: ["delta", "thinking", "text"])
@@ -468,23 +495,8 @@ public final class ChatViewModel {
                 ?? Self.extractString(payloadObj, keys: ["delta", "thinking", "text"]) else {
                 return
             }
-            updateOrCreateStreamingAssistant(runID: frameRunID) { item in
-                ChatMessageUIItem(
-                    message: ChatMessage(
-                        id: item.message.id,
-                        conversationID: item.message.conversationID,
-                        role: .assistant,
-                        content: item.message.content,
-                        thinking: (item.message.thinking ?? "") + delta,
-                        toolCalls: item.message.toolCalls,
-                        createdAt: item.message.createdAt,
-                        runID: item.message.runID,
-                        isStreaming: true,
-                        seq: item.message.seq
-                    ),
-                    inlineToneIR: item.inlineToneIR
-                )
-            }
+            let turn = ensureStreamingTurn(runID: frameRunID)
+            turn.enqueueThinkingDelta(delta)
 
         case "tool_start", "tool_call":
             let stepID = Self.extractString(nestedPayload, keys: ["step_id", "tool_call_id", "id"])
@@ -508,29 +520,9 @@ public final class ChatViewModel {
                 status: .running,
                 inputPreview: inputPreview
             )
-            updateOrCreateStreamingAssistant(runID: frameRunID) { item in
-                var steps = item.message.toolCalls
-                if let idx = steps.firstIndex(where: { $0.id == stepID }) {
-                    steps[idx] = newStep
-                } else {
-                    steps.append(newStep)
-                }
-                return ChatMessageUIItem(
-                    message: ChatMessage(
-                        id: item.message.id,
-                        conversationID: item.message.conversationID,
-                        role: .assistant,
-                        content: item.message.content,
-                        thinking: item.message.thinking,
-                        toolCalls: steps,
-                        createdAt: item.message.createdAt,
-                        runID: item.message.runID,
-                        isStreaming: true,
-                        seq: item.message.seq
-                    ),
-                    inlineToneIR: item.inlineToneIR
-                )
-            }
+            let turn = ensureStreamingTurn(runID: frameRunID)
+            turn.flushPendingDeltas()
+            turn.upsertToolCall(newStep)
 
         case "tool_end", "tool_result":
             let stepID = Self.extractString(nestedPayload, keys: ["step_id", "tool_call_id", "id"])
@@ -554,53 +546,17 @@ public final class ChatViewModel {
             let humanSummary = Self.extractString(nestedPayload, keys: ["human_summary", "summary"])
                 ?? Self.extractString(dataObj, keys: ["human_summary", "summary"])
 
-            updateOrCreateStreamingAssistant(runID: frameRunID) { item in
-                var steps = item.message.toolCalls
-                let targetIdx = steps.lastIndex { step in
-                    if let stepID {
-                        return step.id == stepID
-                    }
-                    return step.toolName == toolName && step.status == .running
-                }
-                if let targetIdx {
-                    let existing = steps[targetIdx]
-                    steps[targetIdx] = ChatToolCall(
-                        id: existing.id,
-                        toolName: existing.toolName,
-                        humanSummary: humanSummary ?? existing.humanSummary,
-                        status: status,
-                        durationMs: durationMs ?? existing.durationMs,
-                        inputPreview: existing.inputPreview,
-                        outputPreview: outputPreview ?? existing.outputPreview
-                    )
-                } else {
-                    steps.append(
-                        ChatToolCall(
-                            id: stepID ?? "tool_\(UUID().uuidString)",
-                            toolName: toolName,
-                            humanSummary: humanSummary ?? Self.humanizeToolName(toolName),
-                            status: status,
-                            durationMs: durationMs,
-                            outputPreview: outputPreview
-                        )
-                    )
-                }
-                return ChatMessageUIItem(
-                    message: ChatMessage(
-                        id: item.message.id,
-                        conversationID: item.message.conversationID,
-                        role: .assistant,
-                        content: item.message.content,
-                        thinking: item.message.thinking,
-                        toolCalls: steps,
-                        createdAt: item.message.createdAt,
-                        runID: item.message.runID,
-                        isStreaming: true,
-                        seq: item.message.seq
-                    ),
-                    inlineToneIR: item.inlineToneIR
-                )
-            }
+            let turn = ensureStreamingTurn(runID: frameRunID)
+            turn.flushPendingDeltas()
+            turn.completeToolCall(
+                stepID: stepID,
+                toolName: toolName,
+                status: status,
+                durationMs: durationMs,
+                outputPreview: outputPreview,
+                humanSummary: humanSummary,
+                fallbackSummary: Self.humanizeToolName(toolName)
+            )
 
         case "tone_ir", "ui_block":
             let docValue = nestedPayload?["document"]
@@ -611,41 +567,33 @@ public final class ChatViewModel {
                 ?? payloadObj?["tone_ir"]
                 ?? dataObj.map(AnyJSONValue.object)
             guard let docValue, let doc = Self.decodeToneIRDocument(from: docValue) else { return }
-            updateOrCreateStreamingAssistant(runID: frameRunID) { item in
-                ChatMessageUIItem(message: item.message, inlineToneIR: doc)
-            }
+            let turn = ensureStreamingTurn(runID: frameRunID)
+            turn.flushPendingDeltas()
+            turn.setInlineToneIR(doc)
 
         case "agent.run.started", "run.started":
             let startedRunID = frameRunID ?? activeRunID
             if let startedRunID {
                 activeRunID = startedRunID
             }
-            updateOrCreateStreamingAssistant(runID: startedRunID) { $0 }
+            _ = ensureStreamingTurn(runID: startedRunID)
 
         case "done", "run_completed", "run.completed", "agent.run.completed", "room.turn.completed", "message_end", "completed":
             let completedMsgSeq = Self.extractInt64(dataObj, keys: ["seq"])
                 ?? Self.extractInt64(nestedPayload, keys: ["seq"])
-            let completedMsgID = Self.extractIdentifier(dataObj, keys: ["id"])
+            let completedMsgID = Self.extractIdentifier(dataObj, keys: ["id", "message_id"])
             let completedContent = Self.extractString(dataObj, keys: ["content_md", "content", "output"])
                 ?? Self.extractString(nestedPayload, keys: ["content_md", "content", "output"])
-            if let completedContent {
-                updateOrCreateStreamingAssistant(runID: frameRunID) { item in
-                    let trimmedExisting = item.message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return ChatMessageUIItem(
-                        message: ChatMessage(
-                            id: completedMsgID ?? item.message.id,
-                            conversationID: item.message.conversationID,
-                            role: .assistant,
-                            content: trimmedExisting.isEmpty ? completedContent : item.message.content,
-                            thinking: item.message.thinking,
-                            toolCalls: item.message.toolCalls,
-                            createdAt: item.message.createdAt,
-                            runID: item.message.runID,
-                            isStreaming: true,
-                            seq: completedMsgSeq ?? item.message.seq
-                        ),
-                        inlineToneIR: item.inlineToneIR
-                    )
+            if completedContent != nil || streamingTurn != nil {
+                let turn = ensureStreamingTurn(runID: frameRunID)
+                if let completedMsgID {
+                    turn.serverMessageID = completedMsgID
+                }
+                if let completedMsgSeq {
+                    turn.seq = completedMsgSeq
+                }
+                if let completedContent {
+                    turn.applyAuthoritativeContentIfEmpty(completedContent)
                 }
             }
             if let completedMsgSeq {
@@ -655,7 +603,7 @@ public final class ChatViewModel {
             sseTask?.cancel()
             sseTask = nil
             try? await offlineCacheStore.cacheMessages(
-                messages.map(\.message),
+                messages.filter { !$0.isPendingOfflineOutbox }.map(\.message),
                 conversationID: conversationID,
                 for: endpoint.serverID
             )
@@ -701,6 +649,303 @@ public final class ChatViewModel {
     }
 
     // MARK: - Private Helpers
+
+    private func performOnlineSend(
+        content: String,
+        optimisticMessage: ChatMessage,
+        uiID: String
+    ) async {
+        do {
+            let result = try await apiClient.sendMessage(
+                endpoint: endpoint,
+                conversationID: conversationID,
+                request: SendMessageRequest(content: content, message: content)
+            )
+            if let serverUserMsg = result.userMessage {
+                messages = messages.map { item in
+                    item.uiID == uiID ? ChatMessageUIItem(message: serverUserMsg, uiID: uiID) : item
+                }
+            }
+            if let updatedTitle = result.conversation?.title.trimmingCharacters(in: .whitespacesAndNewlines),
+               !updatedTitle.isEmpty {
+                title = updatedTitle
+            }
+            if let responseSeq = result.lastSeq ?? result.userMessage?.seq {
+                updateLastSeq(responseSeq)
+            }
+
+            await triggerOrFollowRunAfterSend(result: result, prompt: content)
+        } catch {
+            if await isHubChatPluginAbsent(for: error) {
+                isSending = false
+                isStreaming = false
+                composerInput = content
+                messages.removeAll { $0.uiID == uiID }
+                isChatPluginUnavailable = true
+                self.error = nil
+                return
+            }
+            let presented = HumanError.present(anyError: error)
+            if presented.recoveryAction == .signInAgain {
+                isSending = false
+                messages.removeAll { $0.uiID == uiID }
+                handleRevokedSession(presented: presented)
+            } else if presented.recoveryAction == .checkNetwork {
+                isSending = false
+                isOffline = true
+                self.error = nil
+                messages.removeAll { $0.uiID == uiID }
+                await enqueueOfflineDraft(message: optimisticMessage, uiID: uiID)
+            } else {
+                isSending = false
+                composerInput = content
+                messages.removeAll { $0.uiID == uiID }
+                self.error = presented
+            }
+        }
+    }
+
+    private func triggerOrFollowRunAfterSend(result: SendMessageResult, prompt: String) async {
+        if let existingRun = result.run {
+            isSending = false
+            isStreaming = true
+            activeRunID = existingRun.id
+            startSSEStream(runID: existingRun.id)
+            return
+        }
+
+        // workspace-hub-chat POST /conversations/{id}/messages appends the user message only;
+        // trigger headless AI inference via POST /conversations/{id}/trigger-run.
+        do {
+            let triggerResult = try await apiClient.triggerConversationAgentRun(
+                endpoint: endpoint,
+                conversationID: conversationID,
+                request: TriggerAgentRunRequest(prompt: prompt)
+            )
+            let runStatus = triggerResult.run.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let triggeredRunID = triggerResult.run.id.isEmpty ? nil : triggerResult.run.id
+            if let replyMsg = triggerResult.message,
+               let replySeq = replyMsg.seq {
+                updateLastSeq(replySeq)
+                updateLastMessageSeq(replySeq)
+            }
+
+            if (runStatus == "completed" || runStatus == "complete"),
+               let replyMsg = triggerResult.message,
+               !replyMsg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                isSending = false
+                isStreaming = false
+                activeRunID = nil
+                messages.append(ChatMessageUIItem(message: replyMsg))
+                try? await offlineCacheStore.cacheMessages(
+                    messages.filter { !$0.isPendingOfflineOutbox }.map(\.message),
+                    conversationID: conversationID,
+                    for: endpoint.serverID
+                )
+                if let readSeq = replyMsg.seq ?? lastMessageSeq {
+                    scheduleMarkConversationRead(lastReadSeq: readSeq)
+                }
+                return
+            }
+
+            if let replyMsg = triggerResult.message {
+                let turn = ensureStreamingTurn(runID: triggeredRunID)
+                if !replyMsg.id.isEmpty {
+                    turn.serverMessageID = replyMsg.id
+                }
+                if let replySeq = replyMsg.seq {
+                    turn.seq = replySeq
+                }
+            }
+
+            isSending = false
+            isStreaming = true
+            activeRunID = triggeredRunID
+            startSSEStream(runID: triggeredRunID)
+        } catch let appError as FDBAppError {
+            isSending = false
+            if case .pluginUnavailable = appError {
+                isStreaming = false
+                activeRunID = nil
+                return
+            }
+            let presented = HumanError.present(appError)
+            if presented.recoveryAction == .signInAgain {
+                handleRevokedSession(presented: presented)
+            } else {
+                self.error = presented
+            }
+        } catch {
+            isSending = false
+            let presented = HumanError.present(anyError: error)
+            if presented.recoveryAction == .signInAgain {
+                handleRevokedSession(presented: presented)
+            } else {
+                self.error = presented
+            }
+        }
+    }
+
+    private func enqueueOfflineDraft(message: ChatMessage, uiID: String) async {
+        let idempotencyKey = "draft_\(UUID().uuidString)"
+        let payload = OfflineChatDraftPayload(
+            conversationID: conversationID,
+            content: message.content,
+            optimisticMessageID: uiID
+        )
+        let encodedPayload: String
+        if let data = try? JSONEncoder().encode(payload),
+           let json = String(data: data, encoding: .utf8) {
+            encodedPayload = json
+        } else {
+            encodedPayload = ""
+        }
+
+        let mutation = OutboxMutation(
+            idempotencyKey: idempotencyKey,
+            serverID: endpoint.serverID,
+            mutationType: .chatMessageDraft,
+            payloadJSON: encodedPayload,
+            createdAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000.0)
+        )
+        try? await offlineCacheStore.enqueueOutboxMutation(mutation)
+        messages.append(
+            ChatMessageUIItem(
+                message: message,
+                uiID: uiID,
+                isPendingOfflineOutbox: true,
+                outboxIdempotencyKey: idempotencyKey
+            )
+        )
+    }
+
+    private func readPendingOfflineDraftUIItems() async -> [ChatMessageUIItem] {
+        let allPending = (try? await offlineCacheStore.listPendingOutboxMutations(for: endpoint.serverID)) ?? []
+        return allPending
+            .filter { $0.mutationType == .chatMessageDraft }
+            .sorted { $0.createdAtEpochMs < $1.createdAtEpochMs }
+            .compactMap { mutation in
+                guard let data = mutation.payloadJSON.data(using: .utf8),
+                      let payload = try? JSONDecoder().decode(OfflineChatDraftPayload.self, from: data),
+                      payload.conversationID == conversationID else {
+                    return nil
+                }
+                let draftMsg = ChatMessage(
+                    id: payload.optimisticMessageID,
+                    conversationID: conversationID,
+                    role: .user,
+                    content: payload.content
+                )
+                return ChatMessageUIItem(
+                    message: draftMsg,
+                    uiID: payload.optimisticMessageID,
+                    isPendingOfflineOutbox: true,
+                    outboxIdempotencyKey: mutation.idempotencyKey
+                )
+            }
+    }
+
+    private func handleRevokedSession(presented: HumanError) {
+        sessionRevoked = true
+        inlineToneIRByMessageKey.removeAll()
+        self.error = presented
+        onSessionRevoked?()
+    }
+
+    private func rememberInlineToneIR(_ doc: ToneIRDocument, messageID: String, seq: Int64?) {
+        if !messageID.isEmpty {
+            inlineToneIRByMessageKey["id:\(messageID)"] = doc
+        }
+        if let seq {
+            inlineToneIRByMessageKey["seq:\(seq)"] = doc
+        }
+    }
+
+    private func makeRestoredUIItem(from message: ChatMessage) -> ChatMessageUIItem {
+        let restoredDoc = inlineToneIRByMessageKey["id:\(message.id)"]
+            ?? message.seq.flatMap { inlineToneIRByMessageKey["seq:\($0)"] }
+        return ChatMessageUIItem(message: message, inlineToneIR: restoredDoc)
+    }
+
+    private func ensureStreamingTurn(runID: String?) -> StreamingTurnBuffer {
+        if let existing = streamingTurn {
+            if let runID, existing.runID == nil {
+                existing.runID = runID
+            }
+            if let runID {
+                activeRunID = runID
+            }
+            isStreaming = true
+            return existing
+        }
+
+        let created = StreamingTurnBuffer(
+            conversationID: conversationID,
+            runID: runID ?? activeRunID,
+            coalesceIntervalNanoseconds: streamCoalesceNanoseconds
+        )
+        streamingTurn = created
+        isStreaming = true
+        if let runID {
+            activeRunID = runID
+        }
+        return created
+    }
+
+    private func finalizeStreamingAssistantMessage() {
+        if let turn = streamingTurn {
+            turn.flushPendingDeltas()
+            let finalMessage = turn.buildChatMessage(isStreaming: false)
+            let hasMaterialContent = !finalMessage.content.isEmpty
+                || finalMessage.thinking != nil
+                || !finalMessage.toolCalls.isEmpty
+                || turn.inlineToneIR != nil
+                || turn.serverMessageID != nil
+
+            if hasMaterialContent {
+                if let doc = turn.inlineToneIR {
+                    rememberInlineToneIR(doc, messageID: finalMessage.id, seq: finalMessage.seq)
+                }
+                let uiItem = ChatMessageUIItem(
+                    message: finalMessage,
+                    inlineToneIR: turn.inlineToneIR,
+                    uiID: turn.turnUUID,
+                    markdownBlocks: turn.markdownAccumulator.blocks,
+                    validatedToneIR: turn.validatedToneIR
+                )
+                messages.append(uiItem)
+            }
+            streamingTurn = nil
+        }
+
+        // Also finalize any legacy pre-seeded streaming items in `messages` if present.
+        if messages.contains(where: \.message.isStreaming) {
+            messages = messages.map { item in
+                guard item.message.isStreaming else { return item }
+                return ChatMessageUIItem(
+                    message: ChatMessage(
+                        id: item.message.id,
+                        conversationID: item.message.conversationID,
+                        role: item.message.role,
+                        content: item.message.content,
+                        thinking: item.message.thinking,
+                        toolCalls: item.message.toolCalls,
+                        createdAt: item.message.createdAt,
+                        runID: item.message.runID,
+                        isStreaming: false,
+                        seq: item.message.seq
+                    ),
+                    inlineToneIR: item.inlineToneIR,
+                    uiID: item.uiID,
+                    markdownBlocks: item.markdownBlocks,
+                    validatedToneIR: item.validatedToneIR
+                )
+            }
+        }
+
+        isStreaming = false
+        activeRunID = nil
+    }
 
     private func isHubChatPluginAbsent(for error: any Error) async -> Bool {
         guard let appError = error as? FDBAppError else { return false }
@@ -763,54 +1008,6 @@ public final class ChatViewModel {
                 self.lastMarkedReadSeq = max(self.lastMarkedReadSeq ?? 0, lastReadSeq)
             }
         }
-    }
-
-    private func updateOrCreateStreamingAssistant(
-        runID: String?,
-        transform: (ChatMessageUIItem) -> ChatMessageUIItem
-    ) {
-        if let lastIdx = messages.lastIndex(where: { $0.message.role == .assistant && $0.message.isStreaming }) {
-            messages[lastIdx] = transform(messages[lastIdx])
-        } else {
-            let fresh = ChatMessageUIItem(
-                message: ChatMessage(
-                    id: "stream_\(runID ?? UUID().uuidString)",
-                    conversationID: conversationID,
-                    role: .assistant,
-                    content: "",
-                    runID: runID ?? activeRunID,
-                    isStreaming: true
-                )
-            )
-            messages.append(transform(fresh))
-        }
-        isStreaming = true
-        if let runID {
-            activeRunID = runID
-        }
-    }
-
-    private func finalizeStreamingAssistantMessage() {
-        messages = messages.map { item in
-            guard item.message.isStreaming else { return item }
-            return ChatMessageUIItem(
-                message: ChatMessage(
-                    id: item.message.id,
-                    conversationID: item.message.conversationID,
-                    role: item.message.role,
-                    content: item.message.content,
-                    thinking: item.message.thinking,
-                    toolCalls: item.message.toolCalls,
-                    createdAt: item.message.createdAt,
-                    runID: item.message.runID,
-                    isStreaming: false,
-                    seq: item.message.seq
-                ),
-                inlineToneIR: item.inlineToneIR
-            )
-        }
-        isStreaming = false
-        activeRunID = nil
     }
 
     private static func humanizeToolName(_ toolName: String) -> String {

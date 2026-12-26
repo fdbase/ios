@@ -6,6 +6,7 @@ import Testing
 private actor MockHubAPIClient: FDBAPIClientProtocol {
     var bootstrapResult: Result<CachedResponse<ShellBootstrap>, any Error> = .failure(FDBAppError.networkUnavailable())
     var conversationsResult: Result<[ConversationSummary], any Error> = .success([])
+    var bootstrapCallCount = 0
     var listConversationsCallCount = 0
     var createConversationCallCount = 0
     var createConversationResult: Result<ConversationSummary, any Error> = .success(
@@ -29,7 +30,8 @@ private actor MockHubAPIClient: FDBAPIClientProtocol {
         CachedResponse(value: ServerCapabilities(), etag: nil, notModified: false)
     }
     func fetchShellBootstrap(endpoint: ServerEndpoint, ifNoneMatch: String?) async throws -> CachedResponse<ShellBootstrap> {
-        try bootstrapResult.get()
+        bootstrapCallCount += 1
+        return try bootstrapResult.get()
     }
     func fetchBrand(endpoint: ServerEndpoint) async throws -> BrandConfig { BrandConfig() }
     func login(endpoint: ServerEndpoint, request: LoginRequest) async throws -> LoginResponse { LoginResponse() }
@@ -518,5 +520,52 @@ struct FeatureHubTests {
 
         #expect(vm.extensionApps.map(\.extensionSlug) == ["workspace-calendar", "ext-crm-lite"])
         #expect(vm.extensionApps.first(where: { $0.extensionSlug == "ext-crm-lite" })?.title == "客户跟进")
+    }
+
+    @MainActor
+    @Test("refreshOnForegroundIfNeeded throttles within interval and reloads cleanly after staleness window")
+    func throttledForegroundRefresh() async {
+        let api = MockHubAPIClient()
+        let cache = MockHubOfflineCache()
+        final class ClockBox: @unchecked Sendable { // safety-audit: mutated strictly on @MainActor in unit test
+            var nowMs: Int64 = 100_000
+        }
+        let clock = ClockBox()
+
+        let bootstrap = ShellBootstrap(
+            brand: BrandConfig(brandNameZh: "星核"),
+            me: ShellAuthMe(user: UserProfile(id: "u1", username: "alice")),
+            pendingApprovalsCount: 1
+        )
+        await api.setBootstrapResult(.success(CachedResponse(value: bootstrap, etag: "\"t1\"", notModified: false)))
+
+        let vm = HubViewModel(
+            endpoint: endpoint,
+            apiClient: api,
+            offlineCacheStore: cache,
+            foregroundRefreshIntervalMs: 15_000,
+            clockEpochMs: { clock.nowMs }
+        )
+
+        await vm.load()
+        #expect(await api.bootstrapCallCount == 1)
+        #expect(vm.lastSuccessfulLoadEpochMs == 100_000)
+
+        // Within 15s window -> skipped (no double-load on rapid tab switch / wake)
+        clock.nowMs = 108_000
+        await vm.refreshOnForegroundIfNeeded()
+        #expect(await api.bootstrapCallCount == 1)
+
+        // Past 15s window -> conditionally refreshes pending approvals & conversations
+        let updatedBootstrap = ShellBootstrap(
+            brand: BrandConfig(brandNameZh: "星核"),
+            me: ShellAuthMe(user: UserProfile(id: "u1", username: "alice")),
+            pendingApprovalsCount: 4
+        )
+        await api.setBootstrapResult(.success(CachedResponse(value: updatedBootstrap, etag: "\"t2\"", notModified: false)))
+        clock.nowMs = 116_000
+        await vm.refreshOnForegroundIfNeeded()
+        #expect(await api.bootstrapCallCount == 2)
+        #expect(vm.pendingApprovalsCount == 4)
     }
 }

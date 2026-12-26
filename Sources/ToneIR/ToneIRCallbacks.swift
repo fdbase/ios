@@ -13,24 +13,36 @@ public struct ToneIRCallbacks: Sendable {
     public let onOpenDeepLink: @Sendable (_ uri: String) -> Void
     public let onOpenExternalURL: @Sendable (_ url: String) -> Void
 
+    public let hasActionHandler: Bool
+    public let hasApproveHandler: Bool
+    public let hasRejectHandler: Bool
+    public let hasExportHandler: Bool
+    public let hasFormSubmitHandler: Bool
+
     public init(
-        onAction: @escaping @Sendable (_ actionURI: String, _ params: [String: String]) -> Void = { _, _ in },
-        onApprove: @escaping @Sendable (_ blockID: String, _ actionURI: String?, _ note: String?) -> Void = { _, _, _ in },
-        onReject: @escaping @Sendable (_ blockID: String, _ actionURI: String?, _ note: String?) -> Void = { _, _, _ in },
-        onExport: @escaping @Sendable (_ blockID: String, _ format: String, _ paperSize: String) -> Void = { _, _, _ in },
-        onFormSubmit: @escaping @Sendable (_ blockID: String, _ actionURI: String?, _ values: [String: String]) -> Void = { _, _, _ in },
-        onFilterChange: @escaping @Sendable (_ blockID: String, _ activeFilters: [String: String]) -> Void = { _, _ in },
-        onOpenDeepLink: @escaping @Sendable (_ uri: String) -> Void = { _ in },
-        onOpenExternalURL: @escaping @Sendable (_ url: String) -> Void = { _ in }
+        onAction: (@Sendable (_ actionURI: String, _ params: [String: String]) -> Void)? = nil,
+        onApprove: (@Sendable (_ blockID: String, _ actionURI: String?, _ note: String?) -> Void)? = nil,
+        onReject: (@Sendable (_ blockID: String, _ actionURI: String?, _ note: String?) -> Void)? = nil,
+        onExport: (@Sendable (_ blockID: String, _ format: String, _ paperSize: String) -> Void)? = nil,
+        onFormSubmit: (@Sendable (_ blockID: String, _ actionURI: String?, _ values: [String: String]) -> Void)? = nil,
+        onFilterChange: (@Sendable (_ blockID: String, _ activeFilters: [String: String]) -> Void)? = nil,
+        onOpenDeepLink: (@Sendable (_ uri: String) -> Void)? = nil,
+        onOpenExternalURL: (@Sendable (_ url: String) -> Void)? = nil
     ) {
-        self.onAction = onAction
-        self.onApprove = onApprove
-        self.onReject = onReject
-        self.onExport = onExport
-        self.onFormSubmit = onFormSubmit
-        self.onFilterChange = onFilterChange
-        self.onOpenDeepLink = onOpenDeepLink
-        self.onOpenExternalURL = onOpenExternalURL
+        self.hasActionHandler = onAction != nil
+        self.hasApproveHandler = onApprove != nil
+        self.hasRejectHandler = onReject != nil
+        self.hasExportHandler = onExport != nil
+        self.hasFormSubmitHandler = onFormSubmit != nil
+
+        self.onAction = onAction ?? { _, _ in }
+        self.onApprove = onApprove ?? { _, _, _ in }
+        self.onReject = onReject ?? { _, _, _ in }
+        self.onExport = onExport ?? { _, _, _ in }
+        self.onFormSubmit = onFormSubmit ?? { _, _, _ in }
+        self.onFilterChange = onFilterChange ?? { _, _ in }
+        self.onOpenDeepLink = onOpenDeepLink ?? { _ in }
+        self.onOpenExternalURL = onOpenExternalURL ?? { _ in }
     }
 }
 

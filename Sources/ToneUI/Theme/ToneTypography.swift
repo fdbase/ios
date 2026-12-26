@@ -117,6 +117,19 @@ public enum ToneTypography: Sendable {
     public static var inputFont: Font {
         Font.system(size: minimumInputPointSize, weight: .regular, design: .default)
     }
+
+    /// Computes Dynamic Type proportional line spacing (`max(0, scaledLineHeight - effectiveSize)`).
+    public static func scaledLineSpacing(
+        for style: ToneTextStyle,
+        effectiveSize: CGFloat? = nil
+    ) -> CGFloat {
+        let s = style.spec
+        let baseSize = max(s.size, minimumPointSize)
+        let resolvedSize = max(effectiveSize ?? baseSize, minimumPointSize)
+        let ratio = resolvedSize / baseSize
+        let scaledLineHeight = s.lineHeight * ratio
+        return max(0.0, scaledLineHeight - resolvedSize)
+    }
 }
 
 private struct ToneTextStyleModifier: ViewModifier {
@@ -139,18 +152,30 @@ private struct ToneTextStyleModifier: ViewModifier {
         let effectiveSize = max(scaledSize, ToneTypography.minimumPointSize)
         let resolvedWeight = (overrideWeight ?? ToneTypography.weight(for: style)).swiftUIWeight
         let tracking = s.letterSpacingEm * effectiveSize
+        let lineSpacing = ToneTypography.scaledLineSpacing(for: style, effectiveSize: effectiveSize)
         let baseFont = Font.system(size: effectiveSize, weight: resolvedWeight, design: style.design)
         let finalFont = monospacedDigits ? baseFont.monospacedDigit() : baseFont
 
         content
             .font(finalFont)
             .tracking(tracking)
+            .lineSpacing(lineSpacing)
+    }
+}
+
+private struct ToneInputFontModifier: ViewModifier {
+    @ScaledMetric(relativeTo: .body) private var scaledInputSize: CGFloat = ToneTypography.minimumInputPointSize
+
+    func body(content: Content) -> some View {
+        let effectiveSize = max(scaledInputSize, ToneTypography.minimumInputPointSize)
+        content
+            .font(Font.system(size: effectiveSize, weight: .regular, design: .default))
     }
 }
 
 public extension View {
     /// Applies Tone UI v1.3 typography scale with Dynamic Type scaling, `>= 12pt` floor,
-    /// and strict 400 / 500 / 600 weight discipline.
+    /// proportional line-height spacing, and strict 400 / 500 / 600 weight discipline.
     func toneFont(
         _ style: ToneTextStyle,
         weight: ToneFontWeight? = nil,
@@ -163,6 +188,11 @@ public extension View {
                 monospacedDigits: monospacedDigits
             )
         )
+    }
+
+    /// Applies Dynamic Type-aware input typography strictly `>= 16pt` (`P1-11`).
+    func toneInputFont() -> some View {
+        modifier(ToneInputFontModifier())
     }
 
     /// Enforces `tabular-nums` alignment for KPIs, amounts, dates, and table values.

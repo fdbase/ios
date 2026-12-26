@@ -3,14 +3,28 @@ import SwiftUI
 import ToneUI
 
 /// Stable deterministic key for block arrays (never calls `UUID()` inside `body`).
-struct IndexedToneIRBlock: Identifiable {
-    let id: String
-    let index: Int
-    let block: ToneIRBlock
+/// Preserves unique `block.id` directly without appending index suffixes so SwiftUI `@State`
+/// survives sibling insertions and filtering; falls back to indexed keys only on duplicates or missing IDs.
+public struct IndexedToneIRBlock: Identifiable, Sendable {
+    public let id: String
+    public let index: Int
+    public let block: ToneIRBlock
 
-    static func wrap(_ blocks: [ToneIRBlock], prefix: String) -> [IndexedToneIRBlock] {
-        blocks.enumerated().map { idx, block in
-            let stableID = block.id.flatMap { $0.isEmpty ? nil : "\($0)_\(idx)" } ?? "\(prefix)_\(block.type)_\(idx)"
+    public static func wrap(_ blocks: [ToneIRBlock], prefix: String) -> [IndexedToneIRBlock] {
+        var idCounts: [String: Int] = [:]
+        for block in blocks {
+            if let rawID = block.id?.trimmingCharacters(in: .whitespacesAndNewlines), !rawID.isEmpty {
+                idCounts[rawID, default: 0] += 1
+            }
+        }
+        return blocks.enumerated().map { idx, block in
+            let trimmedID = block.id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let stableID: String
+            if !trimmedID.isEmpty {
+                stableID = (idCounts[trimmedID] ?? 0) > 1 ? "\(trimmedID)_\(idx)" : trimmedID
+            } else {
+                stableID = "\(prefix)_\(block.type)_\(idx)"
+            }
             return IndexedToneIRBlock(id: stableID, index: idx, block: block)
         }
     }
@@ -28,7 +42,7 @@ struct ToneAppPageBlockView: View {
     var body: some View {
         let children = IndexedToneIRBlock.wrap(block.children, prefix: block.id ?? "page")
 
-        VStack(alignment: .leading, spacing: ToneTokens.Spacing.sectionGap) {
+        LazyVStack(alignment: .leading, spacing: ToneTokens.Spacing.sectionGap) {
             if (block.title?.isEmpty == false) || (block.description?.isEmpty == false) {
                 VStack(alignment: .leading, spacing: ToneTokens.Spacing.space1_5) {
                     if let title = block.title, !title.isEmpty {
@@ -52,11 +66,12 @@ struct ToneAppPageBlockView: View {
     }
 }
 
-// MARK: - 2. SplitMasterDetail (compact single-column / regular >= 768pt 7:5 split)
+// MARK: - 2. SplitMasterDetail (single-pass adaptive size-class + custom 7:5 Layout)
 
 struct ToneSplitMasterDetailBlockView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     let block: ToneIRBlock
     let callbacks: ToneIRCallbacks
@@ -76,19 +91,15 @@ struct ToneSplitMasterDetailBlockView: View {
             }
 
             if let master, let detail {
-                ViewThatFits(in: .horizontal) {
-                    // Regular / iPad >= 768pt: 7:5 split layout
-                    HStack(alignment: .top, spacing: ToneTokens.Spacing.gridGutter) {
+                if horizontalSizeClass == .regular {
+                    ToneProportionalSplitLayout(
+                        leadingFraction: 7.0 / 12.0,
+                        spacing: ToneTokens.Spacing.gridGutter
+                    ) {
                         ToneIRBlockView(block: master, callbacks: callbacks)
-                            .frame(minWidth: 420, maxWidth: .infinity, alignment: .topLeading)
-                            .layoutPriority(7)
                         ToneIRBlockView(block: detail, callbacks: callbacks)
-                            .frame(minWidth: 300, maxWidth: .infinity, alignment: .topLeading)
-                            .layoutPriority(5)
                     }
-                    .frame(minWidth: 768, alignment: .topLeading)
-
-                    // Compact phone single-column layout
+                } else {
                     VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
                         ToneIRBlockView(block: master, callbacks: callbacks)
                         ToneIRBlockView(block: detail, callbacks: callbacks)
@@ -165,7 +176,7 @@ struct TonePropertyDrawerBlockView: View {
         let children = IndexedToneIRBlock.wrap(block.children, prefix: "\(block.id ?? "drawer")_child")
 
         VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
-            ToneCard(elevation: .elevated) {
+            ToneIRBlockSurface(elevation: .elevated) {
                 VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
                     if let title = block.title, !title.isEmpty {
                         Text(title)

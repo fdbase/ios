@@ -76,14 +76,16 @@ public enum ToneContrast: Sendable {
 public enum ToneColorParser: Sendable {
     private static let hexAllowlistPattern = #"^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"#
     private static let funcAllowlistPattern = #"^(oklch|rgb|rgba|hsl|hsla)\([0-9a-zA-Z.,%\s/+-]{1,64}\)$"#
+    private static let hexAllowlistRegex = try? NSRegularExpression(pattern: hexAllowlistPattern)
+    private static let funcAllowlistRegex = try? NSRegularExpression(pattern: funcAllowlistPattern)
 
     public static func isAllowlisted(_ raw: String?) -> Bool {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
             return false
         }
-        return matches(trimmed, pattern: hexAllowlistPattern)
-            || matches(trimmed.lowercased(), pattern: funcAllowlistPattern)
+        return matches(trimmed, regex: hexAllowlistRegex)
+            || matches(trimmed.lowercased(), regex: funcAllowlistRegex)
     }
 
     public static func parse(_ raw: String?) -> ToneColorValue? {
@@ -130,8 +132,8 @@ public enum ToneColorParser: Sendable {
 
     // MARK: - Private Parsers
 
-    private static func matches(_ text: String, pattern: String) -> Bool {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
+    private static func matches(_ text: String, regex: NSRegularExpression?) -> Bool {
+        guard let regex else { return false }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return regex.firstMatch(in: text, range: range) != nil
     }
@@ -333,11 +335,20 @@ public enum ToneColorParser: Sendable {
         let linG = -1.2684380046 * lCubed + 2.6097574011 * mCubed - 0.3413193965 * sCubed
         let linB = -0.0041960863 * lCubed - 0.7034186147 * mCubed + 1.7076147010 * sCubed
 
+        // Transform unclamped linear sRGB (D65) -> linear Display P3 (D65) so wide-gamut
+        // OKLCH brand overrides retain Display P3 chroma instead of clipping to sRGB.
+        let linP3R = 0.8224621 * linR + 0.1775379 * linG
+        let linP3G = 0.0331941 * linR + 0.9668059 * linG
+        let linP3B = 0.0170827 * linR + 0.0723974 * linG + 0.9105199 * linB
+
         return makeValue(
             r: linearToSRGB(linR),
             g: linearToSRGB(linG),
             b: linearToSRGB(linB),
-            a: a
+            a: a,
+            p3R: linearToSRGB(linP3R),
+            p3G: linearToSRGB(linP3G),
+            p3B: linearToSRGB(linP3B)
         )
     }
 
@@ -349,7 +360,15 @@ public enum ToneColorParser: Sendable {
         return min(max(1.055 * pow(clamped, 1.0 / 2.4) - 0.055, 0.0), 1.0)
     }
 
-    private static func makeValue(r: Double, g: Double, b: Double, a: Double) -> ToneColorValue {
+    private static func makeValue(
+        r: Double,
+        g: Double,
+        b: Double,
+        a: Double,
+        p3R: Double? = nil,
+        p3G: Double? = nil,
+        p3B: Double? = nil
+    ) -> ToneColorValue {
         let cr = min(max(r, 0.0), 1.0)
         let cg = min(max(g, 0.0), 1.0)
         let cb = min(max(b, 0.0), 1.0)
@@ -359,7 +378,10 @@ public enum ToneColorParser: Sendable {
             srgbRed: cr,
             srgbGreen: cg,
             srgbBlue: cb,
-            alpha: ca
+            alpha: ca,
+            p3Red: p3R.map { min(max($0, 0.0), 1.0) },
+            p3Green: p3G.map { min(max($0, 0.0), 1.0) },
+            p3Blue: p3B.map { min(max($0, 0.0), 1.0) }
         )
     }
 }
@@ -701,6 +723,43 @@ public struct ToneColorPalette: Sendable, Hashable {
 
     public var chartSequential: [ToneAdaptiveColor] {
         [chartSeq1, chartSeq2, chartSeq3, chartSeq4, chartSeq5]
+    }
+
+    /// Resolves structural border token with automatic step-up when iOS Increase Contrast is enabled.
+    public func resolvedBorderToken(
+        subtle: Bool = false,
+        contrast: ColorSchemeContrast = .standard
+    ) -> ToneAdaptiveColor {
+        if contrast == .increased {
+            return subtle ? border : borderStrong
+        }
+        return subtle ? borderSubtle : border
+    }
+
+    public func borderColor(
+        subtle: Bool = false,
+        for colorScheme: ColorScheme,
+        contrast: ColorSchemeContrast = .standard
+    ) -> Color {
+        resolvedBorderToken(subtle: subtle, contrast: contrast).color(for: colorScheme)
+    }
+
+    public func controlBorderColor(
+        hasError: Bool = false,
+        for colorScheme: ColorScheme,
+        contrast: ColorSchemeContrast = .standard
+    ) -> Color {
+        if hasError {
+            return danger.color(for: colorScheme)
+        }
+        return (contrast == .increased ? borderStrong : borderControl).color(for: colorScheme)
+    }
+
+    public func mutedInkColor(
+        for colorScheme: ColorScheme,
+        contrast: ColorSchemeContrast = .standard
+    ) -> Color {
+        (contrast == .increased ? inkSecondary : inkMuted).color(for: colorScheme)
     }
 
     public static let `default` = ToneColorPalette(

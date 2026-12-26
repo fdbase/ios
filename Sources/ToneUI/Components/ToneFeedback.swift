@@ -10,6 +10,7 @@ import AppKit
 public struct ToneInlineBanner: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let title: String
     private let message: String?
@@ -101,7 +102,7 @@ public struct ToneInlineBanner: View {
     private var semanticBorderColor: Color {
         switch tone {
         case .neutral:
-            return theme.colors.border.color(for: colorScheme)
+            return theme.colors.borderColor(subtle: false, for: colorScheme, contrast: colorSchemeContrast)
         case .success:
             return theme.colors.successBorder.color(for: colorScheme)
         case .warning:
@@ -175,6 +176,7 @@ public struct ToneEmptyState: View {
 public struct ToneL2Disclosure<Content: View>: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let title: String
@@ -184,6 +186,7 @@ public struct ToneL2Disclosure<Content: View>: View {
 
     @State private var isExpanded: Bool
     @State private var didCopy: Bool = false
+    @State private var copyResetTask: Task<Void, Never>?
 
     public init(
         title: String,
@@ -221,6 +224,8 @@ public struct ToneL2Disclosure<Content: View>: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(title)
+            .accessibilityValue(isExpanded ? "已展开" : "已折叠")
+            .accessibilityHint("双击展开或收起技术详情")
 
             if isExpanded {
                 ToneDivider(subtle: true)
@@ -236,6 +241,13 @@ public struct ToneL2Disclosure<Content: View>: View {
                         ) {
                             copyToClipboard(copyPayload)
                             didCopy = true
+                            copyResetTask?.cancel()
+                            copyResetTask = Task {
+                                try? await Task.sleep(for: .seconds(2))
+                                if !Task.isCancelled {
+                                    didCopy = false
+                                }
+                            }
                         }
                     }
                 }
@@ -244,7 +256,14 @@ public struct ToneL2Disclosure<Content: View>: View {
         }
         .background(theme.colors.bgSubtle.color(for: colorScheme))
         .toneClipped(.md)
-        .toneBorder(theme.colors.border.color(for: colorScheme), radius: ToneTokens.Radii.md, lineWidth: 1.0)
+        .toneBorder(
+            theme.colors.borderColor(subtle: false, for: colorScheme, contrast: colorSchemeContrast),
+            radius: ToneTokens.Radii.md,
+            lineWidth: 1.0
+        )
+        .onDisappear {
+            copyResetTask?.cancel()
+        }
     }
 
     private func copyToClipboard(_ value: String) {
@@ -459,5 +478,231 @@ public struct ToneSpinner: View {
             .frame(width: size, height: size)
         }
         .accessibilityLabel("加载中")
+    }
+}
+
+/// Model describing a transient calm Tone UI toast notification with optional 1-tap undo/retry.
+public struct ToneToastModel: Identifiable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let message: String
+    public let tone: ToneSemanticTone
+    public let actionTitle: String?
+    public let durationSeconds: Double
+
+    public init(
+        id: String = UUID().uuidString,
+        message: String,
+        tone: ToneSemanticTone = .neutral,
+        actionTitle: String? = nil,
+        durationSeconds: Double? = nil
+    ) {
+        self.id = id
+        self.message = message
+        self.tone = tone
+        self.actionTitle = actionTitle
+        self.durationSeconds = durationSeconds ?? (actionTitle == nil ? 3.5 : 5.5)
+    }
+}
+
+/// Solid-first elevated floating toast (`bgElevated` + `1pt` semantic border, zero glass),
+/// enforcing `>= 44pt` action hit target and Reduce Motion fallback (`P0-04` / `P1-10`).
+public struct ToneToast: View {
+    @Environment(\.toneTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private let model: ToneToastModel
+    private let onAction: (() -> Void)?
+    private let onDismiss: (() -> Void)?
+
+    public init(
+        model: ToneToastModel,
+        onAction: (() -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
+    ) {
+        self.model = model
+        self.onAction = onAction
+        self.onDismiss = onDismiss
+    }
+
+    public var body: some View {
+        HStack(spacing: ToneTokens.Spacing.space3) {
+            Image(systemName: iconName)
+                .font(.system(size: ToneTokens.TouchTargets.iconMd, weight: .medium))
+                .foregroundStyle(iconColor)
+                .accessibilityHidden(true)
+
+            Text(model.message)
+                .toneFont(.sm, weight: .medium)
+                .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                .lineLimit(2)
+
+            Spacer(minLength: ToneTokens.Spacing.space1)
+
+            if let actionTitle = model.actionTitle, let onAction {
+                Button {
+                    onAction()
+                } label: {
+                    Text(actionTitle)
+                        .toneFont(.sm, weight: .semibold)
+                        .foregroundStyle(theme.colors.accentInk.color(for: colorScheme))
+                        .padding(.horizontal, ToneTokens.Spacing.space2)
+                        .frame(minWidth: ToneTokens.TouchTargets.iosMinPt, minHeight: ToneTokens.TouchTargets.iosMinPt)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(actionTitle)
+            }
+
+            if let onDismiss {
+                ToneIconButton(
+                    systemImage: "xmark",
+                    accessibilityLabel: "关闭提示",
+                    action: onDismiss
+                )
+            }
+        }
+        .padding(.leading, ToneTokens.Spacing.space4)
+        .padding(.trailing, ToneTokens.Spacing.space2)
+        .padding(.vertical, ToneTokens.Spacing.space1)
+        .frame(minHeight: ToneTokens.TouchTargets.iosMinPt)
+        .background(theme.colors.bgElevated.color(for: colorScheme))
+        .toneClipped(.lg)
+        .toneBorder(borderColor, radius: ToneTokens.Radii.lg, lineWidth: 1.0)
+        .task(id: model.id) {
+            guard model.durationSeconds > 0, let onDismiss else { return }
+            try? await Task.sleep(for: .milliseconds(Int(model.durationSeconds * 1000.0)))
+            if !Task.isCancelled {
+                onDismiss()
+            }
+        }
+    }
+
+    private var iconName: String {
+        switch model.tone {
+        case .neutral, .info:
+            return "info.circle"
+        case .success:
+            return "checkmark.circle"
+        case .warning:
+            return "exclamationmark.triangle"
+        case .danger:
+            return "exclamationmark.octagon"
+        case .ai:
+            return "sparkles"
+        }
+    }
+
+    private var iconColor: Color {
+        switch model.tone {
+        case .neutral:
+            return theme.colors.inkSecondary.color(for: colorScheme)
+        case .success:
+            return theme.colors.successInk.color(for: colorScheme)
+        case .warning:
+            return theme.colors.warningInk.color(for: colorScheme)
+        case .danger:
+            return theme.colors.dangerInk.color(for: colorScheme)
+        case .info:
+            return theme.colors.infoInk.color(for: colorScheme)
+        case .ai:
+            return theme.colors.aiInk.color(for: colorScheme)
+        }
+    }
+
+    private var borderColor: Color {
+        switch model.tone {
+        case .neutral:
+            return theme.colors.borderColor(subtle: false, for: colorScheme, contrast: colorSchemeContrast)
+        case .success:
+            return theme.colors.successBorder.color(for: colorScheme)
+        case .warning:
+            return theme.colors.warningBorder.color(for: colorScheme)
+        case .danger:
+            return theme.colors.dangerBorder.color(for: colorScheme)
+        case .info:
+            return theme.colors.infoBorder.color(for: colorScheme)
+        case .ai:
+            return theme.colors.aiBorder.color(for: colorScheme)
+        }
+    }
+}
+
+/// Reusable calm confirmation sheet for high-consequence or destructive actions (`P0-05` / `P1-10`).
+public struct ToneConfirmationSheet: View {
+    @Environment(\.toneTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    private let title: String
+    private let message: String
+    private let warningTitle: String?
+    private let warningMessage: String?
+    private let confirmTitle: String
+    private let cancelTitle: String
+    private let isDestructive: Bool
+    private let isLoading: Bool
+    private let onConfirm: () -> Void
+    private let onCancel: () -> Void
+
+    public init(
+        title: String,
+        message: String,
+        warningTitle: String? = nil,
+        warningMessage: String? = nil,
+        confirmTitle: String,
+        cancelTitle: String = "取消",
+        isDestructive: Bool = true,
+        isLoading: Bool = false,
+        onConfirm: @escaping () -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.title = title
+        self.message = message
+        self.warningTitle = warningTitle
+        self.warningMessage = warningMessage
+        self.confirmTitle = confirmTitle
+        self.cancelTitle = cancelTitle
+        self.isDestructive = isDestructive
+        self.isLoading = isLoading
+        self.onConfirm = onConfirm
+        self.onCancel = onCancel
+    }
+
+    public var body: some View {
+        ToneSheet(title: title, onClose: onCancel) {
+            VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
+                Text(message)
+                    .toneFont(.base, weight: .regular)
+                    .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
+
+                if let warningTitle, !warningTitle.isEmpty {
+                    ToneInlineBanner(
+                        title: warningTitle,
+                        message: warningMessage,
+                        tone: .warning
+                    )
+                }
+
+                HStack(spacing: ToneTokens.Spacing.space3) {
+                    ToneButton(
+                        cancelTitle,
+                        variant: .secondary,
+                        isDisabled: isLoading,
+                        fullWidth: true,
+                        accessibilityIdentifier: "confirm_sheet_cancel",
+                        action: onCancel
+                    )
+
+                    ToneButton(
+                        confirmTitle,
+                        variant: isDestructive ? .danger : .primary,
+                        isLoading: isLoading,
+                        fullWidth: true,
+                        accessibilityIdentifier: "confirm_sheet_confirm",
+                        action: onConfirm
+                    )
+                }
+            }
+        }
     }
 }

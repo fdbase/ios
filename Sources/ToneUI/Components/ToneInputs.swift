@@ -5,6 +5,7 @@ import SwiftUI
 public struct ToneTextField: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let label: String?
     private let placeholder: String
@@ -39,10 +40,20 @@ public struct ToneTextField: View {
     }
 
     public var body: some View {
-        let hasError = !(errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let borderColor = hasError
-            ? theme.colors.danger.color(for: colorScheme)
-            : theme.colors.borderControl.color(for: colorScheme)
+        let trimmedError = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedHelper = helperText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hasError = !trimmedError.isEmpty
+        let borderColor = theme.colors.controlBorderColor(
+            hasError: hasError,
+            for: colorScheme,
+            contrast: colorSchemeContrast
+        )
+        let hintSummary: String = {
+            if hasError {
+                return "输入有误：\(trimmedError)"
+            }
+            return trimmedHelper
+        }()
 
         VStack(alignment: .leading, spacing: ToneTokens.Spacing.space1_5) {
             if let label, !label.isEmpty {
@@ -61,7 +72,7 @@ public struct ToneTextField: View {
                     TextField(placeholder, text: $text)
                 }
             }
-            .font(ToneTypography.inputFont)
+            .toneInputFont()
             .foregroundStyle(
                 isDisabled
                     ? theme.colors.inkDisabled.color(for: colorScheme)
@@ -79,16 +90,17 @@ public struct ToneTextField: View {
             .toneBorder(borderColor, radius: ToneTokens.Radii.md, lineWidth: 1.0)
             .disabled(isDisabled)
             .accessibilityLabel(label ?? placeholder)
+            .accessibilityHint(hintSummary)
             .modifier(OptionalAccessibilityIdentifierModifier(identifier: accessibilityIdentifier))
 
-            if let errorMessage, !errorMessage.isEmpty {
-                Text(errorMessage)
+            if hasError {
+                Text(trimmedError)
                     .toneFont(.xs, weight: .medium)
                     .foregroundStyle(theme.colors.dangerInk.color(for: colorScheme))
-            } else if let helperText, !helperText.isEmpty {
-                Text(helperText)
+            } else if !trimmedHelper.isEmpty {
+                Text(trimmedHelper)
                     .toneFont(.xs, weight: .regular)
-                    .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                    .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
             }
         }
     }
@@ -99,6 +111,7 @@ public struct ToneTextField: View {
 public struct ToneSegmentedControl<Option: Hashable & Sendable>: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let options: [Option]
@@ -152,7 +165,9 @@ public struct ToneSegmentedControl<Option: Hashable & Sendable>: View {
                         )
                         .toneClipped(.md)
                         .toneBorder(
-                            isSelected ? theme.colors.border.color(for: colorScheme) : .clear,
+                            isSelected
+                                ? theme.colors.borderColor(subtle: false, for: colorScheme, contrast: colorSchemeContrast)
+                                : .clear,
                             radius: ToneTokens.Radii.md,
                             lineWidth: isSelected ? 1.0 : 0.0
                         )

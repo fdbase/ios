@@ -14,6 +14,9 @@ public final class SettingsViewModel {
     public var diagnosticSummary: String = ""
 
     public var isLoadingSessions: Bool = false
+    public private(set) var revokingSessionIDs: Set<String> = []
+    public var isShowingLogoutConfirmation: Bool = false
+    public var pendingOfflineDraftCount: Int = 0
     public var isLoggingOut: Bool = false
     public var feedbackMessage: String?
     public var error: HumanError?
@@ -31,6 +34,15 @@ public final class SettingsViewModel {
     public var feedbackIncludeDiagnostics: Bool = true
     public var isSubmittingFeedback: Bool = false
     public var lastFeedbackTicketCode: String?
+
+    /// Calm L0 domain label without raw protocol/port syntax.
+    public var activeServerHostDisplay: String {
+        let raw = activeServer?.baseURL ?? endpoint.baseURL
+        if let host = URLComponents(string: raw)?.host?.lowercased(), !host.isEmpty {
+            return host
+        }
+        return raw
+    }
 
     private let endpoint: ServerEndpoint
     private let apiClient: any FDBAPIClientProtocol
@@ -84,11 +96,12 @@ public final class SettingsViewModel {
         }
 
         let storedServers = (try? await offlineCacheStore.listServerProfiles()) ?? []
+        let fallbackName = URLComponents(string: endpoint.baseURL)?.host?.lowercased() ?? "当前工作区"
         let active = (try? await offlineCacheStore.getActiveServerProfile())
             ?? storedServers.first { $0.id == endpoint.serverID }
             ?? ServerProfile(
                 id: endpoint.serverID,
-                name: endpoint.baseURL,
+                name: fallbackName,
                 baseURL: endpoint.baseURL,
                 isActive: true
             )
@@ -152,6 +165,10 @@ public final class SettingsViewModel {
     }
 
     public func revokeSession(_ sessionID: String) async {
+        guard !revokingSessionIDs.contains(sessionID) else { return }
+        revokingSessionIDs.insert(sessionID)
+        defer { revokingSessionIDs.remove(sessionID) }
+
         do {
             _ = try await apiClient.revokeAuthSession(endpoint: endpoint, sessionID: sessionID)
             sessions.removeAll { $0.id == sessionID }
@@ -166,8 +183,26 @@ public final class SettingsViewModel {
         }
     }
 
+    /// Inspects pending local outbox drafts before presenting a two-step destructive logout confirmation sheet.
+    public func requestLogout() async {
+        guard !isLoggingOut else { return }
+        let pending = (try? await offlineCacheStore.listPendingOutboxMutations(for: endpoint.serverID)) ?? []
+        pendingOfflineDraftCount = pending.count
+        isShowingLogoutConfirmation = true
+    }
+
+    public func cancelLogout() {
+        isShowingLogoutConfirmation = false
+    }
+
+    public func confirmLogout() async {
+        isShowingLogoutConfirmation = false
+        await logout()
+    }
+
     public func logout() async {
         guard !isLoggingOut else { return }
+        isShowingLogoutConfirmation = false
         isLoggingOut = true
         error = nil
 
@@ -177,6 +212,7 @@ public final class SettingsViewModel {
         try? await offlineCacheStore.clearServerCache(serverID: endpoint.serverID)
         try? await offlineCacheStore.removeServerProfile(serverID: endpoint.serverID)
 
+        pendingOfflineDraftCount = 0
         isLoggingOut = false
         onLoggedOut?()
     }

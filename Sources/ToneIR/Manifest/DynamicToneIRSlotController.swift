@@ -276,6 +276,7 @@ public struct DynamicToneIRSlotView: View {
             ToneIRActionFeedbackBanner(
                 isExecuting: controller.actionSession.isExecuting,
                 outcome: controller.actionSession.outcome,
+                exportedPayload: controller.actionSession.exportedPayload,
                 onOpenApproval: onOpenApproval,
                 onDismiss: {
                     controller.actionSession.clearOutcome()
