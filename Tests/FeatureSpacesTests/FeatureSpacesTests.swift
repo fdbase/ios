@@ -11,7 +11,17 @@ private actor MockSpacesAPIClient: FDBAPIClientProtocol {
     var binaryByKey: [String: SpaceBinaryFile] = [:]
     var downloadedPaths: [String] = []
     var searchHits: [SearchHit] = []
+    var searchResultOverride: Result<[SearchHit], any Error>?
+    var searchCallCount: Int = 0
     var manifest = UIManifest()
+
+    func setSearchFailure(_ error: any Error) {
+        searchResultOverride = .failure(error)
+    }
+
+    func setSearchSuccess(_ hits: [SearchHit]) {
+        searchResultOverride = .success(hits)
+    }
 
     func configure(
         spaces: [SpaceSummary],
@@ -27,6 +37,8 @@ private actor MockSpacesAPIClient: FDBAPIClientProtocol {
         self.binaryByKey = binaryByKey
         self.downloadedPaths = []
         self.searchHits = searchHits
+        self.searchResultOverride = nil
+        self.searchCallCount = 0
         self.manifest = manifest
     }
 
@@ -76,7 +88,11 @@ private actor MockSpacesAPIClient: FDBAPIClientProtocol {
         throw FDBAppError.httpStatus(404, rawBody: nil)
     }
     func search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?) async throws -> [SearchHit] {
-        searchHits
+        searchCallCount += 1
+        if let searchResultOverride {
+            return try searchResultOverride.get()
+        }
+        return searchHits
     }
     func listConversations(endpoint: ServerEndpoint, spaceSlug: String?, limit: Int?, offset: Int?) async throws -> [ConversationSummary] { [] }
     func createConversation(endpoint: ServerEndpoint, request: CreateConversationRequest) async throws -> ConversationSummary {
@@ -366,5 +382,85 @@ struct FeatureSpacesTests {
         #expect(vm.pane == .tree)
         #expect(vm.previewMedia == nil)
         #expect(vm.previewFile == nil)
+    }
+
+    @MainActor
+    @Test("Offline search fallback immediately serves local FTS5 results when offline or on network failure with calm banner state")
+    func offlineFTS5SearchFallbackAndScopedFiltering() async {
+        @MainActor
+        final class OfflineSearchQueryRecorder {
+            var queries: [String] = []
+        }
+
+        let api = MockSpacesAPIClient()
+        let cache = MockSpacesCache()
+
+        let engSpace = SpaceSummary(id: "sp1", slug: "eng", name: "工程知识库", fileCount: 8)
+        let opsSpace = SpaceSummary(id: "sp2", slug: "ops", name: "运维手册", fileCount: 4)
+        await api.configure(spaces: [engSpace, opsSpace])
+        await api.setSearchFailure(FDBAppError.networkUnavailable())
+
+        let recorder = OfflineSearchQueryRecorder()
+        let localIndex: [SpaceSearchHit] = [
+            SpaceSearchHit(
+                id: "fts_1",
+                spaceSlug: "eng",
+                path: "docs/offline-sync.md",
+                title: "离线同步架构说明",
+                snippet: "SQLite WAL 与幂等草稿队列设计"
+            ),
+            SpaceSearchHit(
+                id: "fts_2",
+                spaceSlug: "ops",
+                path: "runbooks/offline-drill.md",
+                title: "离线容灾演练",
+                snippet: "断网应急恢复流程"
+            ),
+        ]
+
+        let vm = SpacesViewModel(
+            endpoint: endpoint,
+            apiClient: api,
+            offlineCacheStore: cache,
+            offlineSearch: { query in
+                recorder.queries.append(query)
+                return localIndex.filter { $0.title.contains(query) || $0.snippet.contains(query) }
+            }
+        )
+        await vm.loadSpaces()
+        #expect(vm.isOffline == false)
+
+        // 1. Network drops during global search -> automatically falls back to offlineSearch with zero error
+        vm.searchQuery = "离线"
+        await vm.submitSearch()
+        #expect(await api.searchCallCount == 1)
+        #expect(recorder.queries == ["离线"])
+        #expect(vm.pane == .search)
+        #expect(vm.isOffline == true)
+        #expect(vm.isShowingOfflineSearchResults == true)
+        #expect(vm.error == nil)
+        #expect(vm.searchHits.count == 2)
+
+        // 2. Subsequent search while already `isOffline == true` serves `<1ms` local FTS5 directly (0 network calls)
+        //    and respects activeSpace scope filtering!
+        vm.activeSpace = engSpace
+        vm.searchQuery = "离线"
+        await vm.submitSearch()
+        #expect(await api.searchCallCount == 1)
+        #expect(recorder.queries == ["离线", "离线"])
+        #expect(vm.isShowingOfflineSearchResults == true)
+        #expect(vm.error == nil)
+        #expect(vm.searchHits.map(\.id) == ["fts_1"])
+
+        // 3. When network recovers on retry/online search, clears offline indicator cleanly
+        vm.isOffline = false
+        await api.setSearchSuccess([
+            SearchHit(id: "live_1", spaceSlug: "eng", path: "docs/live.md", title: "实时在线文档", snippet: "最新更新"),
+        ])
+        vm.searchQuery = "实时"
+        await vm.submitSearch()
+        #expect(vm.isOffline == false)
+        #expect(vm.isShowingOfflineSearchResults == false)
+        #expect(vm.searchHits.map(\.id) == ["live_1"])
     }
 }

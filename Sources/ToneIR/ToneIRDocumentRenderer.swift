@@ -314,3 +314,77 @@ public struct ToneIRSlotView: View {
         }
     }
 }
+
+#if DEBUG
+private struct ToneIRDocumentPreviewShowcase: View {
+    @Environment(\.toneTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    private static var sampleDocument: ToneIRDocument {
+        let payload = """
+        {
+          "schema_version": "tone.blocks/v1",
+          "title": "经营与发版实时看板",
+          "description": "原生 Tone IR 指标条、折线图与审批卡片预览",
+          "blocks": [
+            {
+              "id": "ms_preview",
+              "type": "MetricStrip",
+              "items": [
+                { "label": "本周发版通过率", "value": "99.4%", "delta": "+1.2%", "trend": "up" },
+                { "label": "平均响应耗时", "value": "18 ms", "delta": "-6 ms", "trend": "down" }
+              ]
+            },
+            {
+              "id": "chart_preview",
+              "type": "ChartBlock",
+              "title": "近四日吞吐趋势",
+              "chart_kind": "line",
+              "series": [
+                {
+                  "name": "请求量",
+                  "points": [
+                    { "x": "周一", "y": 120 },
+                    { "x": "周二", "y": 165 },
+                    { "x": "周三", "y": 158 },
+                    { "x": "周四", "y": 210 }
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "appr_preview",
+              "type": "ApprovalActionCard",
+              "approval_id": "appr_demo_1",
+              "title": "生产环境配置变更申请",
+              "summary": "更新边缘网关缓存配额参数",
+              "risk_level": "L2",
+              "status": "pending"
+            }
+          ]
+        }
+        """
+        return (try? JSONDecoder().decode(ToneIRDocument.self, from: Data(payload.utf8)))
+            ?? ToneIRDocument(schemaVersion: "tone.blocks/v1", blocks: [])
+    }
+
+    var body: some View {
+        ScrollView {
+            ToneIRDocumentView(document: Self.sampleDocument)
+                .padding(ToneTokens.Spacing.space4)
+        }
+        .background(theme.colors.bg.color(for: colorScheme))
+        .toneTheme(ToneTheme())
+    }
+}
+
+#Preview("ToneIR Document · Light") {
+    ToneIRDocumentPreviewShowcase()
+        .preferredColorScheme(.light)
+}
+
+#Preview("ToneIR Document · Dark") {
+    ToneIRDocumentPreviewShowcase()
+        .preferredColorScheme(.dark)
+}
+#endif

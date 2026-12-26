@@ -545,3 +545,17 @@ private struct ApprovalsContentView: View {
         }
     }
 }
+
+#if DEBUG
+#Preview("Approvals · Light") {
+    ApprovalsRootView()
+        .toneTheme(ToneTheme())
+        .preferredColorScheme(.light)
+}
+
+#Preview("Approvals · Dark") {
+    ApprovalsRootView()
+        .toneTheme(ToneTheme())
+        .preferredColorScheme(.dark)
+}
+#endif

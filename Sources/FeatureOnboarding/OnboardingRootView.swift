@@ -625,3 +625,17 @@ private struct CertificateTrustSheet: View {
         }
     }
 }
+
+#if DEBUG
+#Preview("Onboarding · Light") {
+    OnboardingRootView()
+        .toneTheme(ToneTheme())
+        .preferredColorScheme(.light)
+}
+
+#Preview("Onboarding · Dark") {
+    OnboardingRootView()
+        .toneTheme(ToneTheme())
+        .preferredColorScheme(.dark)
+}
+#endif

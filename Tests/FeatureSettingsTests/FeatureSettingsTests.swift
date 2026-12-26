@@ -239,4 +239,63 @@ struct FeatureSettingsTests {
         #expect(await vault.clearedServers == ["srv_1"])
         #expect(loggedOutCalled == true)
     }
+
+    @MainActor
+    @Test("Two-step logout confirmation warns when unsynced voice recording segments exist (alone or combined with outbox drafts)")
+    func logoutConfirmationWarnsOnPendingVoiceSegments() async {
+        @MainActor
+        final class VoiceSegmentCounterBox {
+            var count: Int
+            init(_ count: Int) { self.count = count }
+        }
+
+        let api = MockSettingsAPIClient()
+        let vault = MockSettingsVault()
+        let cache = MockSettingsCache()
+        let themeStore = MockThemeStore()
+        let segmentBox = VoiceSegmentCounterBox(3)
+
+        let vm = SettingsViewModel(
+            endpoint: endpoint,
+            apiClient: api,
+            credentialVault: vault,
+            offlineCacheStore: cache,
+            themePreferenceStore: themeStore,
+            pendingVoiceSegmentsCount: { segmentBox.count }
+        )
+
+        // 1. Only unsynced voice recording segments exist (0 outbox drafts)
+        await vm.requestLogout()
+        #expect(vm.isShowingLogoutConfirmation == true)
+        #expect(vm.pendingOfflineDraftCount == 0)
+        #expect(vm.pendingVoiceSegmentCount == 3)
+        #expect(vm.hasUnsyncedDataBeforeLogout == true)
+        #expect(vm.logoutUnsyncedWarningTitle == "尚有 3 段录音分片未同步")
+        #expect(vm.logoutUnsyncedWarningMessage?.contains("录音分片") == true)
+        vm.cancelLogout()
+
+        // 2. Both outbox drafts AND unsynced voice recording segments exist
+        await cache.seedOutbox([
+            OutboxMutation(
+                idempotencyKey: "00000000-0000-4000-8000-000000000010",
+                serverID: "srv_1",
+                mutationType: .chatMessageDraft,
+                payloadJSON: #"{"conversation_id":"conv_1","content":"离线消息"}"#,
+                createdAtEpochMs: 5_000
+            ),
+        ])
+        segmentBox.count = 2
+        await vm.requestLogout()
+        #expect(vm.pendingOfflineDraftCount == 1)
+        #expect(vm.pendingVoiceSegmentCount == 2)
+        #expect(vm.logoutUnsyncedWarningTitle == "尚有 1 项离线草稿与 2 段录音分片未同步")
+        #expect(vm.logoutUnsyncedWarningMessage?.contains("离线草稿与录音分片") == true)
+
+        // 3. Confirming logout resets both counters cleanly
+        await vm.confirmLogout()
+        #expect(vm.pendingOfflineDraftCount == 0)
+        #expect(vm.pendingVoiceSegmentCount == 0)
+        #expect(vm.hasUnsyncedDataBeforeLogout == false)
+        #expect(vm.logoutUnsyncedWarningTitle == nil)
+    }
 }

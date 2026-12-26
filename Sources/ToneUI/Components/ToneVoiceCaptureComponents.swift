@@ -167,6 +167,7 @@ public struct ToneVoiceCaptureStatusBar: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private let model: ToneVoiceCaptureStatusBarModel
+    private let accessibilityIdentifier: String?
     private let onStart: (() -> Void)?
     private let onStop: (() -> Void)?
     private let onResume: (() -> Void)?
@@ -174,12 +175,14 @@ public struct ToneVoiceCaptureStatusBar: View {
 
     public init(
         model: ToneVoiceCaptureStatusBarModel,
+        accessibilityIdentifier: String? = "fdb.voice.bar",
         onStart: (() -> Void)? = nil,
         onStop: (() -> Void)? = nil,
         onResume: (() -> Void)? = nil,
         onRetryUploads: (() -> Void)? = nil
     ) {
         self.model = model
+        self.accessibilityIdentifier = accessibilityIdentifier
         self.onStart = onStart
         self.onStop = onStop
         self.onResume = onResume
@@ -240,6 +243,8 @@ public struct ToneVoiceCaptureStatusBar: View {
                 }
             }
         }
+        .accessibilityElement(children: .contain)
+        .modifier(OptionalAccessibilityIdentifierModifier(identifier: accessibilityIdentifier))
     }
 
     @ViewBuilder

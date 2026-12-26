@@ -706,3 +706,59 @@ public struct ToneConfirmationSheet: View {
         }
     }
 }
+
+#if DEBUG
+private struct ToneFeedbackPreviewShowcase: View {
+    @Environment(\.toneTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
+                ToneInlineBanner(
+                    title: "正在展示离线缓存内容",
+                    message: "网络连接恢复后将自动同步待发送队列。",
+                    tone: .neutral,
+                    actionTitle: "立即刷新"
+                ) {}
+
+                ToneToast(
+                    model: ToneToastModel(
+                        message: "已批准数据库变更申请",
+                        tone: .success,
+                        actionTitle: "查看"
+                    ),
+                    onAction: {},
+                    onDismiss: {}
+                )
+
+                ToneL2Disclosure(title: "查看诊断摘要", initiallyExpanded: true, copyPayload: "app_version=0.1.0") {
+                    Text("app_version=0.1.0\napi_version=v1")
+                        .toneFont(.code, weight: .regular)
+                }
+
+                ToneCard {
+                    ToneEmptyState(
+                        systemImage: "checkmark.circle",
+                        title: "收件箱已清空",
+                        message: "当前没有需要您处理的审批事项。"
+                    )
+                }
+            }
+            .padding(ToneTokens.Spacing.space4)
+        }
+        .background(theme.colors.bg.color(for: colorScheme))
+        .toneTheme(ToneTheme())
+    }
+}
+
+#Preview("Tone Feedback · Light") {
+    ToneFeedbackPreviewShowcase()
+        .preferredColorScheme(.light)
+}
+
+#Preview("Tone Feedback · Dark") {
+    ToneFeedbackPreviewShowcase()
+        .preferredColorScheme(.dark)
+}
+#endif

@@ -235,3 +235,42 @@ struct OptionalAccessibilityIdentifierModifier: ViewModifier {
         }
     }
 }
+
+#if DEBUG
+private struct ToneControlsPreviewShowcase: View {
+    @Environment(\.toneTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
+            ToneCard {
+                VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
+                    HStack(spacing: ToneTokens.Spacing.space2) {
+                        ToneBadge("运行正常", tone: .success)
+                        ToneBadge("待处理 3", tone: .warning)
+                        ToneBadge("智能摘要", tone: .ai)
+                    }
+                    ToneButton("新建工作区对话", systemImage: "square.and.pencil", variant: .primary, fullWidth: true) {}
+                    HStack(spacing: ToneTokens.Spacing.space2) {
+                        ToneButton("查看详情", variant: .secondary, fullWidth: true) {}
+                        ToneButton("移除会话", variant: .dangerOutline, fullWidth: true) {}
+                    }
+                }
+            }
+        }
+        .padding(ToneTokens.Spacing.space4)
+        .background(theme.colors.bg.color(for: colorScheme))
+        .toneTheme(ToneTheme())
+    }
+}
+
+#Preview("Tone Controls · Light") {
+    ToneControlsPreviewShowcase()
+        .preferredColorScheme(.light)
+}
+
+#Preview("Tone Controls · Dark") {
+    ToneControlsPreviewShowcase()
+        .preferredColorScheme(.dark)
+}
+#endif

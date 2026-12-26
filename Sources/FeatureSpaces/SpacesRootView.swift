@@ -200,9 +200,12 @@ private struct SpacesContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
                     if viewModel.isOffline {
+                        let isOfflineSearchBanner = targetPane == .search && viewModel.isShowingOfflineSearchResults
                         ToneInlineBanner(
-                            title: "当前处于离线模式",
-                            message: "正在展示本地缓存的空间列表。",
+                            title: isOfflineSearchBanner ? "正在显示离线缓存搜索结果" : "当前处于离线模式",
+                            message: isOfflineSearchBanner
+                                ? "当前网络暂不可用，已从本机离线索引为您毫秒级检索匹配内容。"
+                                : "正在展示本地缓存的空间列表。",
                             tone: .neutral
                         )
                     }
@@ -641,3 +644,17 @@ private struct SpacesContentView: View {
         }
     }
 }
+
+#if DEBUG
+#Preview("Spaces · Light") {
+    SpacesRootView()
+        .toneTheme(ToneTheme())
+        .preferredColorScheme(.light)
+}
+
+#Preview("Spaces · Dark") {
+    SpacesRootView()
+        .toneTheme(ToneTheme())
+        .preferredColorScheme(.dark)
+}
+#endif

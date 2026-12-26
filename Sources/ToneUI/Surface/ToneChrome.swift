@@ -60,17 +60,20 @@ public struct ToneTabItem: Identifiable, Sendable, Hashable {
     public let title: String
     public let systemImage: String
     public let badgeCount: Int
+    public let accessibilityIdentifier: String?
 
     public init(
         id: String,
         title: String,
         systemImage: String,
-        badgeCount: Int = 0
+        badgeCount: Int = 0,
+        accessibilityIdentifier: String? = nil
     ) {
         self.id = id
         self.title = title
         self.systemImage = systemImage
         self.badgeCount = badgeCount
+        self.accessibilityIdentifier = accessibilityIdentifier
     }
 }
 
@@ -134,7 +137,7 @@ public struct ToneTabBar: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(item.title)
-                    .accessibilityIdentifier("tab_\(item.id)")
+                    .accessibilityIdentifier(item.accessibilityIdentifier ?? "fdb.tab.\(item.id)")
                     .accessibilityAddTraits(isSelected ? [.isSelected] : [])
                 }
             }
