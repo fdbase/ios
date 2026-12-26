@@ -7,6 +7,7 @@ import ToneUI
 struct ToneMetricStripBlockView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.toneIROntologyRuntime) private var ontologyRuntime
 
     let block: ToneIRBlock
 
@@ -72,9 +73,15 @@ struct ToneMetricStripBlockView: View {
                 )
             }
         }
+        if let runtimeMetrics = ontologyRuntime?.metrics(for: block), !runtimeMetrics.isEmpty {
+            return runtimeMetrics.map { resolved in
+                MetricEntry(label: resolved.label, value: resolved.value, delta: resolved.delta)
+            }
+        }
         if let metrics = block.binding?.metrics, !metrics.isEmpty {
+            let placeholder = (ontologyRuntime?.isLoading == true) ? "…" : "—"
             return metrics.map { spec in
-                MetricEntry(label: spec.label, value: "—", delta: nil)
+                MetricEntry(label: spec.label, value: placeholder, delta: nil)
             }
         }
         return []
@@ -166,6 +173,7 @@ struct ToneDataGridBlockView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.toneIROntologyRuntime) private var ontologyRuntime
 
     private enum DisplayMode: String, Hashable, Sendable {
         case cards = "卡片"
@@ -196,7 +204,7 @@ struct ToneDataGridBlockView: View {
                 ) { $0.rawValue }
             }
 
-            if block.rows.count > 2 {
+            if effectiveRows.count > 2 {
                 ToneTextField(
                     placeholder: "搜索记录",
                     text: $searchQuery
@@ -393,13 +401,21 @@ struct ToneDataGridBlockView: View {
         }
     }
 
+    private var effectiveRows: [[AnyJSONValue]] {
+        if !block.rows.isEmpty {
+            return block.rows
+        }
+        return ontologyRuntime?.rows(for: block) ?? []
+    }
+
     private func computeFilteredAndSortedRows() -> [[AnyJSONValue]] {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let sourceRows = effectiveRows
         let baseRows: [[AnyJSONValue]]
         if trimmed.isEmpty {
-            baseRows = block.rows
+            baseRows = sourceRows
         } else {
-            baseRows = block.rows.filter { row in
+            baseRows = sourceRows.filter { row in
                 row.contains { $0.displayString.lowercased().contains(trimmed) }
             }
         }

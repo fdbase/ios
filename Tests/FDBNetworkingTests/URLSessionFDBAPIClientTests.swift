@@ -1444,4 +1444,119 @@ struct URLSessionFDBAPIClientTests {
             }
         }
     }
+
+    @Test("batchQueryOntologyObjects calls POST /api/v1/ontology/batch-query with aggregates, decodes aggregations & partial errors, and enforces 1...32 bounds")
+    func batchQueryOntologyObjectsWireParityAndValidation() async throws {
+        let captured = OSAllocatedUnfairLock<[CapturedHTTPRequest]>(initialState: [])
+        let h = Self.makeHarness { req in
+            captured.withLock { $0.append(req) }
+            guard req.method == "POST", req.url.path == "/api/v1/ontology/batch-query" else {
+                return StubHTTPResponse(statusCode: 404)
+            }
+            return StubHTTPResponse(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"],
+                json: """
+                {
+                  "results": [
+                    {
+                      "key": "kpi_orders",
+                      "index": 0,
+                      "result": {
+                        "ontology_uri": "ontology://supply/procurement/purchase_order",
+                        "namespace": "procurement",
+                        "object_type": "purchase_order",
+                        "backing_kind": "table",
+                        "items": [
+                          {
+                            "id": "po_1",
+                            "namespace": "procurement",
+                            "object_type": "purchase_order",
+                            "title": "PO-001",
+                            "properties": {"amount": 12500, "status": "open"}
+                          }
+                        ],
+                        "total": 42,
+                        "has_more": true,
+                        "aggregations": {
+                          "m_0": 42,
+                          "m_1": 128500.5
+                        }
+                      }
+                    },
+                    {
+                      "key": "kpi_missing",
+                      "index": 1,
+                      "error": "object_type not found",
+                      "code": "not_found"
+                    }
+                  ]
+                }
+                """
+            )
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+        try await h.vault.saveBearerToken("fdb_tok_batch", for: h.endpoint.serverID)
+
+        // 1. Validated batch request decodes aggregations and partial errors
+        let req = OntologyBatchQueryRequest(
+            spaceSlug: "supply",
+            queries: [
+                OntologyBatchQueryItem(
+                    key: "kpi_orders",
+                    spaceSlug: "supply",
+                    namespace: "procurement",
+                    objectType: "purchase_order",
+                    aggregates: [
+                        OntologyAggregateSpec(alias: "m_0", op: "count"),
+                        OntologyAggregateSpec(alias: "m_1", op: "sum", property: "amount"),
+                    ],
+                    limit: 1
+                ),
+                OntologyBatchQueryItem(
+                    key: "kpi_missing",
+                    spaceSlug: "supply",
+                    namespace: "procurement",
+                    objectType: "unknown_type",
+                    limit: 1
+                ),
+            ]
+        )
+
+        let batch = try await h.client.batchQueryOntologyObjects(endpoint: h.endpoint, request: req)
+        #expect(batch.results.count == 2)
+        #expect(batch.results[0].key == "kpi_orders")
+        #expect(batch.results[0].result?.total == 42)
+        #expect(batch.results[0].result?.aggregations["m_0"] == .int(42))
+        #expect(batch.results[0].result?.aggregations["m_1"] == .double(128500.5))
+        #expect(batch.results[1].key == "kpi_missing")
+        #expect(batch.results[1].error == "object_type not found")
+        #expect(batch.results[1].code == "not_found")
+
+        let sent = captured.withLock { $0 }
+        #expect(sent.count == 1)
+        #expect(sent[0].method == "POST")
+        #expect(sent[0].url.path == "/api/v1/ontology/batch-query")
+        #expect(sent[0].header("Authorization") == "Bearer fdb_tok_batch")
+        #expect(sent[0].bodyString.contains("\"object_type\":\"purchase_order\""))
+        #expect(sent[0].bodyString.contains("\"alias\":\"m_1\""))
+
+        // 2. Empty and >32 queries are rejected client-side without touching network
+        await #expect(throws: FDBAppError.self) {
+            _ = try await h.client.batchQueryOntologyObjects(
+                endpoint: h.endpoint,
+                request: OntologyBatchQueryRequest(queries: [])
+            )
+        }
+        let oversized = (0..<33).map { idx in
+            OntologyBatchQueryItem(key: "q_\(idx)", namespace: "procurement", objectType: "purchase_order")
+        }
+        await #expect(throws: FDBAppError.self) {
+            _ = try await h.client.batchQueryOntologyObjects(
+                endpoint: h.endpoint,
+                request: OntologyBatchQueryRequest(queries: oversized)
+            )
+        }
+        #expect(captured.withLock { $0.count } == 1)
+    }
 }

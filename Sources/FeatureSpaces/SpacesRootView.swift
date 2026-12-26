@@ -81,6 +81,7 @@ private struct SpacesContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.colors.bg.color(for: colorScheme))
+        .toneIROntologyRuntime(viewModel.ontologyRuntime)
         .task(id: initialSpaceSlug) {
             if viewModel.spaces.isEmpty && !viewModel.isLoading {
                 await viewModel.loadSpaces()
@@ -198,7 +199,7 @@ private struct SpacesContentView: View {
             }
 
             ScrollView {
-                VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
+                LazyVStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
                     if viewModel.isOffline {
                         let isOfflineSearchBanner = targetPane == .search && viewModel.isShowingOfflineSearchResults
                         ToneInlineBanner(
@@ -346,7 +347,7 @@ private struct SpacesContentView: View {
     }
 
     private var spaceExtensionsSection: some View {
-        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
+        LazyVStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
             Text("扩展功能")
                 .toneFont(.lg, weight: .semibold)
                 .foregroundStyle(theme.colors.ink.color(for: colorScheme))

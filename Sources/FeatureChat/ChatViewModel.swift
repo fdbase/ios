@@ -135,6 +135,7 @@ public final class ChatViewModel {
     public private(set) var lastSeq: Int64?
     public private(set) var lastMessageSeq: Int64?
     public private(set) var lastMarkedReadSeq: Int64?
+    public let ontologyRuntime: ToneIROntologyRuntime
     public let toneIRActionSession: ToneIRActionSession
 
     public var pendingOfflineDraftCount: Int {
@@ -167,7 +168,8 @@ public final class ChatViewModel {
         streamCoalesceNanoseconds: UInt64 = StreamingTurnBuffer.defaultCoalesceNanoseconds,
         onSessionRevoked: (@MainActor () -> Void)? = nil,
         onOpenDeepLink: (@MainActor (String) -> Void)? = nil,
-        onOpenExternalURL: (@MainActor (String) -> Void)? = nil
+        onOpenExternalURL: (@MainActor (String) -> Void)? = nil,
+        ontologyRuntime: ToneIROntologyRuntime? = nil
     ) {
         self.endpoint = endpoint
         self.conversationID = conversationID
@@ -180,9 +182,15 @@ public final class ChatViewModel {
         self.onSessionRevoked = onSessionRevoked
         self.onOpenDeepLink = onOpenDeepLink
         self.onOpenExternalURL = onOpenExternalURL
-        self.toneIRActionSession = ToneIRActionSession(
+        let resolvedRuntime = ontologyRuntime ?? ToneIROntologyRuntime(
             endpoint: endpoint,
             apiClient: apiClient
+        )
+        self.ontologyRuntime = resolvedRuntime
+        self.toneIRActionSession = ToneIRActionSession(
+            endpoint: endpoint,
+            apiClient: apiClient,
+            ontologyRuntime: resolvedRuntime
         )
     }
 

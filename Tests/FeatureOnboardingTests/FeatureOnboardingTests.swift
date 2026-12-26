@@ -681,7 +681,9 @@ struct FeatureOnboardingTests {
             lanDiscoveryBrowser: lanBrowser
         )
         vm.startLANDiscovery()
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        for _ in 0..<200 where vm.discoveredLANWorkspaces != [resolved] {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
         #expect(vm.discoveredLANWorkspaces == [resolved])
 
         await vm.selectDiscoveredWorkspace(resolved)

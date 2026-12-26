@@ -982,6 +982,41 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         }
     }
 
+    public func batchQueryOntologyObjects(
+        endpoint: ServerEndpoint,
+        request: OntologyBatchQueryRequest
+    ) async throws -> OntologyBatchQueryResult {
+        guard !request.queries.isEmpty else {
+            throw FDBAppError.problem(
+                ProblemDetail(
+                    code: "validation_failed",
+                    status: 422,
+                    title: "Empty batch query",
+                    detail: "queries must not be empty"
+                )
+            )
+        }
+        guard request.queries.count <= OntologyBatchQueryRequest.maxBatchQueryItems else {
+            throw FDBAppError.problem(
+                ProblemDetail(
+                    code: "validation_failed",
+                    status: 422,
+                    title: "Batch query limit exceeded",
+                    detail: "queries exceeds maximum batch size of \(OntologyBatchQueryRequest.maxBatchQueryItems)"
+                )
+            )
+        }
+        let bodyData = try Self.codecPool.encode(request)
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: ["api", "v1", "ontology", "batch-query"],
+            method: "POST",
+            bodyData: bodyData
+        ) { data, _ in
+            try Self.codecPool.decode(OntologyBatchQueryResult.self, from: data)
+        }
+    }
+
     public func search(
         endpoint: ServerEndpoint,
         query: String,

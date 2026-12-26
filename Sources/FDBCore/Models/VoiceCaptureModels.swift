@@ -567,9 +567,9 @@ public struct CreateCaptureSessionRequest: Sendable, Codable, Equatable, Hashabl
     }
 }
 
-/// Flat Huma JSON response for `POST /api/v1/meetings/capture-sessions`,
-/// `POST /api/v1/meetings/capture-sessions/{id}/finalize`, and
-/// `GET /api/v1/meetings/capture-sessions/{id}`.
+/// Flat Huma JSON response for `POST /api/v1/ext/routes/workspace-meetings/capture-sessions`,
+/// `POST /api/v1/ext/routes/workspace-meetings/capture-sessions/{id}/finalize`, and
+/// `GET /api/v1/ext/routes/workspace-meetings/capture-sessions/{id}`.
 public struct CaptureSessionDTO: Sendable, Codable, Equatable, Hashable, Identifiable {
     public let id: String
     public let orgID: String?
@@ -737,7 +737,7 @@ public struct CaptureSessionDTO: Sendable, Codable, Equatable, Hashable, Identif
     }
 }
 
-/// Request body for `POST /api/v1/meetings/capture-sessions/{id}/segments`.
+/// Request body for `POST /api/v1/ext/routes/workspace-meetings/capture-sessions/{id}/segments`.
 public struct UploadCaptureSegmentRequest: Sendable, Codable, Equatable, Hashable {
     public let seqNo: Int
     public let startMs: Int64
@@ -792,7 +792,7 @@ public struct UploadCaptureSegmentRequest: Sendable, Codable, Equatable, Hashabl
     }
 }
 
-/// Response body for `POST /api/v1/meetings/capture-sessions/{id}/segments`.
+/// Response body for `POST /api/v1/ext/routes/workspace-meetings/capture-sessions/{id}/segments`.
 public struct CaptureAudioSegmentDTO: Sendable, Codable, Equatable, Hashable, Identifiable {
     public let id: String
     public let sessionID: String?
@@ -884,7 +884,7 @@ public struct CaptureAudioSegmentDTO: Sendable, Codable, Equatable, Hashable, Id
     }
 }
 
-/// Request body for `POST /api/v1/meetings/capture-sessions/{id}/finalize`.
+/// Request body for `POST /api/v1/ext/routes/workspace-meetings/capture-sessions/{id}/finalize`.
 public struct FinalizeCaptureSessionRequest: Sendable, Codable, Equatable, Hashable {
     public let endedAt: String?
     public let audioFingerprint: String?
@@ -947,7 +947,7 @@ public struct FinalizeCaptureSessionRequest: Sendable, Codable, Equatable, Hasha
     }
 }
 
-/// Request body for `POST /api/v1/meetings/{id}/promote` (explicit personal -> team space gate).
+/// Request body for `POST /api/v1/ext/routes/workspace-meetings/{id}/promote` (explicit personal -> team space gate).
 public struct PromoteMeetingRequest: Sendable, Codable, Equatable, Hashable {
     public let targetSpaceID: String?
     public let targetSpaceSlug: String?
@@ -982,7 +982,7 @@ public struct PromoteMeetingRequest: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-/// Flat Huma JSON response for `POST /api/v1/meetings/{id}/promote`.
+/// Flat Huma JSON response for `POST /api/v1/ext/routes/workspace-meetings/{id}/promote`.
 public struct PromotedMeetingDTO: Sendable, Codable, Equatable, Hashable, Identifiable {
     public let id: String
     public let spaceID: String?

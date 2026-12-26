@@ -385,17 +385,23 @@ public final class ToneIRActionSession {
     public var exportedPayload: ToneIRExportPayload?
 
     private let dispatcher: ToneIRActionDispatcher
+    private weak var ontologyRuntime: ToneIROntologyRuntime?
+    private let refreshesOntologyOnSuccess: Bool
 
     public init(
         endpoint: ServerEndpoint,
         apiClient: any FDBAPIClientProtocol,
-        locale: ErrorLocale = .zh
+        locale: ErrorLocale = .zh,
+        ontologyRuntime: ToneIROntologyRuntime? = nil,
+        refreshesOntologyOnSuccess: Bool = true
     ) {
         self.dispatcher = ToneIRActionDispatcher(
             endpoint: endpoint,
             apiClient: apiClient,
             locale: locale
         )
+        self.ontologyRuntime = ontologyRuntime
+        self.refreshesOntologyOnSuccess = refreshesOntologyOnSuccess
     }
 
     public func clearOutcome() {
@@ -425,14 +431,28 @@ public final class ToneIRActionSession {
         isExecuting = true
         outcome = nil
 
-        let result = await dispatcher.executeAction(
-            actionURI: trimmed,
-            params: params,
-            defaultSpaceSlug: defaultSpaceSlug,
-            expectedExtensionID: expectedExtensionID
-        )
+        let result: ToneIRActionOutcome
+        let alreadyRefreshedOntology: Bool
+        if let ontologyRuntime, OntologyActionURI.parse(trimmed) != nil {
+            result = await ontologyRuntime.executeAction(
+                actionURI: trimmed,
+                params: params,
+                spaceSlug: defaultSpaceSlug,
+                autoRefresh: refreshesOntologyOnSuccess
+            )
+            alreadyRefreshedOntology = refreshesOntologyOnSuccess
+        } else {
+            result = await dispatcher.executeAction(
+                actionURI: trimmed,
+                params: params,
+                defaultSpaceSlug: defaultSpaceSlug,
+                expectedExtensionID: expectedExtensionID
+            )
+            alreadyRefreshedOntology = false
+        }
         await finish(
             result: result,
+            alreadyRefreshedOntology: alreadyRefreshedOntology,
             onDocumentUpdated: onDocumentUpdated,
             onActionSucceeded: onActionSucceeded,
             onPendingApprovalCreated: onPendingApprovalCreated,
@@ -679,6 +699,7 @@ public final class ToneIRActionSession {
 
     private func finish(
         result: ToneIRActionOutcome,
+        alreadyRefreshedOntology: Bool = false,
         onDocumentUpdated: (@MainActor (ToneIRDocument) -> Void)?,
         onActionSucceeded: (@MainActor () async -> Void)?,
         onPendingApprovalCreated: (@MainActor (String?) -> Void)?,
@@ -688,6 +709,9 @@ public final class ToneIRActionSession {
         outcome = result
         switch result {
         case .succeeded:
+            if !alreadyRefreshedOntology && refreshesOntologyOnSuccess {
+                await ontologyRuntime?.invalidateAndRefresh()
+            }
             await onActionSucceeded?()
         case let .loadedDocument(document, _):
             onDocumentUpdated?(document)

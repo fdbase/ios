@@ -122,6 +122,7 @@ private struct HubContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.colors.bg.color(for: colorScheme))
+        .toneIROntologyRuntime(viewModel.ontologyRuntime)
         .task {
             if viewModel.lastSuccessfulLoadEpochMs == nil
                 && viewModel.conversations.isEmpty

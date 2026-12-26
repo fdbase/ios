@@ -28,7 +28,7 @@ public enum MobileFallbackMode: String, Sendable, Codable, Equatable, Hashable {
             return .summaryCard
         case "link":
             return .link
-        case "tone_ir_compact":
+        case "tone_ir", "tone_ir_compact":
             return .toneIRCompact
         case "hide", "hidden":
             return .hide

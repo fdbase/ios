@@ -58,7 +58,7 @@ public struct DefaultToneIRValidator: ToneIRValidator, Sendable {
     public static let shared = DefaultToneIRValidator()
 
     public static let fieldKeyPattern = #"^fld_[a-zA-Z0-9_]{1,60}$"#
-    public static let ontologyURIPattern = #"^ontology://[a-z][a-z0-9_]{0,63}/[a-z][a-z0-9_]{0,63}$"#
+    public static let ontologyURIPattern = #"^ontology://(?:[a-z0-9][a-z0-9_-]{0,63}/)?[a-z][a-z0-9_-]{0,63}/[a-z][a-z0-9_-]{0,63}$"#
     public static let actionURIPattern = #"^action://[a-z][a-z0-9_]{0,63}/[a-z][a-z0-9_]{0,63}$"#
     public static let allowedPaperSizes: Set<String> = ["A4", "Letter"]
     public static let maxRawJSONDepth: Int = ToneIRDocument.maxBlockDepth + 8

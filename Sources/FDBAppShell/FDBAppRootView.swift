@@ -1562,8 +1562,14 @@ private struct ExternalWebContainerView: View {
 /// Per-server tab ViewModel holder created once per `server.id` so SwiftUI `View.init`
 /// re-evaluations never allocate or reset any of the 4 feature ViewModels.
 @MainActor
+private final class WorkspaceSpaceSlugResolver {
+    var resolve: @MainActor () -> String? = { nil }
+}
+
+@MainActor
 private final class WorkspaceTabCoordinator {
     let serverID: String
+    let ontologyRuntime: ToneIROntologyRuntime
     let hubViewModel: HubViewModel
     let approvalsViewModel: ApprovalsViewModel
     let spacesViewModel: SpacesViewModel
@@ -1583,6 +1589,14 @@ private final class WorkspaceTabCoordinator {
         let sessionExpiredHandler: @MainActor () -> Void = {
             Task { await router.handleSessionExpired(using: container) }
         }
+
+        let spaceSlugResolver = WorkspaceSpaceSlugResolver()
+        let sharedOntologyRuntime = ToneIROntologyRuntime(
+            endpoint: endpoint,
+            apiClient: container.apiClient,
+            defaultSpaceSlugProvider: { spaceSlugResolver.resolve() }
+        )
+        self.ontologyRuntime = sharedOntologyRuntime
 
         self.hubViewModel = HubViewModel(
             endpoint: endpoint,
@@ -1612,7 +1626,8 @@ private final class WorkspaceTabCoordinator {
             onSessionExpired: sessionExpiredHandler,
             onOrgModeChanged: { mode in
                 router.updateOrgMode(mode)
-            }
+            },
+            ontologyRuntime: sharedOntologyRuntime
         )
 
         self.approvalsViewModel = ApprovalsViewModel(
@@ -1632,8 +1647,13 @@ private final class WorkspaceTabCoordinator {
             offlineCacheStore: container.offlineCacheStore,
             onOpenExternalURL: onOpenExternalCandidate,
             onSessionExpired: sessionExpiredHandler,
-            onOpenDeepLink: onOpenDeepLinkURI
+            onOpenDeepLink: onOpenDeepLinkURI,
+            ontologyRuntime: sharedOntologyRuntime
         )
+
+        spaceSlugResolver.resolve = { [weak spacesVM = self.spacesViewModel, weak hubVM = self.hubViewModel] in
+            spacesVM?.activeSpace?.slug ?? hubVM?.spaces.first?.slug
+        }
 
         self.settingsViewModel = SettingsViewModel(
             endpoint: endpoint,
@@ -1730,6 +1750,7 @@ private struct AuthenticatedShellView: View {
                                 endpoint: ServerEndpoint(serverID: server.id, baseURL: server.baseURL),
                                 conversationID: conversationID,
                                 container: container,
+                                ontologyRuntime: tabs.ontologyRuntime,
                                 onNavigateBack: {
                                     router.activeChatConversationID = nil
                                 },
@@ -1745,6 +1766,7 @@ private struct AuthenticatedShellView: View {
                 }
             }
         }
+        .toneIROntologyRuntime(tabs.ontologyRuntime)
         .background( keyboardShortcutsOverlay(tabs: tabs) )
         .task(id: server.id) {
             if coordinator?.serverID != server.id {
@@ -2384,6 +2406,7 @@ private struct ChatHostView: View {
         endpoint: ServerEndpoint,
         conversationID: String,
         container: AppContainer,
+        ontologyRuntime: ToneIROntologyRuntime? = nil,
         onNavigateBack: @escaping () -> Void,
         onSessionRevoked: @escaping @MainActor () -> Void,
         onOpenDeepLink: @escaping @MainActor (String) -> Void,
@@ -2399,7 +2422,8 @@ private struct ChatHostView: View {
                 offlineCacheStore: container.offlineCacheStore,
                 onSessionRevoked: onSessionRevoked,
                 onOpenDeepLink: onOpenDeepLink,
-                onOpenExternalURL: onOpenExternalURL
+                onOpenExternalURL: onOpenExternalURL,
+                ontologyRuntime: ontologyRuntime
             )
         )
     }
