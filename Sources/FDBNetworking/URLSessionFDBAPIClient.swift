@@ -113,7 +113,7 @@ private final class JSONCodecPool: Sendable {
 
 /// Zero-dependency native `URLSession` implementation of ``FDBAPIClientProtocol``
 /// with full live `fdbased` wire-parity:
-/// - Explicit `User-Agent: FDBase-iOS/<clientVersion> (iOS; Apple)` on every request.
+/// - Explicit `User-Agent: FDBase-iOS/<clientVersion> (iPhone; iOS; Mobile; Apple)` on every request.
 /// - Session cookie preference on `/api/v1/auth/sessions*`, `/api/v1/auth/api-tokens/*/rotate`, and `/api/v1/auth/logout`.
 /// - `Set-Cookie: fdbase_session=...` capture on login, pair-code redeem, and desktop exchange.
 /// - Header-only `Idempotency-Key` on `POST /api/v1/approvals/{id}/decide`.
@@ -124,8 +124,8 @@ private final class JSONCodecPool: Sendable {
 public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
     public typealias SleepClosure = @Sendable (UInt64) async throws -> Void
 
-    public static let defaultClientVersion = "0.1.0"
-    public static let defaultUserAgent = makeUserAgent(clientVersion: defaultClientVersion)
+    public static let defaultClientVersion = FDBVersion.current
+    public static let defaultUserAgent = FDBClientUserAgent.defaultIOS
     public static let sessionCookieName = "fdbase_session"
 
     private static let codecPool = JSONCodecPool()
@@ -146,7 +146,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
     public static func makeUserAgent(clientVersion: String) -> String {
         let cleaned = clientVersion.trimmingCharacters(in: .whitespacesAndNewlines)
         let version = cleaned.isEmpty ? defaultClientVersion : cleaned
-        return "FDBase-iOS/\(version) (iOS; Apple)"
+        return FDBClientUserAgent.iOS(version: version)
     }
 
     public init(
@@ -606,6 +606,379 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
                 sizeBytes: Int64(data.count),
                 etag: response.value(forHTTPHeaderField: "ETag")
             )
+        }
+    }
+
+    public func fetchFileGovernance(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        path: String
+    ) async throws -> KBFileGovernance? {
+        let safeSpace = try Self.validateSinglePathSegment(spaceSlug, fieldName: "space_slug")
+        do {
+            return try await executeAuthenticated(
+                endpoint: endpoint,
+                pathSegments: ["api", "v1", "spaces", safeSpace, "files", "governance"],
+                method: "GET",
+                queryItems: [URLQueryItem(name: "path", value: path)]
+            ) { data, _ in
+                guard !data.isEmpty else { return nil }
+                return try Self.codecPool.decode(KBFileGovernance.self, from: data)
+            }
+        } catch let appError as FDBAppError {
+            if case let .httpStatus(status, _) = appError, status == 404 {
+                return nil
+            }
+            if case let .problem(problem) = appError, problem.status == 404 {
+                return nil
+            }
+            throw appError
+        }
+    }
+
+    // MARK: - Multi-Dimensional Tables (/api/v1/tables/*)
+
+    public func listTables(
+        endpoint: ServerEndpoint,
+        spaceSlug: String?,
+        limit: Int?,
+        offset: Int?
+    ) async throws -> [TableSummary] {
+        var items: [URLQueryItem] = []
+        if let spaceSlug = Self.nonBlank(spaceSlug) {
+            items.append(URLQueryItem(name: "space", value: spaceSlug))
+        }
+        if let limit {
+            items.append(URLQueryItem(name: "limit", value: String(limit)))
+        }
+        if let offset {
+            items.append(URLQueryItem(name: "offset", value: String(offset)))
+        }
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: ["api", "v1", "tables"],
+            method: "GET",
+            queryItems: items
+        ) { data, _ in
+            try Self.decodeListEnvelope(TableSummary.self, from: data, envelopeKeys: ["items", "tables"])
+        }
+    }
+
+    public func fetchTableSchema(
+        endpoint: ServerEndpoint,
+        tableID: String
+    ) async throws -> TableWithSchema {
+        let safeID = try Self.validateSinglePathSegment(tableID, fieldName: "table_id")
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: ["api", "v1", "tables", safeID],
+            method: "GET"
+        ) { data, _ in
+            try Self.codecPool.decode(TableWithSchema.self, from: data)
+        }
+    }
+
+    public func queryTableRecords(
+        endpoint: ServerEndpoint,
+        tableID: String,
+        request: TableQueryRequest
+    ) async throws -> TableQueryResult {
+        let safeID = try Self.validateSinglePathSegment(tableID, fieldName: "table_id")
+        let bodyData = try Self.codecPool.encode(request)
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: ["api", "v1", "tables", safeID, "records", "query"],
+            method: "POST",
+            bodyData: bodyData
+        ) { data, _ in
+            try Self.codecPool.decode(TableQueryResult.self, from: data)
+        }
+    }
+
+    public func createTableRecord(
+        endpoint: ServerEndpoint,
+        tableID: String,
+        request: CreateTableRecordRequest
+    ) async throws -> TableRecord {
+        let safeID = try Self.validateSinglePathSegment(tableID, fieldName: "table_id")
+        let bodyData = try Self.codecPool.encode(request)
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: ["api", "v1", "tables", safeID, "records"],
+            method: "POST",
+            bodyData: bodyData
+        ) { data, _ in
+            try Self.codecPool.decode(TableRecord.self, from: data)
+        }
+    }
+
+    public func updateTableRecord(
+        endpoint: ServerEndpoint,
+        tableID: String,
+        recordID: String,
+        request: UpdateTableRecordRequest
+    ) async throws -> TableRecord {
+        let safeTableID = try Self.validateSinglePathSegment(tableID, fieldName: "table_id")
+        let safeRecordID = try Self.validateSinglePathSegment(recordID, fieldName: "record_id")
+        let bodyData = try Self.codecPool.encode(request)
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: ["api", "v1", "tables", safeTableID, "records", safeRecordID],
+            method: "PATCH",
+            bodyData: bodyData
+        ) { data, _ in
+            try Self.codecPool.decode(TableRecord.self, from: data)
+        }
+    }
+
+    // MARK: - Workspace Calendar (/api/v1/ext/routes/workspace-calendar/*)
+
+    public func listCalendars(
+        endpoint: ServerEndpoint,
+        spaceSlug: String?
+    ) async throws -> [WorkspaceCalendarSummary] {
+        var items: [URLQueryItem] = []
+        if let spaceSlug = Self.nonBlank(spaceSlug) {
+            items.append(URLQueryItem(name: "space_slug", value: spaceSlug))
+        }
+        let pathSegments = try Self.resolveExtensionRouteSegments(
+            slug: FDBExtensionSlugs.workspaceCalendar,
+            path: "calendars"
+        )
+        return try await executeExtensionCollection(
+            slug: FDBExtensionSlugs.workspaceCalendar,
+            endpoint: endpoint,
+            pathSegments: pathSegments,
+            method: "GET",
+            queryItems: items
+        ) { data, _ in
+            try Self.decodeListEnvelope(
+                WorkspaceCalendarSummary.self,
+                from: data,
+                envelopeKeys: ["calendars", "items"]
+            )
+        }
+    }
+
+    public func listCalendarEvents(
+        endpoint: ServerEndpoint,
+        start: String?,
+        end: String?,
+        timezone: String?,
+        calendarID: String?,
+        spaceSlug: String?,
+        query: String?,
+        limit: Int?
+    ) async throws -> [CalendarEventItem] {
+        var items: [URLQueryItem] = []
+        if let start = Self.nonBlank(start) {
+            items.append(URLQueryItem(name: "start", value: start))
+        }
+        if let end = Self.nonBlank(end) {
+            items.append(URLQueryItem(name: "end", value: end))
+        }
+        if let timezone = Self.nonBlank(timezone) {
+            items.append(URLQueryItem(name: "timezone", value: timezone))
+        }
+        if let calendarID = Self.nonBlank(calendarID) {
+            items.append(URLQueryItem(name: "calendar_id", value: calendarID))
+        }
+        if let spaceSlug = Self.nonBlank(spaceSlug) {
+            items.append(URLQueryItem(name: "space_slug", value: spaceSlug))
+        }
+        if let query = Self.nonBlank(query) {
+            items.append(URLQueryItem(name: "q", value: query))
+        }
+        if let limit {
+            items.append(URLQueryItem(name: "limit", value: String(limit)))
+        }
+        let pathSegments = try Self.resolveExtensionRouteSegments(
+            slug: FDBExtensionSlugs.workspaceCalendar,
+            path: "events"
+        )
+        return try await executeExtensionCollection(
+            slug: FDBExtensionSlugs.workspaceCalendar,
+            endpoint: endpoint,
+            pathSegments: pathSegments,
+            method: "GET",
+            queryItems: items
+        ) { data, _ in
+            try Self.decodeListEnvelope(
+                CalendarEventItem.self,
+                from: data,
+                envelopeKeys: ["events", "items"]
+            )
+        }
+    }
+
+    public func createCalendarEvent(
+        endpoint: ServerEndpoint,
+        request: CreateCalendarEventRequest
+    ) async throws -> CalendarEventItem {
+        let bodyData = try Self.codecPool.encode(request)
+        let pathSegments = try Self.resolveExtensionRouteSegments(
+            slug: FDBExtensionSlugs.workspaceCalendar,
+            path: "events"
+        )
+        return try await executeExtensionCollection(
+            slug: FDBExtensionSlugs.workspaceCalendar,
+            endpoint: endpoint,
+            pathSegments: pathSegments,
+            method: "POST",
+            bodyData: bodyData
+        ) { data, _ in
+            try Self.codecPool.decode(CalendarEventItem.self, from: data)
+        }
+    }
+
+    public func fetchCalendarFreeBusy(
+        endpoint: ServerEndpoint,
+        request: CalendarFreeBusyRequest
+    ) async throws -> CalendarFreeBusyResult {
+        let bodyData = try Self.codecPool.encode(request)
+        let pathSegments = try Self.resolveExtensionRouteSegments(
+            slug: FDBExtensionSlugs.workspaceCalendar,
+            path: "freebusy"
+        )
+        return try await executeExtensionCollection(
+            slug: FDBExtensionSlugs.workspaceCalendar,
+            endpoint: endpoint,
+            pathSegments: pathSegments,
+            method: "POST",
+            bodyData: bodyData
+        ) { data, _ in
+            try Self.codecPool.decode(CalendarFreeBusyResult.self, from: data)
+        }
+    }
+
+    public func findCalendarSlots(
+        endpoint: ServerEndpoint,
+        request: CalendarFindSlotsRequest
+    ) async throws -> CalendarFindSlotsResult {
+        let bodyData = try Self.codecPool.encode(request)
+        let pathSegments = try Self.resolveExtensionRouteSegments(
+            slug: FDBExtensionSlugs.workspaceCalendar,
+            path: "find-slots"
+        )
+        return try await executeExtensionCollection(
+            slug: FDBExtensionSlugs.workspaceCalendar,
+            endpoint: endpoint,
+            pathSegments: pathSegments,
+            method: "POST",
+            bodyData: bodyData
+        ) { data, _ in
+            try Self.codecPool.decode(CalendarFindSlotsResult.self, from: data)
+        }
+    }
+
+    // MARK: - Ontology (/api/v1/ontology/spaces/{slug}/*)
+
+    public func listOntologySchemas(
+        endpoint: ServerEndpoint,
+        spaceSlug: String
+    ) async throws -> [OntologySchemaRecord] {
+        let safeSpace = try Self.validateSinglePathSegment(spaceSlug, fieldName: "space_slug")
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: ["api", "v1", "ontology", "spaces", safeSpace, "schemas"],
+            method: "GET"
+        ) { data, _ in
+            try Self.decodeListEnvelope(OntologySchemaRecord.self, from: data, envelopeKeys: ["items", "schemas"])
+        }
+    }
+
+    public func queryOntologyObjects(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        objectType: String,
+        request: OntologyQueryObjectsRequest
+    ) async throws -> OntologyQueryObjectsResult {
+        let safeSpace = try Self.validateSinglePathSegment(spaceSlug, fieldName: "space_slug")
+        let safeNamespace = try Self.validateSinglePathSegment(namespace, fieldName: "namespace")
+        let safeObjectType = try Self.validateSinglePathSegment(objectType, fieldName: "object_type")
+        let bodyData = try Self.codecPool.encode(request)
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: [
+                "api", "v1", "ontology", "spaces", safeSpace,
+                "namespaces", safeNamespace, "objects", safeObjectType, "query",
+            ],
+            method: "POST",
+            bodyData: bodyData
+        ) { data, _ in
+            try Self.codecPool.decode(OntologyQueryObjectsResult.self, from: data)
+        }
+    }
+
+    public func fetchOntologyObject(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        objectType: String,
+        objectID: String
+    ) async throws -> OntologyObjectInstance {
+        let safeSpace = try Self.validateSinglePathSegment(spaceSlug, fieldName: "space_slug")
+        let safeNamespace = try Self.validateSinglePathSegment(namespace, fieldName: "namespace")
+        let safeObjectType = try Self.validateSinglePathSegment(objectType, fieldName: "object_type")
+        let safeObjectID = try Self.validateSinglePathSegment(objectID, fieldName: "object_id")
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: [
+                "api", "v1", "ontology", "spaces", safeSpace,
+                "namespaces", safeNamespace, "objects", safeObjectType, safeObjectID,
+            ],
+            method: "GET"
+        ) { data, _ in
+            try Self.codecPool.decode(OntologyObjectInstance.self, from: data)
+        }
+    }
+
+    public func traverseOntologyLinks(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        linkType: String,
+        request: OntologyTraverseLinksRequest
+    ) async throws -> OntologyTraverseLinksResult {
+        let safeSpace = try Self.validateSinglePathSegment(spaceSlug, fieldName: "space_slug")
+        let safeNamespace = try Self.validateSinglePathSegment(namespace, fieldName: "namespace")
+        let safeLinkType = try Self.validateSinglePathSegment(linkType, fieldName: "link_type")
+        let bodyData = try Self.codecPool.encode(request)
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: [
+                "api", "v1", "ontology", "spaces", safeSpace,
+                "namespaces", safeNamespace, "links", safeLinkType, "traverse",
+            ],
+            method: "POST",
+            bodyData: bodyData
+        ) { data, _ in
+            try Self.codecPool.decode(OntologyTraverseLinksResult.self, from: data)
+        }
+    }
+
+    public func listOntologyActionExecutions(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String?,
+        limit: Int?
+    ) async throws -> [OntologyActionExecutionRecord] {
+        let safeSpace = try Self.validateSinglePathSegment(spaceSlug, fieldName: "space_slug")
+        var items: [URLQueryItem] = []
+        if let namespace = Self.nonBlank(namespace) {
+            items.append(URLQueryItem(name: "namespace", value: namespace))
+        }
+        if let limit {
+            items.append(URLQueryItem(name: "limit", value: String(limit)))
+        }
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: ["api", "v1", "ontology", "spaces", safeSpace, "actions", "executions"],
+            method: "GET",
+            queryItems: items
+        ) { data, _ in
+            try Self.decodeListEnvelope(OntologyActionExecutionRecord.self, from: data, envelopeKeys: ["items"])
         }
     }
 
@@ -1941,7 +2314,8 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         return []
     }
 
-    private func executeHubChatCollection<T: Sendable>(
+    private func executeExtensionCollection<T: Sendable>(
+        slug: String,
         endpoint: ServerEndpoint,
         pathSegments: [String],
         method: String,
@@ -1961,12 +2335,31 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         } catch let appError as FDBAppError {
             if Self.isCollectionPluginUnavailable(appError) {
                 throw FDBAppError.pluginUnavailable(
-                    slug: FDBExtensionSlugs.workspaceHubChat,
+                    slug: slug,
                     detail: "route_unavailable"
                 )
             }
             throw appError
         }
+    }
+
+    private func executeHubChatCollection<T: Sendable>(
+        endpoint: ServerEndpoint,
+        pathSegments: [String],
+        method: String,
+        queryItems: [URLQueryItem] = [],
+        bodyData: Data? = nil,
+        parser: (Data, HTTPURLResponse) throws -> T
+    ) async throws -> T {
+        try await executeExtensionCollection(
+            slug: FDBExtensionSlugs.workspaceHubChat,
+            endpoint: endpoint,
+            pathSegments: pathSegments,
+            method: method,
+            queryItems: queryItems,
+            bodyData: bodyData,
+            parser: parser
+        )
     }
 
     private func executeHubChatItem<T: Sendable>(

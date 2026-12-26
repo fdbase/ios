@@ -111,7 +111,7 @@ public protocol ApprovalsClientProtocol: Sendable {
     ) async throws -> DecideApprovalResponse
 }
 
-/// Knowledge spaces, VFS directory tree, markdown/text reading, bounded binary downloads, and remote search (`FDBNetworking`).
+/// Knowledge spaces, VFS directory tree, markdown/text reading, bounded binary downloads, KB governance, and remote search (`FDBNetworking`).
 public protocol SpacesClientProtocol: Sendable {
     func listSpaces(endpoint: ServerEndpoint) async throws -> [SpaceSummary]
     func fetchSpaceTree(endpoint: ServerEndpoint, spaceSlug: String, path: String?) async throws -> [FileTreeNode]
@@ -122,6 +122,7 @@ public protocol SpacesClientProtocol: Sendable {
         path: String,
         maxBytes: Int
     ) async throws -> SpaceBinaryFile
+    func fetchFileGovernance(endpoint: ServerEndpoint, spaceSlug: String, path: String) async throws -> KBFileGovernance?
     func search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?) async throws -> [SearchHit]
 }
 
@@ -147,6 +148,217 @@ public extension SpacesClientProtocol {
             path: path,
             maxBytes: SpaceMediaSafetyPolicy.defaultMaxPreviewBytes
         )
+    }
+
+    func fetchFileGovernance(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        path: String
+    ) async throws -> KBFileGovernance? {
+        _ = (endpoint, spaceSlug, path)
+        return nil
+    }
+}
+
+/// Multi-dimensional tables schema, query, and record CRUD contract (`/api/v1/tables/*`).
+public protocol TablesClientProtocol: Sendable {
+    func listTables(endpoint: ServerEndpoint, spaceSlug: String?, limit: Int?, offset: Int?) async throws -> [TableSummary]
+    func fetchTableSchema(endpoint: ServerEndpoint, tableID: String) async throws -> TableWithSchema
+    func queryTableRecords(endpoint: ServerEndpoint, tableID: String, request: TableQueryRequest) async throws -> TableQueryResult
+    func createTableRecord(endpoint: ServerEndpoint, tableID: String, request: CreateTableRecordRequest) async throws -> TableRecord
+    func updateTableRecord(endpoint: ServerEndpoint, tableID: String, recordID: String, request: UpdateTableRecordRequest) async throws -> TableRecord
+}
+
+public extension TablesClientProtocol {
+    func listTables(
+        endpoint: ServerEndpoint,
+        spaceSlug: String?,
+        limit: Int?,
+        offset: Int?
+    ) async throws -> [TableSummary] {
+        _ = (endpoint, spaceSlug, limit, offset)
+        return []
+    }
+
+    func fetchTableSchema(endpoint: ServerEndpoint, tableID: String) async throws -> TableWithSchema {
+        _ = (endpoint, tableID)
+        throw FDBAppError.unexpected(typeName: "UnimplementedTablesAPI", detail: "fetchTableSchema")
+    }
+
+    func queryTableRecords(
+        endpoint: ServerEndpoint,
+        tableID: String,
+        request: TableQueryRequest
+    ) async throws -> TableQueryResult {
+        _ = (endpoint, tableID, request)
+        return TableQueryResult()
+    }
+
+    func createTableRecord(
+        endpoint: ServerEndpoint,
+        tableID: String,
+        request: CreateTableRecordRequest
+    ) async throws -> TableRecord {
+        _ = (endpoint, tableID, request)
+        throw FDBAppError.unexpected(typeName: "UnimplementedTablesAPI", detail: "createTableRecord")
+    }
+
+    func updateTableRecord(
+        endpoint: ServerEndpoint,
+        tableID: String,
+        recordID: String,
+        request: UpdateTableRecordRequest
+    ) async throws -> TableRecord {
+        _ = (endpoint, tableID, recordID, request)
+        throw FDBAppError.unexpected(typeName: "UnimplementedTablesAPI", detail: "updateTableRecord")
+    }
+}
+
+/// Optional Workspace Calendar plugin contract (`/api/v1/ext/routes/workspace-calendar/*`).
+public protocol CalendarClientProtocol: Sendable {
+    func listCalendars(endpoint: ServerEndpoint, spaceSlug: String?) async throws -> [WorkspaceCalendarSummary]
+    func listCalendarEvents(
+        endpoint: ServerEndpoint,
+        start: String?,
+        end: String?,
+        timezone: String?,
+        calendarID: String?,
+        spaceSlug: String?,
+        query: String?,
+        limit: Int?
+    ) async throws -> [CalendarEventItem]
+    func createCalendarEvent(endpoint: ServerEndpoint, request: CreateCalendarEventRequest) async throws -> CalendarEventItem
+    func fetchCalendarFreeBusy(endpoint: ServerEndpoint, request: CalendarFreeBusyRequest) async throws -> CalendarFreeBusyResult
+    func findCalendarSlots(endpoint: ServerEndpoint, request: CalendarFindSlotsRequest) async throws -> CalendarFindSlotsResult
+}
+
+public extension CalendarClientProtocol {
+    func listCalendars(endpoint: ServerEndpoint, spaceSlug: String?) async throws -> [WorkspaceCalendarSummary] {
+        _ = (endpoint, spaceSlug)
+        throw FDBAppError.pluginUnavailable(slug: FDBExtensionSlugs.workspaceCalendar)
+    }
+
+    func listCalendarEvents(
+        endpoint: ServerEndpoint,
+        start: String?,
+        end: String?,
+        timezone: String?,
+        calendarID: String?,
+        spaceSlug: String?,
+        query: String?,
+        limit: Int?
+    ) async throws -> [CalendarEventItem] {
+        _ = (endpoint, start, end, timezone, calendarID, spaceSlug, query, limit)
+        throw FDBAppError.pluginUnavailable(slug: FDBExtensionSlugs.workspaceCalendar)
+    }
+
+    func createCalendarEvent(
+        endpoint: ServerEndpoint,
+        request: CreateCalendarEventRequest
+    ) async throws -> CalendarEventItem {
+        _ = (endpoint, request)
+        throw FDBAppError.pluginUnavailable(slug: FDBExtensionSlugs.workspaceCalendar)
+    }
+
+    func fetchCalendarFreeBusy(
+        endpoint: ServerEndpoint,
+        request: CalendarFreeBusyRequest
+    ) async throws -> CalendarFreeBusyResult {
+        _ = (endpoint, request)
+        throw FDBAppError.pluginUnavailable(slug: FDBExtensionSlugs.workspaceCalendar)
+    }
+
+    func findCalendarSlots(
+        endpoint: ServerEndpoint,
+        request: CalendarFindSlotsRequest
+    ) async throws -> CalendarFindSlotsResult {
+        _ = (endpoint, request)
+        throw FDBAppError.pluginUnavailable(slug: FDBExtensionSlugs.workspaceCalendar)
+    }
+}
+
+/// Space-scoped Ontology schemas, objects, link traversal, and action execution logs (`/api/v1/ontology/spaces/{slug}/*`).
+public protocol OntologyClientProtocol: Sendable {
+    func listOntologySchemas(endpoint: ServerEndpoint, spaceSlug: String) async throws -> [OntologySchemaRecord]
+    func queryOntologyObjects(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        objectType: String,
+        request: OntologyQueryObjectsRequest
+    ) async throws -> OntologyQueryObjectsResult
+    func fetchOntologyObject(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        objectType: String,
+        objectID: String
+    ) async throws -> OntologyObjectInstance
+    func traverseOntologyLinks(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        linkType: String,
+        request: OntologyTraverseLinksRequest
+    ) async throws -> OntologyTraverseLinksResult
+    func listOntologyActionExecutions(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String?,
+        limit: Int?
+    ) async throws -> [OntologyActionExecutionRecord]
+}
+
+public extension OntologyClientProtocol {
+    func listOntologySchemas(endpoint: ServerEndpoint, spaceSlug: String) async throws -> [OntologySchemaRecord] {
+        _ = (endpoint, spaceSlug)
+        return []
+    }
+
+    func queryOntologyObjects(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        objectType: String,
+        request: OntologyQueryObjectsRequest
+    ) async throws -> OntologyQueryObjectsResult {
+        _ = (endpoint, spaceSlug, request)
+        return OntologyQueryObjectsResult(namespace: namespace, objectType: objectType)
+    }
+
+    func fetchOntologyObject(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        objectType: String,
+        objectID: String
+    ) async throws -> OntologyObjectInstance {
+        _ = (endpoint, spaceSlug, namespace, objectType, objectID)
+        throw FDBAppError.unexpected(typeName: "UnimplementedOntologyAPI", detail: "fetchOntologyObject")
+    }
+
+    func traverseOntologyLinks(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String,
+        linkType: String,
+        request: OntologyTraverseLinksRequest
+    ) async throws -> OntologyTraverseLinksResult {
+        _ = (endpoint, spaceSlug)
+        return OntologyTraverseLinksResult(
+            namespace: namespace,
+            linkPath: request.linkPath.isEmpty ? [linkType] : request.linkPath
+        )
+    }
+
+    func listOntologyActionExecutions(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        namespace: String?,
+        limit: Int?
+    ) async throws -> [OntologyActionExecutionRecord] {
+        _ = (endpoint, spaceSlug, namespace, limit)
+        return []
     }
 }
 

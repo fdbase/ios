@@ -69,7 +69,10 @@ public protocol FDBAPIClientProtocol:
     HubChatClientProtocol,
     ApprovalsClientProtocol,
     SpacesClientProtocol,
-    PluginsToneIRClientProtocol {}
+    PluginsToneIRClientProtocol,
+    TablesClientProtocol,
+    CalendarClientProtocol,
+    OntologyClientProtocol {}
 
 /// Native chunked `URLSession` SSE streaming client contract (`FDBNetworking`).
 public protocol FDBSSEClientProtocol: Sendable {

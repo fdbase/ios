@@ -579,4 +579,42 @@ struct FDBAppShellTests {
         await relaunchedRouter.restoreSession(using: container)
         #expect(relaunchedRouter.activeServer == nil)
     }
+
+    @MainActor
+    @Test("Routes expanded M2 workspace deep links (KB, Tables, Calendar, Ontology) cleanly without cross-feature coupling")
+    func expandedWorkspaceDeepLinkRouting() async {
+        let (container, _, _, cache, _) = makeTestContainer(tempDirName: "m2_deeplinks")
+        defer { Task { await cache.closeAll() } }
+
+        let router = FDBAppShellRouter()
+        let onboardingVM = OnboardingViewModel(
+            apiClient: container.apiClient,
+            credentialVault: container.credentialVault,
+            offlineCacheStore: container.offlineCacheStore
+        )
+        router.activeServer = ServerProfile(id: "srv_m2", name: "工作区", baseURL: "https://team.example.com", isActive: true)
+
+        await router.consumeDeepLink(.kb(spaceSlug: "eng", path: "docs/arch.md"), onboardingViewModel: onboardingVM)
+        #expect(router.activeWorkspaceModule == .kb(spaceSlug: "eng", path: "docs/arch.md"))
+
+        await router.consumeDeepLink(.tables(spaceSlug: "sales", tableID: "tbl_1"), onboardingViewModel: onboardingVM)
+        #expect(router.activeWorkspaceModule == .tables(spaceSlug: "sales", tableID: "tbl_1"))
+
+        await router.consumeDeepLink(.calendar(eventID: "ev_9"), onboardingViewModel: onboardingVM)
+        #expect(router.activeWorkspaceModule == .calendar(eventID: "ev_9"))
+
+        await router.consumeDeepLink(
+            .ontology(spaceSlug: "supply", namespace: "procurement", objectType: "purchase_order", objectID: "po_1"),
+            onboardingViewModel: onboardingVM
+        )
+        #expect(
+            router.activeWorkspaceModule
+                == .ontology(spaceSlug: "supply", namespace: "procurement", objectType: "purchase_order", objectID: "po_1")
+        )
+
+        // Returning to hub clears active workspace module
+        await router.consumeDeepLink(.hub, onboardingViewModel: onboardingVM)
+        #expect(router.activeWorkspaceModule == nil)
+        #expect(router.selectedTab == .hub)
+    }
 }

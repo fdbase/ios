@@ -28,6 +28,10 @@ let package = Package(
         .library(name: "FeatureChat", targets: ["FeatureChat"]),
         .library(name: "FeatureApprovals", targets: ["FeatureApprovals"]),
         .library(name: "FeatureSpaces", targets: ["FeatureSpaces"]),
+        .library(name: "FeatureKB", targets: ["FeatureKB"]),
+        .library(name: "FeatureTables", targets: ["FeatureTables"]),
+        .library(name: "FeatureCalendar", targets: ["FeatureCalendar"]),
+        .library(name: "FeatureOntology", targets: ["FeatureOntology"]),
         .library(name: "FeatureSettings", targets: ["FeatureSettings"]),
         .library(name: "FDBAppShell", targets: ["FDBAppShell"]),
     ],
@@ -110,6 +114,27 @@ let package = Package(
             dependencies: ["FDBCore", "ToneUI", "ToneIR"],
             swiftSettings: swift6Settings
         ),
+        // Layer 3: M2 Expanded Workspace Features (strictly isolated; zero cross-feature or infra imports)
+        .target(
+            name: "FeatureKB",
+            dependencies: ["FDBCore", "ToneUI", "ToneIR"],
+            swiftSettings: swift6Settings
+        ),
+        .target(
+            name: "FeatureTables",
+            dependencies: ["FDBCore", "ToneUI", "ToneIR"],
+            swiftSettings: swift6Settings
+        ),
+        .target(
+            name: "FeatureCalendar",
+            dependencies: ["FDBCore", "ToneUI", "ToneIR"],
+            swiftSettings: swift6Settings
+        ),
+        .target(
+            name: "FeatureOntology",
+            dependencies: ["FDBCore", "ToneUI", "ToneIR"],
+            swiftSettings: swift6Settings
+        ),
         .target(
             name: "FeatureSettings",
             dependencies: ["FDBCore", "ToneUI", "ToneIR"],
@@ -134,6 +159,10 @@ let package = Package(
                 "FeatureChat",
                 "FeatureApprovals",
                 "FeatureSpaces",
+                "FeatureKB",
+                "FeatureTables",
+                "FeatureCalendar",
+                "FeatureOntology",
                 "FeatureSettings",
             ],
             swiftSettings: swift6Settings
@@ -208,6 +237,26 @@ let package = Package(
         .testTarget(
             name: "FeatureSpacesTests",
             dependencies: ["FeatureSpaces", "FDBCore", "ToneIR", "ToneUI"],
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
+            name: "FeatureKBTests",
+            dependencies: ["FeatureKB", "FDBCore"],
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
+            name: "FeatureTablesTests",
+            dependencies: ["FeatureTables", "FDBCore"],
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
+            name: "FeatureCalendarTests",
+            dependencies: ["FeatureCalendar", "FDBCore"],
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
+            name: "FeatureOntologyTests",
+            dependencies: ["FeatureOntology", "FDBCore"],
             swiftSettings: swift6Settings
         ),
         .testTarget(

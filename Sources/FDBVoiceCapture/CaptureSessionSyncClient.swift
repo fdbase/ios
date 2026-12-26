@@ -5,7 +5,7 @@ import Foundation
 /// rolling audio segments, finalization, and explicit personal-to-team meeting promotion against
 /// `/api/v1/ext/routes/workspace-meetings/*` and `PUT /api/v1/ext/vfs-stream/{ticket}`.
 public final class CaptureSessionSyncClient: CaptureSessionSyncClientProtocol, Sendable {
-    public static let defaultUserAgent = FDBVersion.userAgent()
+    public static let defaultUserAgent = FDBClientUserAgent.defaultIOS
     public static let sessionCookieName = "fdbase_session"
 
     private let session: URLSession

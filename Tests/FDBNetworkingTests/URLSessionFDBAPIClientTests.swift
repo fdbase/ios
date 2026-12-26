@@ -1272,7 +1272,7 @@ struct URLSessionFDBAPIClientTests {
         #expect(updatedCreds.spkiPins == ["sha256/pin_preserved"])
 
         let captured = requests.withLock { $0 }
-        #expect(captured.first?.header("User-Agent") == "FDBase-iOS/1.3.0 (iOS; Apple)")
+        #expect(captured.first?.header("User-Agent") == FDBClientUserAgent.iOS(version: "1.3.0"))
     }
 
     @Test("evaluateVersionSkew hard-blocks unsupported major api_version (e.g. v2)")
@@ -1288,6 +1288,160 @@ struct URLSessionFDBAPIClientTests {
         )
         #expect(throws: FDBAppError.versionHardBlocked(clientVersion: "1.0.0", requiredVersion: "2.0.0")) {
             _ = try h.client.evaluateVersionSkew(clientVersion: "1.0.0", capabilities: v2Caps)
+        }
+    }
+
+    @Test("Tables, Ontology, KB Governance & workspace-calendar routes match live fdbased / workspace-suite wire contracts")
+    func expandedWorkspaceWireParity() async throws {
+        let captured = OSAllocatedUnfairLock<[CapturedHTTPRequest]>(initialState: [])
+        let h = Self.makeHarness { req in
+            captured.withLock { $0.append(req) }
+            switch (req.method, req.url.path) {
+            case ("GET", "/api/v1/tables"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"items":[{"id":"tbl_1","slug":"deals","name":"商机表","space_id":"sp1"}]}"#
+                )
+            case ("GET", "/api/v1/tables/tbl_1"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"table":{"id":"tbl_1","slug":"deals","name":"商机表"},"fields":[{"id":"f1","field_key":"title","name":"名称","type":"text","position":1}],"views":[{"id":"v1","name":"默认视图","kind":"grid"}]}"#
+                )
+            case ("POST", "/api/v1/tables/tbl_1/records/query"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"items":[{"id":"rec_1","table_id":"tbl_1","auto_number":1,"data":{"title":"华东项目"}}],"total":1,"fields":[]}"#
+                )
+            case ("POST", "/api/v1/tables/tbl_1/records"):
+                return StubHTTPResponse(
+                    statusCode: 201,
+                    json: #"{"id":"rec_2","table_id":"tbl_1","auto_number":2,"data":{"title":"新增项"}}"#
+                )
+            case ("PATCH", "/api/v1/tables/tbl_1/records/rec_2"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"id":"rec_2","table_id":"tbl_1","auto_number":2,"data":{"title":"更新项"},"data_version":2}"#
+                )
+            case ("GET", "/api/v1/ext/routes/workspace-calendar/calendars"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"calendars":[{"id":"cal_1","name":"团队日历","timezone":"Asia/Shanghai"}]}"#
+                )
+            case ("GET", "/api/v1/ext/routes/workspace-calendar/events"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"events":[{"id":"occ_1","event_id":"ev_1","calendar_id":"cal_1","title":"评审会","start_utc":"2026-12-26T02:00:00Z","end_utc":"2026-12-26T03:00:00Z"}]}"#
+                )
+            case ("POST", "/api/v1/ext/routes/workspace-calendar/freebusy"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"start":"2026-12-26T00:00:00Z","end":"2026-12-27T00:00:00Z","timezone":"Asia/Shanghai","calendars":{"cal_1":[{"start_utc":"2026-12-26T02:00:00Z","end_utc":"2026-12-26T03:00:00Z"}]},"merged_busy":[{"start_utc":"2026-12-26T02:00:00Z","end_utc":"2026-12-26T03:00:00Z"}]}"#
+                )
+            case ("POST", "/api/v1/ext/routes/workspace-calendar/find-slots"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"timezone":"Asia/Shanghai","duration_minutes":30,"slots":[{"start_utc":"2026-12-26T06:00:00Z","end_utc":"2026-12-26T06:30:00Z","start_local":"2026-12-26 14:00","end_local":"2026-12-26 14:30","timezone":"Asia/Shanghai","weekday":"Saturday"}]}"#
+                )
+            case ("GET", "/api/v1/ontology/spaces/supply/schemas"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"items":[{"id":"sch_1","namespace":"procurement","version":1,"status":"active","effective_schema":{"namespace":"procurement","objectTypes":[{"id":"purchase_order","displayName":{"zh-CN":"采购订单"}}]}}]}"#
+                )
+            case ("POST", "/api/v1/ontology/spaces/supply/namespaces/procurement/objects/purchase_order/query"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"namespace":"procurement","object_type":"purchase_order","items":[{"id":"po_1","namespace":"procurement","object_type":"purchase_order","title":"PO-001","properties":{"amount":5000}}],"total":1,"has_more":false}"#
+                )
+            case ("GET", "/api/v1/ontology/spaces/supply/namespaces/procurement/objects/purchase_order/po_1"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"id":"po_1","namespace":"procurement","object_type":"purchase_order","title":"PO-001","properties":{"amount":5000}}"#
+                )
+            case ("POST", "/api/v1/ontology/spaces/supply/namespaces/procurement/links/order_to_supplier/traverse"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"namespace":"procurement","link_path":["order_to_supplier"],"from_object_type":"purchase_order","to_object_type":"supplier","items":[{"id":"sup_1","namespace":"procurement","object_type":"supplier","title":"华东制造"}],"edges":[{"link_type":"order_to_supplier","from_id":"po_1","from_uri":"","to_id":"sup_1","to_uri":""}]}"#
+                )
+            case ("GET", "/api/v1/ontology/spaces/supply/actions/executions"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"items":[{"id":"ex_1","namespace":"procurement","action_type":"approve_order","status":"succeeded"}]}"#
+                )
+            case ("GET", "/api/v1/spaces/eng/files/governance"):
+                return StubHTTPResponse(
+                    statusCode: 200,
+                    json: #"{"path":"docs/arch.md","status":"published","tags":["核心"]}"#
+                )
+            default:
+                return StubHTTPResponse(statusCode: 404, json: #"{"detail":"not found"}"#)
+            }
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+        try await h.vault.saveBearerToken("fdb_tok_m2", for: h.endpoint.serverID)
+
+        // Tables
+        let tables = try await h.client.listTables(endpoint: h.endpoint, spaceSlug: "sales", limit: 50, offset: 0)
+        #expect(tables.count == 1)
+        let schema = try await h.client.fetchTableSchema(endpoint: h.endpoint, tableID: "tbl_1")
+        #expect(schema.fields.count == 1)
+        let query = try await h.client.queryTableRecords(endpoint: h.endpoint, tableID: "tbl_1", request: TableQueryRequest())
+        #expect(query.items.count == 1)
+        let created = try await h.client.createTableRecord(endpoint: h.endpoint, tableID: "tbl_1", request: CreateTableRecordRequest(data: ["title": .string("新增项")]))
+        #expect(created.id == "rec_2")
+        let updated = try await h.client.updateTableRecord(endpoint: h.endpoint, tableID: "tbl_1", recordID: "rec_2", request: UpdateTableRecordRequest(data: ["title": .string("更新项")], expectedDataVersion: 1))
+        #expect(updated.dataVersion == 2)
+
+        // Calendar
+        let cals = try await h.client.listCalendars(endpoint: h.endpoint, spaceSlug: nil)
+        #expect(cals.first?.id == "cal_1")
+        let events = try await h.client.listCalendarEvents(endpoint: h.endpoint, start: "2026-12-26T00:00:00Z", end: "2026-12-27T00:00:00Z", timezone: "Asia/Shanghai", calendarID: "cal_1", spaceSlug: nil, query: nil, limit: 20)
+        #expect(events.first?.eventID == "ev_1")
+        let fb = try await h.client.fetchCalendarFreeBusy(endpoint: h.endpoint, request: CalendarFreeBusyRequest(calendarIDs: ["cal_1"], start: "2026-12-26T00:00:00Z", end: "2026-12-27T00:00:00Z", timezone: "Asia/Shanghai"))
+        #expect(fb.mergedBusy.count == 1)
+        let slots = try await h.client.findCalendarSlots(endpoint: h.endpoint, request: CalendarFindSlotsRequest(calendarIDs: ["cal_1"], start: "2026-12-26T00:00:00Z", end: "2026-12-27T00:00:00Z"))
+        #expect(slots.slots.count == 1)
+
+        // Ontology
+        let schemas = try await h.client.listOntologySchemas(endpoint: h.endpoint, spaceSlug: "supply")
+        #expect(schemas.first?.namespace == "procurement")
+        let objs = try await h.client.queryOntologyObjects(endpoint: h.endpoint, spaceSlug: "supply", namespace: "procurement", objectType: "purchase_order", request: OntologyQueryObjectsRequest())
+        #expect(objs.items.first?.id == "po_1")
+        let detail = try await h.client.fetchOntologyObject(endpoint: h.endpoint, spaceSlug: "supply", namespace: "procurement", objectType: "purchase_order", objectID: "po_1")
+        #expect(detail.title == "PO-001")
+        let links = try await h.client.traverseOntologyLinks(endpoint: h.endpoint, spaceSlug: "supply", namespace: "procurement", linkType: "order_to_supplier", request: OntologyTraverseLinksRequest(fromIDs: ["po_1"]))
+        #expect(links.items.first?.title == "华东制造")
+        let execs = try await h.client.listOntologyActionExecutions(endpoint: h.endpoint, spaceSlug: "supply", namespace: "procurement", limit: 10)
+        #expect(execs.first?.status == "succeeded")
+
+        // KB Governance
+        let gov = try await h.client.fetchFileGovernance(endpoint: h.endpoint, spaceSlug: "eng", path: "docs/arch.md")
+        #expect(gov?.status == "published")
+
+        // Verify mobile User-Agent parity header across requests
+        let reqs = captured.withLock { $0 }
+        #expect(reqs.allSatisfy { $0.header("User-Agent") == URLSessionFDBAPIClient.defaultUserAgent })
+        #expect(URLSessionFDBAPIClient.defaultUserAgent.contains("FDBase-iOS/"))
+        #expect(URLSessionFDBAPIClient.defaultUserAgent.contains("iPhone"))
+        #expect(URLSessionFDBAPIClient.defaultUserAgent.contains("Mobile"))
+    }
+
+    @Test("workspace-calendar routes map 404/501 unmounted plugin responses to pluginUnavailable")
+    func workspaceCalendarPluginUnavailableMapping() async throws {
+        let h = Self.makeHarness { _ in
+            StubHTTPResponse(statusCode: 404, json: #"{"detail":"plugin not installed"}"#)
+        }
+        defer { StubURLProtocol.unregister(host: h.host) }
+        try await h.vault.saveBearerToken("fdb_tok_cal", for: h.endpoint.serverID)
+
+        do {
+            _ = try await h.client.listCalendars(endpoint: h.endpoint, spaceSlug: nil)
+            Issue.record("Expected pluginUnavailable error")
+        } catch let appError as FDBAppError {
+            if case let .pluginUnavailable(slug, _) = appError {
+                #expect(slug == FDBExtensionSlugs.workspaceCalendar)
+            } else {
+                Issue.record("Unexpected FDBAppError: \(appError)")
+            }
         }
     }
 }
