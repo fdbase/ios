@@ -2,11 +2,14 @@ import FDBCore
 import FeatureSpaces
 import Foundation
 import Testing
+import ToneUI
 
 private actor MockSpacesAPIClient: FDBAPIClientProtocol {
     var spacesResult: Result<[SpaceSummary], any Error> = .success([])
     var treeByPath: [String: [FileTreeNode]] = [:]
     var fileByPath: [String: FileContent] = [:]
+    var binaryByKey: [String: SpaceBinaryFile] = [:]
+    var downloadedPaths: [String] = []
     var searchHits: [SearchHit] = []
     var manifest = UIManifest()
 
@@ -14,12 +17,15 @@ private actor MockSpacesAPIClient: FDBAPIClientProtocol {
         spaces: [SpaceSummary],
         treeByPath: [String: [FileTreeNode]] = [:],
         fileByPath: [String: FileContent] = [:],
+        binaryByKey: [String: SpaceBinaryFile] = [:],
         searchHits: [SearchHit] = [],
         manifest: UIManifest = UIManifest()
     ) {
         self.spacesResult = .success(spaces)
         self.treeByPath = treeByPath
         self.fileByPath = fileByPath
+        self.binaryByKey = binaryByKey
+        self.downloadedPaths = []
         self.searchHits = searchHits
         self.manifest = manifest
     }
@@ -56,6 +62,18 @@ private actor MockSpacesAPIClient: FDBAPIClientProtocol {
     }
     func fetchSpaceFile(endpoint: ServerEndpoint, spaceSlug: String, path: String) async throws -> FileContent {
         fileByPath[path] ?? FileContent(path: path, name: path, content: "")
+    }
+    func downloadSpaceFile(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        path: String,
+        maxBytes: Int
+    ) async throws -> SpaceBinaryFile {
+        downloadedPaths.append("\(spaceSlug)::\(path)")
+        if let binary = binaryByKey["\(spaceSlug)::\(path)"] ?? binaryByKey[path] {
+            return binary
+        }
+        throw FDBAppError.httpStatus(404, rawBody: nil)
     }
     func search(endpoint: ServerEndpoint, query: String, spaceSlug: String?, limit: Int?) async throws -> [SearchHit] {
         searchHits
@@ -198,5 +216,112 @@ struct FeatureSpacesTests {
         #expect(vm.pane == .filePreview)
         #expect(vm.previewFile?.path == "docs/release.md")
         #expect(vm.previewFile?.content == "1. 跑全量单测")
+    }
+
+    @MainActor
+    @Test("Previews native PNG images and PDFs via downloadSpaceFile, blocks SVG/spoofed active files, and resolves safe inline Markdown media")
+    func binaryImagePDFPreviewAndInlineMediaSecurity() async {
+        let api = MockSpacesAPIClient()
+        let cache = MockSpacesCache()
+
+        let space = SpaceSummary(id: "sp1", slug: "eng", name: "工程知识库", fileCount: 5)
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D])
+        let pdfBytes = Data("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n".utf8)
+        let spoofedSVGBytes = Data(#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>"#.utf8)
+
+        let pngNode = FileTreeNode(path: "docs/assets/arch.png", name: "arch.png", kind: .file, sizeBytes: Int64(pngBytes.count), mimeType: "image/png")
+        let pdfNode = FileTreeNode(path: "docs/q4.pdf", name: "q4.pdf", kind: .file, sizeBytes: Int64(pdfBytes.count), mimeType: "application/pdf")
+        let svgNode = FileTreeNode(path: "docs/evil.svg", name: "evil.svg", kind: .file, sizeBytes: 128, mimeType: "image/svg+xml")
+        let spoofedNode = FileTreeNode(path: "docs/fake.png", name: "fake.png", kind: .file, sizeBytes: Int64(spoofedSVGBytes.count), mimeType: "image/png")
+        let mdNode = FileTreeNode(path: "docs/spec.md", name: "spec.md", kind: .file, sizeBytes: 256, mimeType: "text/markdown")
+
+        let mdContent = FileContent(
+            path: "docs/spec.md",
+            name: "spec.md",
+            content: "# Spec\n\n![Arch](assets/arch.png)\n",
+            mimeType: "text/markdown",
+            sizeBytes: 256
+        )
+
+        await api.configure(
+            spaces: [space],
+            treeByPath: ["": [pngNode, pdfNode, svgNode, spoofedNode, mdNode]],
+            fileByPath: ["docs/spec.md": mdContent],
+            binaryByKey: [
+                "eng::docs/assets/arch.png": SpaceBinaryFile(path: "docs/assets/arch.png", name: "arch.png", data: pngBytes, mimeType: "image/png"),
+                "eng::docs/q4.pdf": SpaceBinaryFile(path: "docs/q4.pdf", name: "q4.pdf", data: pdfBytes, mimeType: "application/pdf"),
+                "eng::docs/fake.png": SpaceBinaryFile(path: "docs/fake.png", name: "fake.png", data: spoofedSVGBytes, mimeType: "image/png"),
+            ]
+        )
+
+        let vm = SpacesViewModel(endpoint: endpoint, apiClient: api, offlineCacheStore: cache)
+        await vm.loadSpaces()
+        await vm.openSpace(space)
+
+        // 1. Safe PNG preview
+        await vm.openTreeNode(pngNode)
+        #expect(vm.pane == .filePreview)
+        #expect(vm.previewMedia?.kind == .image)
+        #expect(vm.previewMedia?.data == pngBytes)
+        #expect(vm.unsupportedPreviewMetadata == nil)
+
+        // 2. Safe PDF preview
+        await vm.openTreeNode(pdfNode)
+        #expect(vm.previewMedia?.kind == .pdf)
+        #expect(vm.previewMedia?.data == pdfBytes)
+
+        // 3. Active SVG must be blocked without issuing any download call
+        let downloadsBeforeSVG = await api.downloadedPaths.count
+        await vm.openTreeNode(svgNode)
+        #expect(vm.previewMedia == nil)
+        #expect(vm.unsupportedPreviewMetadata?.isBlockedActiveType == true)
+        #expect(await api.downloadedPaths.count == downloadsBeforeSVG)
+
+        // 4. Spoofed SVG disguised as PNG must be blocked by magic-byte validation
+        await vm.openTreeNode(spoofedNode)
+        #expect(vm.previewMedia == nil)
+        #expect(vm.unsupportedPreviewMetadata?.isBlockedActiveType == true)
+
+        // 5. Markdown inline media resolves relative path safely & blocks external/unsafe URLs
+        await vm.openTreeNode(mdNode)
+        #expect(vm.previewFile?.path == "docs/spec.md")
+
+        let loadedInline = await vm.loadInlineMarkdownMedia(rawSource: "assets/arch.png", altText: "Arch")
+        if case let .loaded(media) = loadedInline {
+            #expect(media.kind == .image)
+            #expect(media.title == "Arch")
+            #expect(media.data == pngBytes)
+        } else {
+            Issue.record("Expected inline relative PNG to load cleanly")
+        }
+
+        // Cached second load should not issue a duplicate download
+        let downloadsAfterFirstInline = await api.downloadedPaths.count
+        let cachedInline = await vm.loadInlineMarkdownMedia(rawSource: "assets/arch.png", altText: "Arch")
+        if case .loaded = cachedInline {
+            #expect(await api.downloadedPaths.count == downloadsAfterFirstInline)
+        } else {
+            Issue.record("Expected cached inline PNG load")
+        }
+
+        // Blocked targets must never trigger downloads
+        let blockedRefs = [
+            "https://evil.example.net/tracker.png",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "../../etc/passwd",
+            "evil.svg",
+        ]
+        for ref in blockedRefs {
+            let outcome = await vm.loadInlineMarkdownMedia(rawSource: ref, altText: "Bad")
+            #expect(outcome == .blocked, "Expected \(ref) to be blocked")
+        }
+        #expect(await api.downloadedPaths.count == downloadsAfterFirstInline)
+
+        // navigateUp clears previewMedia cleanly
+        _ = await vm.navigateUp()
+        #expect(vm.pane == .tree)
+        #expect(vm.previewMedia == nil)
+        #expect(vm.previewFile == nil)
     }
 }

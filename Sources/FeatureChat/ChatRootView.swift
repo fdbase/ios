@@ -129,7 +129,13 @@ private struct ChatContentView: View {
                             ForEach(viewModel.messages) { item in
                                 ChatMessageBubbleView(
                                     item: item,
-                                    callbacks: viewModel.makeToneIRCallbacks()
+                                    callbacks: viewModel.makeToneIRCallbacks(),
+                                    onLoadMedia: { reference in
+                                        await viewModel.loadInlineMarkdownMedia(
+                                            rawSource: reference.source,
+                                            altText: reference.alt
+                                        )
+                                    }
                                 )
                                 .id(item.id)
                             }
@@ -222,6 +228,7 @@ private struct ChatMessageBubbleView: View {
 
     let item: ChatMessageUIItem
     let callbacks: ToneIRCallbacks
+    let onLoadMedia: ToneMarkdownView.MediaLoader
 
     var body: some View {
         let isUser = item.message.role == .user
@@ -243,8 +250,11 @@ private struct ChatMessageBubbleView: View {
                             .foregroundStyle(theme.colors.inkOnPrimary.color(for: colorScheme))
                             .textSelection(.enabled)
                     } else {
-                        ChatMarkdownContentView(content: item.message.content)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        ToneMarkdownView(
+                            content: item.message.content,
+                            onLoadMedia: onLoadMedia
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 } else if item.message.isStreaming {
                     HStack(spacing: ToneTokens.Spacing.space2) {
@@ -330,110 +340,5 @@ private struct ChatMessageBubbleView: View {
                 }
             }
         }
-    }
-}
-
-private struct ChatMarkdownContentView: View {
-    @Environment(\.toneTheme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
-
-    let content: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
-            ForEach(Array(parsedBlocks.enumerated()), id: \.offset) { _, block in
-                switch block {
-                case let .heading(text):
-                    renderInline(text)
-                        .toneFont(.base, weight: .semibold)
-                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
-                        .padding(.top, ToneTokens.Spacing.space1)
-
-                case let .quote(text):
-                    HStack(alignment: .top, spacing: ToneTokens.Spacing.space2) {
-                        Rectangle()
-                            .fill(theme.colors.borderStrong.color(for: colorScheme))
-                            .frame(width: 2)
-                        renderInline(text)
-                            .toneFont(.caption, weight: .regular)
-                            .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
-                    }
-                    .padding(.vertical, ToneTokens.Spacing.space1)
-
-                case let .bullet(text):
-                    HStack(alignment: .firstTextBaseline, spacing: ToneTokens.Spacing.space2) {
-                        Text("•")
-                            .toneFont(.base, weight: .semibold)
-                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
-                        renderInline(text)
-                            .toneFont(.base, weight: .regular)
-                            .foregroundStyle(theme.colors.ink.color(for: colorScheme))
-                    }
-
-                case let .paragraph(text):
-                    renderInline(text)
-                        .toneFont(.base, weight: .regular)
-                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
-                }
-            }
-        }
-        .textSelection(.enabled)
-    }
-
-    private enum MarkdownBlock {
-        case heading(String)
-        case quote(String)
-        case bullet(String)
-        case paragraph(String)
-    }
-
-    private var parsedBlocks: [MarkdownBlock] {
-        var result: [MarkdownBlock] = []
-        var paragraphBuffer: [String] = []
-
-        func flushParagraph() {
-            if !paragraphBuffer.isEmpty {
-                result.append(.paragraph(paragraphBuffer.joined(separator: "\n")))
-                paragraphBuffer.removeAll(keepingCapacity: true)
-            }
-        }
-
-        for rawLine in content.components(separatedBy: .newlines) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty {
-                flushParagraph()
-                continue
-            }
-            if trimmed.hasPrefix("### ") {
-                flushParagraph()
-                result.append(.heading(String(trimmed.dropFirst(4))))
-            } else if trimmed.hasPrefix("## ") {
-                flushParagraph()
-                result.append(.heading(String(trimmed.dropFirst(3))))
-            } else if trimmed.hasPrefix("# ") {
-                flushParagraph()
-                result.append(.heading(String(trimmed.dropFirst(2))))
-            } else if trimmed.hasPrefix("> ") {
-                flushParagraph()
-                result.append(.quote(String(trimmed.dropFirst(2))))
-            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
-                flushParagraph()
-                result.append(.bullet(String(trimmed.dropFirst(2))))
-            } else {
-                paragraphBuffer.append(rawLine)
-            }
-        }
-        flushParagraph()
-        return result
-    }
-
-    private func renderInline(_ text: String) -> Text {
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-        if let attributed = try? AttributedString(markdown: text, options: options) {
-            return Text(attributed)
-        }
-        return Text(text)
     }
 }
