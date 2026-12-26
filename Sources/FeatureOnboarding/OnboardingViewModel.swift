@@ -2,6 +2,13 @@ import CryptoKit
 import FDBCore
 import Foundation
 
+public enum PairURIValidationOutcome: Sendable, Equatable, Hashable {
+    case valid(origin: String, code: String, spkiPin: String?)
+    case invalid(reason: String)
+}
+
+public typealias PairURIValidatorHook = @Sendable (String, Bool) -> PairURIValidationOutcome
+
 public struct PairConfirmationState: Sendable, Equatable, Hashable, Identifiable {
     public var id: String { "\(origin)#\(code)" }
     public let origin: String
@@ -69,6 +76,8 @@ public final class OnboardingViewModel {
     public var isProbing: Bool = false
     public var isAuthenticating: Bool = false
     public var isPreviewingPair: Bool = false
+    public var isPresentingQRScanner: Bool = false
+    public var qrScannerError: HumanError?
     public var hasPendingOIDCSession: Bool = false
     public var pairConfirmation: PairConfirmationState?
     public var untrustedCertificate: UntrustedCertificatePrompt?
@@ -90,6 +99,7 @@ public final class OnboardingViewModel {
     private let oidcLauncher: (any OIDCAuthLauncherProtocol)?
     private let spkiPinRegistrar: (any SPKIPinRegistrarProtocol)?
     private let diagnosticsService: (any DiagnosticsServiceProtocol)?
+    private let pairURIValidator: PairURIValidatorHook?
     private let clientVersion: String
     private let allowLoopbackHTTP: Bool
     private let deviceName: String
@@ -111,6 +121,7 @@ public final class OnboardingViewModel {
         oidcLauncher: (any OIDCAuthLauncherProtocol)? = nil,
         spkiPinRegistrar: (any SPKIPinRegistrarProtocol)? = nil,
         diagnosticsService: (any DiagnosticsServiceProtocol)? = nil,
+        pairURIValidator: PairURIValidatorHook? = nil,
         clientVersion: String = OnboardingViewModel.defaultClientVersion,
         allowLoopbackHTTP: Bool = OnboardingViewModel.defaultAllowLoopbackHTTP,
         deviceName: String = OnboardingViewModel.defaultDeviceName,
@@ -124,6 +135,7 @@ public final class OnboardingViewModel {
         self.oidcLauncher = oidcLauncher
         self.spkiPinRegistrar = spkiPinRegistrar
         self.diagnosticsService = diagnosticsService
+        self.pairURIValidator = pairURIValidator
         self.clientVersion = clientVersion
         self.allowLoopbackHTTP = allowLoopbackHTTP
         self.deviceName = deviceName
@@ -138,6 +150,72 @@ public final class OnboardingViewModel {
 
     public func clearError() {
         error = nil
+    }
+
+    public func openQRScanner() {
+        guard !isHardBlocked else { return }
+        qrScannerError = nil
+        isPresentingQRScanner = true
+    }
+
+    public func dismissQRScanner() {
+        isPresentingQRScanner = false
+        qrScannerError = nil
+    }
+
+    public func clearQRScannerError() {
+        qrScannerError = nil
+    }
+
+    /// Processes a raw QR code payload captured by the native in-app scanner:
+    /// `FDBDeepLinkParser` -> `PairCodeURIValidator` -> non-consuming `/api/v1/auth/pair-codes/preview`
+    /// confirmation sheet before any `/redeem` call.
+    public func handleScannedQRPayload(_ rawPayload: String) async {
+        guard !isHardBlocked else {
+            isPresentingQRScanner = false
+            return
+        }
+
+        let trimmed = rawPayload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            qrScannerError = Self.humanErrorForRejectedQRPayload(reason: "malformedURI")
+            return
+        }
+
+        // Step 1: Parse via FDBDeepLinkParser (must be a canonical `fdb://pair` link).
+        guard case let .pair(parsedOrigin, parsedCode, parsedSPKI) = FDBDeepLinkParser.parse(trimmed) else {
+            qrScannerError = Self.humanErrorForRejectedQRPayload(reason: "unsupportedScheme")
+            return
+        }
+
+        // Step 2: Validate strictly via injected PairCodeURIValidator (or built-in parity fallback).
+        let validation: PairURIValidationOutcome
+        if let pairURIValidator {
+            validation = pairURIValidator(trimmed, allowLoopbackHTTP)
+        } else {
+            validation = Self.defaultValidateScannedPairURI(trimmed, allowLoopbackHTTP: allowLoopbackHTTP)
+        }
+
+        switch validation {
+        case let .invalid(reason):
+            qrScannerError = Self.humanErrorForRejectedQRPayload(reason: reason)
+            return
+
+        case let .valid(validatedOrigin, validatedCode, validatedSPKI):
+            guard validatedOrigin == parsedOrigin,
+                  validatedCode == parsedCode,
+                  validatedSPKI == parsedSPKI else {
+                qrScannerError = Self.humanErrorForRejectedQRPayload(reason: "malformedURI")
+                return
+            }
+
+            qrScannerError = nil
+            isPresentingQRScanner = false
+            await Task.yield()
+
+            // Step 3: Route into the two-step anti-CSRF flow (non-consuming /preview ONLY).
+            await handlePairDeepLink(origin: validatedOrigin, code: validatedCode, spki: validatedSPKI)
+        }
     }
 
     public func setDiagnosticsConsentEnabled(_ enabled: Bool) async {
@@ -619,6 +697,101 @@ public final class OnboardingViewModel {
             return host
         }
         return origin
+    }
+
+    private static func defaultValidateScannedPairURI(
+        _ rawURI: String,
+        allowLoopbackHTTP: Bool
+    ) -> PairURIValidationOutcome {
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.count <= 4096,
+              !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return .invalid(reason: "malformedURI")
+        }
+
+        guard let schemeRange = trimmed.range(of: "://") else {
+            return .invalid(reason: "malformedURI")
+        }
+        let scheme = trimmed[..<schemeRange.lowerBound].lowercased()
+        guard scheme == "fdb" else {
+            return .invalid(reason: "unsupportedScheme")
+        }
+
+        let afterScheme = String(trimmed[schemeRange.upperBound...])
+        let withoutFragment = afterScheme.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? afterScheme
+        let queryParts = withoutFragment.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let authorityAndPath = String(queryParts[0])
+        if authorityAndPath.contains("@") {
+            return .invalid(reason: "userinfoNotAllowed")
+        }
+
+        guard case let .pair(origin, code, spki) = FDBDeepLinkParser.parse(trimmed) else {
+            return .invalid(reason: "malformedURI")
+        }
+
+        if !allowLoopbackHTTP && origin.lowercased().hasPrefix("http://") {
+            return .invalid(reason: "insecureOriginScheme")
+        }
+
+        guard isValidPairCodeFormat(code) else {
+            return .invalid(reason: "invalidCodeFormat")
+        }
+
+        if let spki {
+            guard isValidSPKIPinFormat(spki) else {
+                return .invalid(reason: "invalidSPKIPin")
+            }
+        }
+
+        return .valid(origin: origin, code: code, spkiPin: spki)
+    }
+
+    private static func isValidPairCodeFormat(_ code: String) -> Bool {
+        guard (6...256).contains(code.count) else { return false }
+        for scalar in code.unicodeScalars {
+            let v = scalar.value
+            let isUpper = (0x41...0x5A).contains(v)
+            let isLower = (0x61...0x7A).contains(v)
+            let isDigit = (0x30...0x39).contains(v)
+            let isAllowedPunct = v == 0x2E || v == 0x5F || v == 0x7E || v == 0x2D
+            if !(isUpper || isLower || isDigit || isAllowedPunct) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func isValidSPKIPinFormat(_ pin: String) -> Bool {
+        let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("sha256/") else { return false }
+        let b64 = String(trimmed.dropFirst("sha256/".count))
+        guard b64.count == 44, b64.hasSuffix("=") else { return false }
+        guard let decoded = Data(base64Encoded: b64), decoded.count == 32 else { return false }
+        return true
+    }
+
+    private static func humanErrorForRejectedQRPayload(reason: String) -> HumanError {
+        let message: String
+        switch reason {
+        case "insecureOriginScheme":
+            message = "该配对二维码使用了不安全的连接方式，请在电脑端通过加密地址重新生成。"
+        case "userinfoNotAllowed", "originHasPathOrQuery", "invalidOriginHost", "invalidOriginPort":
+            message = "配对二维码中的工作区地址格式无效，请确认来源后重新生成。"
+        case "missingCode", "invalidCodeFormat":
+            message = "配对二维码缺少有效的一次性配对码，请在电脑端刷新二维码后再试。"
+        case "invalidSPKIPin":
+            message = "配对二维码中的安全证书指纹格式无效，请在电脑端重新生成。"
+        default:
+            message = "请扫描电脑端 FDBase 显示的工作区配对二维码。"
+        }
+        return HumanError(
+            title: "无法识别该配对二维码",
+            message: message,
+            recoveryAction: .retry,
+            diagnostic: "qr_pair_uri_rejected:\(reason)",
+            isRetryable: true
+        )
     }
 
     private static func extractRegexGroup(in text: String, pattern: String, groupIndex: Int) -> String? {

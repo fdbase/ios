@@ -102,6 +102,22 @@ private struct OnboardingContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.colors.bg.color(for: colorScheme))
+        .sheet(isPresented: $viewModel.isPresentingQRScanner) {
+            PairQRScannerSheet(
+                error: viewModel.qrScannerError,
+                isProcessing: viewModel.isPreviewingPair,
+                onClearError: {
+                    viewModel.clearQRScannerError()
+                },
+                onScannedPayload: { payload in
+                    Task { await viewModel.handleScannedQRPayload(payload) }
+                },
+                onClose: {
+                    viewModel.dismissQRScanner()
+                }
+            )
+            .presentationDetents([.large])
+        }
         .sheet(item: $viewModel.pairConfirmation) { confirmation in
             PairConfirmationSheet(
                 confirmation: confirmation,
@@ -268,9 +284,22 @@ private struct OnboardingContentView: View {
                     .toneFont(.base, weight: .semibold)
                     .foregroundStyle(theme.colors.ink.color(for: colorScheme))
 
-                Text("输入电脑端生成的一次性配对码，核对工作区信息后即可安全连接。")
+                Text("扫描电脑端显示的配对二维码，或输入一次性配对码，核对工作区信息后即可安全连接。")
                     .toneFont(.caption, weight: .regular)
                     .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+
+                ToneButton(
+                    "扫描配对二维码",
+                    systemImage: "qrcode.viewfinder",
+                    variant: .secondary,
+                    isLoading: viewModel.isPreviewingPair && viewModel.isPresentingQRScanner,
+                    fullWidth: true,
+                    accessibilityIdentifier: "onboarding_scan_qr_btn"
+                ) {
+                    viewModel.openQRScanner()
+                }
+
+                ToneDivider(subtle: true)
 
                 ToneTextField(
                     label: "一次性配对码",
