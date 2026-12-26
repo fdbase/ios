@@ -413,6 +413,14 @@ public struct FDBAppRootView: View {
                 oidcLauncher: resolvedContainer.oidcAuthenticator,
                 spkiPinRegistrar: resolvedContainer.spkiPinningDelegate,
                 diagnosticsService: resolvedContainer.diagnosticsService,
+                pairURIValidator: { rawURI, allowLoopback in
+                    switch PairCodeURIValidator.validate(rawURI, allowDebugLoopbackHTTP: allowLoopback) {
+                    case let .valid(parsed):
+                        return .valid(origin: parsed.origin, code: parsed.code, spkiPin: parsed.spkiPin)
+                    case let .invalid(reason):
+                        return .invalid(reason: reason.rawValue)
+                    }
+                },
                 clientVersion: resolvedContainer.clientVersion,
                 allowLoopbackHTTP: resolvedContainer.allowLoopbackHTTP,
                 deviceName: resolvedContainer.deviceName,
