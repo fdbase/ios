@@ -577,3 +577,17 @@ private struct ChatToolCallsDisclosureView: View {
         }
     }
 }
+
+#if DEBUG
+#Preview("Chat · Light") {
+    ChatRootView()
+        .toneTheme(ToneTheme())
+        .preferredColorScheme(.light)
+}
+
+#Preview("Chat · Dark") {
+    ChatRootView()
+        .toneTheme(ToneTheme())
+        .preferredColorScheme(.dark)
+}
+#endif

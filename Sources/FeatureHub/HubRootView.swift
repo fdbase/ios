@@ -494,3 +494,17 @@ private struct HubExtensionAppDetailSheet: View {
         }
     }
 }
+
+#if DEBUG
+#Preview("Hub · Light") {
+    HubRootView()
+        .toneTheme(ToneTheme())
+        .preferredColorScheme(.light)
+}
+
+#Preview("Hub · Dark") {
+    HubRootView()
+        .toneTheme(ToneTheme())
+        .preferredColorScheme(.dark)
+}
+#endif

@@ -3,6 +3,8 @@ import Foundation
 import ToneIR
 import ToneUI
 
+public typealias SpaceSearchHit = SearchHit
+
 public enum SpacesPane: String, Sendable, Equatable, Hashable {
     case list
     case tree
@@ -106,6 +108,7 @@ public final class SpacesViewModel {
     public var isLoading: Bool = false
     public var isSearching: Bool = false
     public var isOffline: Bool = false
+    public var isShowingOfflineSearchResults: Bool = false
     public var error: HumanError?
 
     public let toneIRActionSession: ToneIRActionSession
@@ -116,6 +119,7 @@ public final class SpacesViewModel {
     private let onOpenExternalURL: (@MainActor (String) -> Void)?
     private let onOpenDeepLink: (@MainActor (String) -> Void)?
     private let onSessionExpired: (@MainActor () -> Void)?
+    private let offlineSearch: (@MainActor (String) async -> [SpaceSearchHit])?
     private var dynamicControllers: [String: DynamicToneIRSlotController] = [:]
     private var inlineMediaCache: [String: ToneLoadedMedia] = [:]
     private var activePreviewPath: String?
@@ -126,7 +130,8 @@ public final class SpacesViewModel {
         offlineCacheStore: any OfflineCacheStoreProtocol,
         onOpenExternalURL: (@MainActor (String) -> Void)? = nil,
         onSessionExpired: (@MainActor () -> Void)? = nil,
-        onOpenDeepLink: (@MainActor (String) -> Void)? = nil
+        onOpenDeepLink: (@MainActor (String) -> Void)? = nil,
+        offlineSearch: (@MainActor (String) async -> [SpaceSearchHit])? = nil
     ) {
         self.endpoint = endpoint
         self.apiClient = apiClient
@@ -134,6 +139,7 @@ public final class SpacesViewModel {
         self.onOpenExternalURL = onOpenExternalURL
         self.onSessionExpired = onSessionExpired
         self.onOpenDeepLink = onOpenDeepLink
+        self.offlineSearch = offlineSearch
         self.toneIRActionSession = ToneIRActionSession(
             endpoint: endpoint,
             apiClient: apiClient
@@ -274,6 +280,15 @@ public final class SpacesViewModel {
         isSearching = true
         error = nil
 
+        if isOffline, let offlineSearch {
+            let localHits = await offlineSearch(trimmed)
+            searchHits = Self.filterHitsForScope(localHits, spaceSlug: scopedSlug)
+            isSearching = false
+            isShowingOfflineSearchResults = true
+            error = nil
+            return
+        }
+
         do {
             let hits = try await apiClient.search(
                 endpoint: endpoint,
@@ -284,14 +299,31 @@ public final class SpacesViewModel {
             searchHits = hits
             isSearching = false
             isOffline = false
+            isShowingOfflineSearchResults = false
             error = nil
         } catch {
             let presented = HumanError.present(anyError: error)
-            isSearching = false
-            self.error = presented
             if presented.recoveryAction == .signInAgain {
+                isSearching = false
+                isShowingOfflineSearchResults = false
+                self.error = presented
                 onSessionExpired?()
+                return
             }
+
+            if let offlineSearch {
+                let localHits = await offlineSearch(trimmed)
+                searchHits = Self.filterHitsForScope(localHits, spaceSlug: scopedSlug)
+                isSearching = false
+                isOffline = true
+                isShowingOfflineSearchResults = true
+                self.error = nil
+                return
+            }
+
+            isSearching = false
+            isShowingOfflineSearchResults = false
+            self.error = presented
         }
     }
 
@@ -336,6 +368,7 @@ public final class SpacesViewModel {
         case .search:
             pane = activeSpace != nil ? .tree : .list
             searchHits = []
+            isShowingOfflineSearchResults = false
             error = nil
             return true
 
@@ -650,6 +683,17 @@ public final class SpacesViewModel {
             if presented.recoveryAction == .signInAgain {
                 onSessionExpired?()
             }
+        }
+    }
+
+    private static func filterHitsForScope(_ hits: [SpaceSearchHit], spaceSlug: String?) -> [SpaceSearchHit] {
+        guard let scoped = spaceSlug?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !scoped.isEmpty else {
+            return hits
+        }
+        return hits.filter { hit in
+            let hitSlug = hit.spaceSlug.trimmingCharacters(in: .whitespacesAndNewlines)
+            return hitSlug.isEmpty || hitSlug == scoped
         }
     }
 

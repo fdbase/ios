@@ -466,3 +466,49 @@ private struct ToneMarkdownInlineMediaView: View {
         .toneBorder(theme.colors.border.color(for: colorScheme), radius: ToneTokens.Radii.md, lineWidth: 1.0)
     }
 }
+
+#if DEBUG
+private struct ToneMarkdownPreviewShowcase: View {
+    @Environment(\.toneTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    private let sampleMarkdown = """
+    # 季度经营与系统巡检摘要
+
+    > 核心工作区服务整体运行平稳，离线索引检索耗时低于 **1.0 ms**。
+
+    | 指标项 | 上季度 | 本季度 | 变化 |
+    | :--- | ---: | ---: | :---: |
+    | 日均活跃会话 | 1,280 | 1,940 | +51.6% |
+    | 端到端延迟 | 38 ms | 19 ms | -50.0% |
+
+    ```swift
+    struct WorkspaceSnapshot: Sendable {
+        let activeSessions: Int
+        let latencyMs: Double
+    }
+    ```
+    """
+
+    var body: some View {
+        ScrollView {
+            ToneCard {
+                ToneMarkdownView(content: sampleMarkdown)
+            }
+            .padding(ToneTokens.Spacing.space4)
+        }
+        .background(theme.colors.bg.color(for: colorScheme))
+        .toneTheme(ToneTheme())
+    }
+}
+
+#Preview("Tone Markdown · Light") {
+    ToneMarkdownPreviewShowcase()
+        .preferredColorScheme(.light)
+}
+
+#Preview("Tone Markdown · Dark") {
+    ToneMarkdownPreviewShowcase()
+        .preferredColorScheme(.dark)
+}
+#endif

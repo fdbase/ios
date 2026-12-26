@@ -7,7 +7,7 @@ import ToneIR
 struct ToneIRPerformanceAndUXTests {
     @Test("DefaultToneIRValidator memoizes validated ToneIRDocuments in O(1) without redundant AST regex walks")
     func memoizesDocumentValidation() throws {
-        DefaultToneIRValidator.resetValidationCache()
+        let validator = DefaultToneIRValidator(isolatedCache: true)
         let doc = ToneIRDocument(
             title: "运营看板",
             blocks: [
@@ -21,22 +21,22 @@ struct ToneIRPerformanceAndUXTests {
             ]
         )
 
-        let first = DefaultToneIRValidator.shared.validate(doc)
+        let first = validator.validate(doc)
         #expect(first == .valid(blockCount: 1, maxDepth: 1))
-        let statsAfterFirst = DefaultToneIRValidator.validationCacheStats
+        let statsAfterFirst = validator.cacheStats
         #expect(statsAfterFirst.misses == 1)
         #expect(statsAfterFirst.hits == 0)
 
         // Repeated validation (simulating 60 SwiftUI body re-renders) hits O(1) cache every time
         for _ in 0..<60 {
-            let cached = DefaultToneIRValidator.shared.validate(doc)
+            let cached = validator.validate(doc)
             #expect(cached.isValid)
         }
-        let statsAfterRenders = DefaultToneIRValidator.validationCacheStats
+        let statsAfterRenders = validator.cacheStats
         #expect(statsAfterRenders.misses == 1)
         #expect(statsAfterRenders.hits == 60)
 
-        let proof = try ToneIRValidatedDocument.validate(doc).get()
+        let proof = try ToneIRValidatedDocument.validate(doc, using: validator).get()
         #expect(proof.blockCount == 1)
         #expect(proof.maxDepth == 1)
     }

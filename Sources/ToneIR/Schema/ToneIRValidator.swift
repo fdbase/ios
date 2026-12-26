@@ -100,6 +100,7 @@ public struct DefaultToneIRValidator: ToneIRValidator, Sendable {
     }
 
     private static let validationCache = OSAllocatedUnfairLock(initialState: ValidationCacheState())
+    private let instanceCache: OSAllocatedUnfairLock<ValidationCacheState>
 
     public static var validationCacheStats: (hits: Int, misses: Int) {
         validationCache.withLock { ($0.hits, $0.misses) }
@@ -114,7 +115,24 @@ public struct DefaultToneIRValidator: ToneIRValidator, Sendable {
         }
     }
 
-    public init() {}
+    public var cacheStats: (hits: Int, misses: Int) {
+        instanceCache.withLock { ($0.hits, $0.misses) }
+    }
+
+    public func resetCache() {
+        instanceCache.withLock { state in
+            state.entries.removeAll(keepingCapacity: false)
+            state.insertionOrder.removeAll(keepingCapacity: false)
+            state.hits = 0
+            state.misses = 0
+        }
+    }
+
+    public init(isolatedCache: Bool = false) {
+        self.instanceCache = isolatedCache
+            ? OSAllocatedUnfairLock(initialState: ValidationCacheState())
+            : Self.validationCache
+    }
 
     public static func containsXSSVector(_ raw: String) -> Bool {
         guard !raw.isEmpty else { return false }
@@ -128,7 +146,7 @@ public struct DefaultToneIRValidator: ToneIRValidator, Sendable {
     }
 
     public func validate(_ document: ToneIRDocument) -> ToneIRValidationResult {
-        if let cached = Self.validationCache.withLock({ state -> ToneIRValidationResult? in
+        if let cached = instanceCache.withLock({ state -> ToneIRValidationResult? in
             if let hit = state.entries[document] {
                 state.hits += 1
                 return hit
@@ -139,7 +157,7 @@ public struct DefaultToneIRValidator: ToneIRValidator, Sendable {
         }
 
         let computed = performUncachedValidation(document)
-        Self.validationCache.withLock { state in
+        instanceCache.withLock { state in
             state.misses += 1
             if state.entries[document] == nil {
                 if state.insertionOrder.count >= Self.maxMemoizedDocuments,

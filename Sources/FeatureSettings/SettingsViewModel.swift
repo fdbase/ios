@@ -17,7 +17,38 @@ public final class SettingsViewModel {
     public private(set) var revokingSessionIDs: Set<String> = []
     public var isShowingLogoutConfirmation: Bool = false
     public var pendingOfflineDraftCount: Int = 0
+    public var pendingVoiceSegmentCount: Int = 0
     public var isLoggingOut: Bool = false
+
+    public var hasUnsyncedDataBeforeLogout: Bool {
+        pendingOfflineDraftCount > 0 || pendingVoiceSegmentCount > 0
+    }
+
+    public var logoutUnsyncedWarningTitle: String? {
+        switch (pendingOfflineDraftCount > 0, pendingVoiceSegmentCount > 0) {
+        case (true, true):
+            return "尚有 \(pendingOfflineDraftCount) 项离线草稿与 \(pendingVoiceSegmentCount) 段录音分片未同步"
+        case (false, true):
+            return "尚有 \(pendingVoiceSegmentCount) 段录音分片未同步"
+        case (true, false):
+            return "尚有 \(pendingOfflineDraftCount) 项离线待发送内容未同步"
+        case (false, false):
+            return nil
+        }
+    }
+
+    public var logoutUnsyncedWarningMessage: String? {
+        switch (pendingOfflineDraftCount > 0, pendingVoiceSegmentCount > 0) {
+        case (true, true):
+            return "继续退出将永久清除这些尚未同步的离线草稿与录音分片，建议联网同步后再退出。"
+        case (false, true):
+            return "继续退出将永久清除本机尚未上传的录音分片，建议联网同步后再退出。"
+        case (true, false):
+            return "继续退出将永久丢弃这些尚未同步的离线草稿，建议联网同步后再退出。"
+        case (false, false):
+            return nil
+        }
+    }
     public var feedbackMessage: String?
     public var error: HumanError?
 
@@ -55,6 +86,7 @@ public final class SettingsViewModel {
     private let onAddServerRequested: (@MainActor () -> Void)?
     private let onLoggedOut: (@MainActor () -> Void)?
     private let onSessionExpired: (@MainActor () -> Void)?
+    private let pendingVoiceSegmentsCount: (@MainActor () async -> Int)?
 
     public init(
         endpoint: ServerEndpoint,
@@ -69,7 +101,8 @@ public final class SettingsViewModel {
         onServerSwitched: (@MainActor (ServerProfile) -> Void)? = nil,
         onAddServerRequested: (@MainActor () -> Void)? = nil,
         onLoggedOut: (@MainActor () -> Void)? = nil,
-        onSessionExpired: (@MainActor () -> Void)? = nil
+        onSessionExpired: (@MainActor () -> Void)? = nil,
+        pendingVoiceSegmentsCount: (@MainActor () async -> Int)? = nil
     ) {
         self.endpoint = endpoint
         self.apiClient = apiClient
@@ -84,6 +117,7 @@ public final class SettingsViewModel {
         self.onAddServerRequested = onAddServerRequested
         self.onLoggedOut = onLoggedOut
         self.onSessionExpired = onSessionExpired
+        self.pendingVoiceSegmentsCount = pendingVoiceSegmentsCount
     }
 
     public func load() async {
@@ -183,11 +217,14 @@ public final class SettingsViewModel {
         }
     }
 
-    /// Inspects pending local outbox drafts before presenting a two-step destructive logout confirmation sheet.
+    /// Inspects pending local outbox drafts and unsynced voice recording segments before presenting
+    /// a two-step destructive logout confirmation sheet.
     public func requestLogout() async {
         guard !isLoggingOut else { return }
         let pending = (try? await offlineCacheStore.listPendingOutboxMutations(for: endpoint.serverID)) ?? []
+        let voiceSegments = max(0, await pendingVoiceSegmentsCount?() ?? 0)
         pendingOfflineDraftCount = pending.count
+        pendingVoiceSegmentCount = voiceSegments
         isShowingLogoutConfirmation = true
     }
 
@@ -213,6 +250,7 @@ public final class SettingsViewModel {
         try? await offlineCacheStore.removeServerProfile(serverID: endpoint.serverID)
 
         pendingOfflineDraftCount = 0
+        pendingVoiceSegmentCount = 0
         isLoggingOut = false
         onLoggedOut?()
     }

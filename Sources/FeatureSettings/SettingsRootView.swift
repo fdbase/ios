@@ -98,12 +98,8 @@ private struct SettingsContentView: View {
             ToneConfirmationSheet(
                 title: "退出当前工作区",
                 message: "退出后将清除本机保存的该工作区登录凭证与离线缓存记录。",
-                warningTitle: viewModel.pendingOfflineDraftCount > 0
-                    ? "尚有 \(viewModel.pendingOfflineDraftCount) 项离线待发送内容未同步"
-                    : nil,
-                warningMessage: viewModel.pendingOfflineDraftCount > 0
-                    ? "继续退出将永久丢弃这些尚未同步的离线草稿，建议联网同步后再退出。"
-                    : nil,
+                warningTitle: viewModel.logoutUnsyncedWarningTitle,
+                warningMessage: viewModel.logoutUnsyncedWarningMessage,
                 confirmTitle: "确认退出",
                 isDestructive: true,
                 isLoading: viewModel.isLoggingOut,
@@ -524,9 +520,23 @@ private struct SettingsContentView: View {
             variant: .dangerOutline,
             isLoading: viewModel.isLoggingOut,
             fullWidth: true,
-            accessibilityIdentifier: "settings_logout_btn"
+            accessibilityIdentifier: "fdb.settings.logout"
         ) {
             Task { await viewModel.requestLogout() }
         }
     }
 }
+
+#if DEBUG
+#Preview("Settings · Light") {
+    SettingsRootView()
+        .toneTheme(ToneTheme())
+        .preferredColorScheme(.light)
+}
+
+#Preview("Settings · Dark") {
+    SettingsRootView()
+        .toneTheme(ToneTheme())
+        .preferredColorScheme(.dark)
+}
+#endif
