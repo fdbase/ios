@@ -334,6 +334,56 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         }
     }
 
+    public func downloadSpaceFile(
+        endpoint: ServerEndpoint,
+        spaceSlug: String,
+        path: String,
+        maxBytes: Int
+    ) async throws -> SpaceBinaryFile {
+        let safeSlug = try Self.validateSinglePathSegment(spaceSlug, fieldName: "space_slug")
+        guard let normalizedPath = SpaceMediaSafetyPolicy.normalizeSpacePath(path) else {
+            throw FDBAppError.problem(
+                ProblemDetail(
+                    code: "validation_failed",
+                    status: 422,
+                    title: "Invalid file path",
+                    detail: "unsafe_space_file_path"
+                )
+            )
+        }
+        let effectiveMaxBytes = max(1, maxBytes)
+        return try await executeAuthenticated(
+            endpoint: endpoint,
+            pathSegments: ["api", "v1", "spaces", safeSlug, "download"],
+            method: "GET",
+            queryItems: [URLQueryItem(name: "path", value: normalizedPath)],
+            extraHeaders: ["Accept": "image/*, application/pdf, application/octet-stream, */*;q=0.1"]
+        ) { data, response in
+            if data.count > effectiveMaxBytes {
+                throw FDBAppError.problem(
+                    ProblemDetail(
+                        code: "payload_too_large",
+                        status: 413,
+                        title: "File exceeds preview limit",
+                        detail: "binary_preview_size_limit_exceeded"
+                    )
+                )
+            }
+            let mime = SpaceMediaSafetyPolicy.normalizedMimeType(
+                response.value(forHTTPHeaderField: "Content-Type")
+            ) ?? "application/octet-stream"
+            let fileName = normalizedPath.split(separator: "/").last.map(String.init) ?? normalizedPath
+            return SpaceBinaryFile(
+                path: normalizedPath,
+                name: fileName,
+                data: data,
+                mimeType: mime,
+                sizeBytes: Int64(data.count),
+                etag: response.value(forHTTPHeaderField: "ETag")
+            )
+        }
+    }
+
     public func search(
         endpoint: ServerEndpoint,
         query: String,

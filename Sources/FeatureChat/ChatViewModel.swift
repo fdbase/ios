@@ -1,6 +1,7 @@
 import FDBCore
 import Foundation
 import ToneIR
+import ToneUI
 
 public struct ChatMessageUIItem: Sendable, Equatable, Hashable, Identifiable {
     public var id: String { message.id }
@@ -57,6 +58,7 @@ public final class ChatViewModel {
 
     private var sseTask: Task<Void, Never>?
     private var readReceiptTask: Task<Void, Never>?
+    private var inlineMediaCache: [String: ToneLoadedMedia] = [:]
 
     public init(
         endpoint: ServerEndpoint,
@@ -868,6 +870,63 @@ public final class ChatViewModel {
             }
         }
         return nil
+    }
+
+    /// Loads a validated same-origin space image/PDF referenced inside an assistant Markdown message.
+    /// Rejects third-party origins, `file://`, `data:`, `javascript:`, path traversal, and SVG/HTML.
+    public func loadInlineMarkdownMedia(
+        rawSource: String,
+        altText: String
+    ) async -> ToneMarkdownMediaLoadOutcome {
+        guard case let .spaceFile(spaceSlug, path)? = SpaceMediaSafetyPolicy.resolveAuthorizedMediaTarget(
+            rawSource: rawSource,
+            allowedBaseURL: endpoint.baseURL
+        ) else {
+            return .blocked
+        }
+
+        let cacheKey = "\(spaceSlug)::\(path)"
+        if let cached = inlineMediaCache[cacheKey] {
+            return .loaded(cached)
+        }
+
+        do {
+            let binary = try await apiClient.downloadSpaceFile(
+                endpoint: endpoint,
+                spaceSlug: spaceSlug,
+                path: path,
+                maxBytes: SpaceMediaSafetyPolicy.defaultMaxPreviewBytes
+            )
+            guard let verifiedKind = SpaceMediaSafetyPolicy.validateSafeBinaryPayload(
+                data: binary.data,
+                declaredMimeType: binary.mimeType,
+                path: binary.path
+            ) else {
+                return .blocked
+            }
+
+            let previewKind: TonePreviewMediaKind = verifiedKind == .pdf ? .pdf : .image
+            let loaded = ToneLoadedMedia(
+                kind: previewKind,
+                title: altText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? binary.name : altText,
+                filename: SpaceMediaSafetyPolicy.sanitizedPreviewFilename(path: binary.path, fallbackKind: verifiedKind),
+                mimeType: binary.mimeType,
+                sizeBytes: binary.sizeBytes,
+                data: binary.data
+            )
+            if inlineMediaCache.count >= 24 {
+                inlineMediaCache.removeAll(keepingCapacity: true)
+            }
+            inlineMediaCache[cacheKey] = loaded
+            return .loaded(loaded)
+        } catch {
+            let presented = HumanError.present(anyError: error)
+            if presented.recoveryAction == .signInAgain {
+                sessionRevoked = true
+                onSessionRevoked?()
+            }
+            return .failed
+        }
     }
 
     private static func decodeToneIRDocument(from value: AnyJSONValue) -> ToneIRDocument? {
