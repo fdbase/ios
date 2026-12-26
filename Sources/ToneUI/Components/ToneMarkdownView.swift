@@ -128,14 +128,7 @@ public struct ToneMarkdownView: View {
     }
 
     private func renderInline(_ rawText: String) -> Text {
-        let sanitized = ToneMarkdownParser.sanitizeInlineMarkdown(rawText)
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-        if let attributed = try? AttributedString(markdown: sanitized, options: options) {
-            return Text(attributed)
-        }
-        return Text(sanitized)
+        Text(ToneMarkdownParser.sanitizedAttributedInline(rawText))
     }
 }
 
@@ -309,14 +302,7 @@ private struct ToneMarkdownTableView: View {
     }
 
     private func renderCell(_ rawText: String) -> Text {
-        let sanitized = ToneMarkdownParser.sanitizeInlineMarkdown(rawText)
-        let options = AttributedString.MarkdownParsingOptions(
-            interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-        if let attributed = try? AttributedString(markdown: sanitized, options: options) {
-            return Text(attributed)
-        }
-        return Text(sanitized)
+        Text(ToneMarkdownParser.sanitizedAttributedInline(rawText))
     }
 }
 

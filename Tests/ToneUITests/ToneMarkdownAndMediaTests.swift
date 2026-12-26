@@ -130,6 +130,30 @@ struct ToneMarkdownAndMediaTests {
         #expect(sanitized.contains("`[KeepCode](javascript:void(0))`"))
     }
 
+    @Test("sanitizedAttributedInline strips .link on unsafe CommonMark autolinks while preserving safe https and fdb links")
+    func stripsUnsafeAutolinksInAttributedString() {
+        let dangerousCases = [
+            "<javascript:alert(1)>",
+            "<file:///etc/passwd>",
+            "<data:text/html,x>",
+            "Check <javascript:alert(1)> and <file:///etc/passwd> and <data:text/html,x>.",
+            "[XSS](javascript:alert(1)) [Local](file:///etc/passwd)",
+        ]
+        for input in dangerousCases {
+            let attr = ToneMarkdownParser.sanitizedAttributedInline(input)
+            let linkedURLs = attr.runs.compactMap(\.link)
+            #expect(linkedURLs.isEmpty, "Expected zero .link runs for \(input), got \(linkedURLs)")
+        }
+
+        let safeAttr = ToneMarkdownParser.sanitizedAttributedInline(
+            "Visit <https://example.com> or [ok](fdb://approvals/1) — not <javascript:alert(1)>."
+        )
+        let safeLinks = safeAttr.runs.compactMap { $0.link?.absoluteString }
+        #expect(safeLinks.contains("https://example.com"))
+        #expect(safeLinks.contains("fdb://approvals/1"))
+        #expect(safeLinks.count == 2)
+    }
+
     @Test("ToneImageDownsampler downsamples raster PNG via CGImageSourceCreateThumbnailAtIndex and rejects SVG")
     func downsamplesImageAndRejectsSVG() throws {
         let sourcePNG = try Self.makeSyntheticPNG(width: 640, height: 320)

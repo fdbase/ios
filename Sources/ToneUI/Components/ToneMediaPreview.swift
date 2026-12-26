@@ -759,18 +759,28 @@ private struct ToneFullscreenPDFViewer: View {
 private struct TonePDFKitCanvas: UIViewRepresentable {
     let data: Data
 
+    final class Coordinator {
+        var lastData: Data?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
         view.autoScales = true
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
         view.backgroundColor = .clear
+        context.coordinator.lastData = data
         view.document = PDFDocument(data: data)
         return view
     }
 
     func updateUIView(_ uiView: PDFView, context: Context) {
-        if uiView.document?.dataRepresentation()?.count != data.count {
+        if context.coordinator.lastData != data {
+            context.coordinator.lastData = data
             uiView.document = PDFDocument(data: data)
         }
     }
@@ -779,18 +789,28 @@ private struct TonePDFKitCanvas: UIViewRepresentable {
 private struct TonePDFKitCanvas: NSViewRepresentable {
     let data: Data
 
+    final class Coordinator {
+        var lastData: Data?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeNSView(context: Context) -> PDFView {
         let view = PDFView()
         view.autoScales = true
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
         view.backgroundColor = .clear
+        context.coordinator.lastData = data
         view.document = PDFDocument(data: data)
         return view
     }
 
     func updateNSView(_ nsView: PDFView, context: Context) {
-        if nsView.document?.dataRepresentation()?.count != data.count {
+        if context.coordinator.lastData != data {
+            context.coordinator.lastData = data
             nsView.document = PDFDocument(data: data)
         }
     }

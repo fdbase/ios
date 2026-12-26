@@ -186,10 +186,10 @@ public enum ToneMarkdownParser: Sendable {
     }
 
     /// Strips dangerous URI schemes (`javascript:`, `data:`, `file:`, `vbscript:`, `blob:`,
-    /// protocol-relative `//`) from inline Markdown links `[label](url)` while preserving
-    /// literal backtick code spans untouched.
+    /// protocol-relative `//`) from inline Markdown links `[label](url)` and CommonMark
+    /// angle-bracket autolinks `<scheme:...>` while preserving literal backtick code spans untouched.
     public static func sanitizeInlineMarkdown(_ input: String) -> String {
-        guard input.contains("](") else { return input }
+        guard input.contains("](") || input.contains("<") else { return input }
 
         let chars = Array(input)
         let count = chars.count
@@ -232,11 +232,56 @@ public enum ToneMarkdownParser: Sendable {
                 }
             }
 
+            if !inCodeSpan && chars[i] == "<" {
+                if let autolink = parseAngleBracketAutolink(chars: chars, openAngleIndex: i) {
+                    if isSafeInlineLinkDestination(autolink.destination) {
+                        output.append(contentsOf: chars[i..<autolink.endIndex])
+                    } else {
+                        // Strip angle brackets so CommonMark does not parse an active autolink
+                        output.append(autolink.destination)
+                    }
+                    i = autolink.endIndex
+                    continue
+                }
+            }
+
             output.append(chars[i])
             i += 1
         }
 
         return output
+    }
+
+    /// Parses inline Markdown into an `AttributedString` with two-layer URI sanitization:
+    /// 1. Pre-sanitizes unsafe `[label](dest)` links and `<scheme:...>` autolinks.
+    /// 2. Walks every parsed `AttributedString` run and clears `.link` on any URL outside the
+    ///    strict allowlist (`https`/`http` with non-empty host, `mailto`, `fdb`).
+    public static func sanitizedAttributedInline(_ rawText: String) -> AttributedString {
+        let sanitized = sanitizeInlineMarkdown(rawText)
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        var attributed = (try? AttributedString(markdown: sanitized, options: options)) ?? AttributedString(sanitized)
+
+        var unsafeRanges: [Range<AttributedString.Index>] = []
+        for run in attributed.runs {
+            if let url = run.link, !isSafeInlineLinkURL(url) {
+                unsafeRanges.append(run.range)
+            }
+        }
+        for range in unsafeRanges {
+            attributed[range].link = nil
+        }
+        return attributed
+    }
+
+    /// Returns `true` only when a parsed `URL` satisfies the inline link scheme allowlist.
+    public static func isSafeInlineLinkURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              allowedInlineLinkSchemes.contains(scheme) else {
+            return false
+        }
+        return isSafeInlineLinkDestination(url.absoluteString)
     }
 
     /// Returns `true` only when a Markdown link destination uses an explicitly allowed safe scheme.
@@ -266,6 +311,8 @@ public enum ToneMarkdownParser: Sendable {
             }
             if scheme == "http" || scheme == "https" {
                 guard let components = URLComponents(string: unwrapped),
+                      components.user == nil,
+                      components.password == nil,
                       let host = components.host, !host.isEmpty else {
                     return false
                 }
@@ -607,6 +654,46 @@ public enum ToneMarkdownParser: Sendable {
 
         let destination = String(chars[(i + 2)..<j])
         return InlineLinkMatch(label: label, destination: destination, endIndex: j + 1)
+    }
+
+    private struct AngleBracketAutolink {
+        let destination: String
+        let endIndex: Int
+    }
+
+    private static func parseAngleBracketAutolink(
+        chars: [Character],
+        openAngleIndex: Int
+    ) -> AngleBracketAutolink? {
+        let count = chars.count
+        guard openAngleIndex < count, chars[openAngleIndex] == "<" else { return nil }
+
+        var j = openAngleIndex + 1
+        while j < count {
+            let ch = chars[j]
+            if ch == ">" {
+                let inner = String(chars[(openAngleIndex + 1)..<j])
+                guard isCommonMarkAutolinkURI(inner) else { return nil }
+                return AngleBracketAutolink(destination: inner, endIndex: j + 1)
+            }
+            if ch == "<" || ch == "\n" || ch == "\r" || ch == " " || ch == "\t" {
+                return nil
+            }
+            j += 1
+        }
+        return nil
+    }
+
+    private static func isCommonMarkAutolinkURI(_ candidate: String) -> Bool {
+        guard let colonIdx = candidate.firstIndex(of: ":") else { return false }
+        let scheme = String(candidate[..<colonIdx])
+        guard scheme.count >= 2, scheme.count <= 32,
+              let first = scheme.first, first.isASCII, first.isLetter else {
+            return false
+        }
+        return scheme.allSatisfy { ch in
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "+" || ch == "." || ch == "-")
+        }
     }
 
     private static func containsControlCharacters(_ value: String) -> Bool {
