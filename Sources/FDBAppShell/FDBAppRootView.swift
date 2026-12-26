@@ -3,6 +3,7 @@ import FDBDiagnostics
 import FDBNetworking
 import FDBPersistence
 import FDBSecurity
+import FDBSystemIntegrations
 import FeatureApprovals
 import FeatureChat
 import FeatureHub
@@ -102,6 +103,12 @@ public final class FDBAppShellRouter {
     public var pendingCrashReport: PendingCrashReport?
     public var isSendingCrashReport: Bool = false
     public var crashRecoveryError: HumanError?
+    public var pendingVoiceStartRequest: Bool = false
+    public var pendingQuickAskPrompt: String?
+    public var isCommandPalettePresented: Bool = false
+    public var commandPaletteQuery: String = ""
+    public var commandPaletteResults: [CommandPaletteEntry] = CommandPaletteEntry.defaultQuickActions
+    public var foregroundRefreshTrigger: Int = 0
 
     private var snoozedCrashReportIDs: Set<String> = []
     private var isSceneActive: Bool = true
@@ -111,6 +118,8 @@ public final class FDBAppShellRouter {
     private var authEventStreamServerID: String?
     private var authEventsTask: Task<Void, Never>?
     private var workspaceBootstrapTask: Task<Void, Never>?
+    private var workspaceGeneration: UInt64 = 0
+    private var endingServerID: String?
     private var pathMonitor: NWPathMonitor?
     private var wasNetworkSatisfied: Bool = true
 
@@ -176,14 +185,72 @@ public final class FDBAppShellRouter {
 
     @discardableResult
     public func handleIncomingURL(_ url: URL) -> Bool {
-        guard let parsed = FDBDeepLinkParser.parse(url) else {
+        guard let route = FDBSystemDeepLinkBridge.parseSystemURI(url.absoluteString) else {
             return false
         }
-        activeDeepLink = parsed
+        switch route {
+        case .startVoiceCapture:
+            pendingVoiceStartRequest = true
+            return true
+        case let .deepLink(link, prompt):
+            if let prompt {
+                pendingQuickAskPrompt = prompt
+            }
+            activeDeepLink = link
+            return true
+        }
+    }
+
+    /// Consumes a live ``FDBSystemRoute`` dispatched by Siri, Action Button, Shortcuts, or deep links.
+    public func consumeSystemRoute(
+        _ route: FDBSystemRoute,
+        onboardingViewModel: OnboardingViewModel
+    ) async {
+        switch route {
+        case .startVoiceCapture:
+            pendingVoiceStartRequest = true
+        case let .deepLink(link, prompt):
+            if let prompt {
+                pendingQuickAskPrompt = prompt
+            }
+            await consumeDeepLink(link, onboardingViewModel: onboardingViewModel)
+        }
+    }
+
+    /// Resolves and routes a CoreSpotlight `NSUserActivity` continuation back to its owning workspace & deep link.
+    @discardableResult
+    public func handleIncomingUserActivity(
+        _ activity: NSUserActivity,
+        onboardingViewModel: OnboardingViewModel? = nil,
+        using container: AppContainer? = nil
+    ) async -> Bool {
+        guard let selection = FDBSpotlightCodec.resolveSelection(from: activity) else {
+            return false
+        }
+        if let targetServerID = selection.serverID,
+           let container,
+           activeServer?.id != targetServerID {
+            let profiles = (try? await container.offlineCacheStore.listServerProfiles()) ?? []
+            if let targetProfile = profiles.first(where: { $0.id == targetServerID }) {
+                await container.hydrateSPKIPins(for: targetProfile.id, baseURL: targetProfile.baseURL)
+                let creds = try? await container.credentialVault.readCredentials(for: targetProfile.id)
+                if creds?.hasAuthSecret == true {
+                    try? await container.offlineCacheStore.setActiveServer(serverID: targetProfile.id)
+                    await handleServerSwitched(targetProfile, using: container)
+                }
+            }
+        }
+        if let onboardingViewModel {
+            await consumeDeepLink(selection.deepLink, onboardingViewModel: onboardingViewModel)
+        } else {
+            activeDeepLink = selection.deepLink
+        }
         return true
     }
 
     public func restoreSession(using container: AppContainer) async {
+        await container.seedHermeticFixtureIfNeeded()
+
         // Synchronously apply cached appearance before awaiting disk/Keychain I/O
         themeMode = container.themePreferenceStore.loadThemeModeSync()
         if brandConfig == nil {
@@ -222,6 +289,11 @@ public final class FDBAppShellRouter {
             brandConfig = cachedBrand
             if let cachedBrand {
                 container.themePreferenceStore.saveCachedBrandSync(cachedBrand, for: server.id)
+            }
+            if container.isHermeticUITest {
+                orgMode = HermeticUITestFixture.demoOrg.mode
+                pendingApprovalsCount = 1
+                workspaceMeetingsAvailable = true
             }
         } else {
             activeServer = nil
@@ -340,6 +412,7 @@ public final class FDBAppShellRouter {
     }
 
     public func handleServerSwitched(_ server: ServerProfile, using container: AppContainer) async {
+        workspaceGeneration &+= 1
         workspaceBootstrapTask?.cancel()
         workspaceBootstrapTask = nil
         if let previous = activeServer, previous.id != server.id {
@@ -372,14 +445,22 @@ public final class FDBAppShellRouter {
     /// Clears revoked auth secrets (preserving SPKI pins if present) BEFORE selecting any
     /// remaining valid server or falling back cleanly to Onboarding.
     public func handleSessionExpired(using container: AppContainer) async {
-        guard let endedServer = activeServer else { return }
+        guard let endedServer = activeServer, endingServerID != endedServer.id else { return }
+        endingServerID = endedServer.id
+        defer {
+            if endingServerID == endedServer.id {
+                endingServerID = nil
+            }
+        }
+        workspaceGeneration &+= 1
         workspaceBootstrapTask?.cancel()
         workspaceBootstrapTask = nil
 
-        await container.abortAndPurgeVoiceCapture(for: endedServer.id, reason: "session_expired")
-
-        if let existing = try? await container.credentialVault.readCredentials(for: endedServer.id),
-           !existing.spkiPins.isEmpty {
+        // Wipe revoked auth secrets immediately (preserving SPKI pins) before slower system cleanups.
+        if let keychain = container.credentialVault as? KeychainStore {
+            try? await keychain.clearServer(endedServer.id)
+        } else if let existing = try? await container.credentialVault.readCredentials(for: endedServer.id),
+                  !existing.spkiPins.isEmpty {
             try? await container.credentialVault.saveCredentials(
                 ServerCredentials(
                     bearerToken: nil,
@@ -395,20 +476,32 @@ public final class FDBAppShellRouter {
             try? await container.credentialVault.clearServer(endedServer.id)
         }
 
+        await container.abortAndPurgeVoiceCapture(for: endedServer.id, reason: "session_expired")
+        try? await container.spotlightIndexer.purgeServer(serverID: endedServer.id)
+        await container.liveActivityController.endAllActivities(forServerID: endedServer.id)
+
         await transitionAfterServerEnded(endedServer, clearInMemorySPKIPins: false, using: container)
     }
 
-    /// Full user-initiated logout: clears stored auth secrets, SQLite cache & ServerProfile
-    /// (idempotent when invoked after `SettingsViewModel.logout()`, and self-sufficient when
-    /// invoked directly from `VersionHardBlockView`), evicts SPKI pins for the logged-out server,
-    /// and transitions to any remaining authenticated workspace or Onboarding.
+    /// Full user-initiated logout: clears stored auth secrets, trust pins, Spotlight domain, Live Activities,
+    /// SQLite cache & ServerProfile (idempotent when invoked after `SettingsViewModel.logout()`, and
+    /// self-sufficient when invoked directly from `VersionHardBlockView`), and transitions to Onboarding.
     public func handleLoggedOut(using container: AppContainer) async {
-        guard let endedServer = activeServer else { return }
+        guard let endedServer = activeServer, endingServerID != endedServer.id else { return }
+        endingServerID = endedServer.id
+        defer {
+            if endingServerID == endedServer.id {
+                endingServerID = nil
+            }
+        }
+        workspaceGeneration &+= 1
         workspaceBootstrapTask?.cancel()
         workspaceBootstrapTask = nil
         await container.abortAndPurgeVoiceCapture(for: endedServer.id, reason: "logout")
+        try? await container.spotlightIndexer.purgeServer(serverID: endedServer.id)
+        await container.liveActivityController.endAllActivities(forServerID: endedServer.id)
         container.themePreferenceStore.saveCachedBrandSync(nil, for: endedServer.id)
-        try? await container.credentialVault.clearServer(endedServer.id)
+        await container.deleteServerCredentialsCompletely(for: endedServer.id)
         try? await container.offlineCacheStore.clearServerCache(serverID: endedServer.id)
         try? await container.offlineCacheStore.removeServerProfile(serverID: endedServer.id)
         await transitionAfterServerEnded(endedServer, clearInMemorySPKIPins: true, using: container)
@@ -569,12 +662,116 @@ public final class FDBAppShellRouter {
         isSceneActive = isActive
         await container.sseLifecycleController.setForeground(isActive)
         if isActive {
+            foregroundRefreshTrigger &+= 1
             if let server = activeServer {
                 startWorkspaceBackgroundMonitors(for: server, using: container)
                 await replayPendingOutboxAndVoiceUploads(using: container)
             }
         } else {
             stopAuthEventStream()
+            if let server = activeServer {
+                await container.performBackgroundMaintenance(for: server.id)
+            }
+        }
+    }
+
+    // MARK: - Global Cmd+K Command Palette (Sub-Millisecond SQLite FTS5)
+
+    public func openCommandPalette(using container: AppContainer) async {
+        commandPaletteQuery = ""
+        isCommandPalettePresented = true
+        await updateCommandPaletteQuery("", using: container)
+    }
+
+    public func closeCommandPalette() {
+        isCommandPalettePresented = false
+    }
+
+    public func updateCommandPaletteQuery(_ query: String, using container: AppContainer) async {
+        commandPaletteQuery = query
+        guard let server = activeServer else {
+            commandPaletteResults = CommandPaletteEntry.defaultQuickActions
+            return
+        }
+
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            var initial = CommandPaletteEntry.defaultQuickActions
+            let recentConvs = ((try? await container.offlineCacheStore.readConversations(for: server.id)) ?? []).prefix(4)
+            for conv in recentConvs {
+                initial.append(
+                    CommandPaletteEntry(
+                        id: "recent:conv:\(conv.id)",
+                        title: conv.title.isEmpty ? "工作区对话" : conv.title,
+                        subtitle: conv.lastMessagePreview ?? "最近工作区会话",
+                        systemImage: "bubble.left.and.bubble.right",
+                        categoryLabel: "对话",
+                        action: .openConversation(conversationID: conv.id)
+                    )
+                )
+            }
+            let cachedSpaces = ((try? await container.offlineCacheStore.readSpaces(for: server.id)) ?? []).prefix(4)
+            for space in cachedSpaces {
+                initial.append(
+                    CommandPaletteEntry(
+                        id: "recent:space:\(space.slug)",
+                        title: space.name,
+                        subtitle: space.description ?? space.slug,
+                        systemImage: "folder",
+                        categoryLabel: "空间",
+                        action: .openSpace(slug: space.slug)
+                    )
+                )
+            }
+            commandPaletteResults = initial
+            return
+        }
+
+        let ftsHits = await container.searchOfflineWorkspace(
+            serverID: server.id,
+            query: trimmed,
+            limit: 20
+        )
+        var results = ftsHits.map(CommandPaletteEntry.fromOfflineSearchHit)
+        let matchingActions = CommandPaletteEntry.defaultQuickActions.filter {
+            $0.title.localizedCaseInsensitiveContains(trimmed)
+                || $0.subtitle.localizedCaseInsensitiveContains(trimmed)
+        }
+        results.append(contentsOf: matchingActions)
+        commandPaletteResults = results
+    }
+
+    public func executeCommandPaletteAction(
+        _ action: CommandPaletteActionKind,
+        onCreateConversation: (@MainActor () async -> Void)? = nil
+    ) {
+        isCommandPalettePresented = false
+        switch action {
+        case let .openConversation(conversationID):
+            activeChatConversationID = conversationID
+        case let .openSpace(slug):
+            activeChatConversationID = nil
+            deepLinkedSpaceFile = nil
+            deepLinkedSpaceSlug = slug
+            selectedTab = .spaces
+        case let .openApproval(approvalID):
+            activeChatConversationID = nil
+            deepLinkedApprovalID = approvalID
+            if !shouldShowApprovalsTab {
+                pendingApprovalsCount = max(1, pendingApprovalsCount)
+            }
+            selectedTab = .approvals
+        case .startVoiceCapture:
+            pendingVoiceStartRequest = true
+        case .createNewConversation:
+            activeChatConversationID = nil
+            selectedTab = .hub
+            if let onCreateConversation {
+                Task { await onCreateConversation() }
+            }
+        case let .switchTab(tab):
+            activeChatConversationID = nil
+            selectedTab = tab
         }
     }
 
@@ -583,10 +780,13 @@ public final class FDBAppShellRouter {
     public func refreshWorkspaceControlPlane(using container: AppContainer) async {
         guard let server = activeServer else { return }
         let targetServerID = server.id
+        let expectedGeneration = workspaceGeneration
         let endpoint = ServerEndpoint(serverID: server.id, baseURL: server.baseURL)
 
         if let capsResp = try? await container.apiClient.fetchCapabilities(baseURL: server.baseURL, ifNoneMatch: nil),
            let caps = capsResp.value,
+           !Task.isCancelled,
+           workspaceGeneration == expectedGeneration,
            activeServer?.id == targetServerID {
             activeVersionSkew = VersionSkewEvaluator.evaluate(
                 clientVersion: container.clientVersion,
@@ -594,12 +794,28 @@ public final class FDBAppShellRouter {
             )
         }
 
+        guard !Task.isCancelled,
+              workspaceGeneration == expectedGeneration,
+              activeServer?.id == targetServerID else {
+            return
+        }
+
         do {
             let bootResp = try await container.apiClient.fetchShellBootstrap(endpoint: endpoint, ifNoneMatch: nil)
-            guard activeServer?.id == targetServerID, let bootstrap = bootResp.value else { return }
+            guard !Task.isCancelled,
+                  workspaceGeneration == expectedGeneration,
+                  activeServer?.id == targetServerID,
+                  let bootstrap = bootResp.value else {
+                return
+            }
             brandConfig = bootstrap.brand
             container.themePreferenceStore.saveCachedBrandSync(bootstrap.brand, for: server.id)
             try? await container.offlineCacheStore.cacheBrand(bootstrap.brand, etag: bootResp.etag, for: server.id)
+            guard !Task.isCancelled,
+                  workspaceGeneration == expectedGeneration,
+                  activeServer?.id == targetServerID else {
+                return
+            }
             updateOrgMode(bootstrap.me?.org?.mode ?? bootstrap.setup.mode)
             updatePendingApprovalsCount(bootstrap.pendingApprovalsCount)
             mustChangePasswordRequired = (bootstrap.me?.mustChangePassword == true)
@@ -607,9 +823,29 @@ public final class FDBAppShellRouter {
             workspaceMeetingsAvailable = bootstrap.uiManifest.isWorkspaceMeetingsAvailable(
                 additionalCapabilities: bootstrap.capabilities
             )
+            let resolvedBrandName = bootstrap.brand.brandNameZh ?? bootstrap.brand.brandName
+            await syncApprovalsLiveActivity(
+                workspaceName: resolvedBrandName.isEmpty ? server.name : resolvedBrandName,
+                expectedGeneration: expectedGeneration,
+                using: container
+            )
+            guard !Task.isCancelled,
+                  workspaceGeneration == expectedGeneration,
+                  activeServer?.id == targetServerID else {
+                return
+            }
+            await container.indexWorkspaceInSpotlight(
+                server: server,
+                workspaceDisplayName: resolvedBrandName.isEmpty ? server.name : resolvedBrandName
+            )
         } catch {
+            guard !Task.isCancelled,
+                  workspaceGeneration == expectedGeneration,
+                  activeServer?.id == targetServerID else {
+                return
+            }
             let presented = HumanError.present(anyError: error)
-            if presented.recoveryAction == .signInAgain, activeServer?.id == targetServerID {
+            if presented.recoveryAction == .signInAgain {
                 await handleSessionExpired(using: container)
             }
         }
@@ -766,14 +1002,47 @@ public final class FDBAppShellRouter {
     }
 
     public static func resetOnboardingState(_ viewModel: OnboardingViewModel) {
-        viewModel.passwordInput = ""
-        viewModel.pairCodeInput = ""
-        viewModel.isPresentingQRScanner = false
-        viewModel.qrScannerError = nil
-        viewModel.pairConfirmation = nil
-        viewModel.untrustedCertificate = nil
+        viewModel.resetForNewServer()
         viewModel.authenticatedProfile = nil
-        viewModel.error = nil
+    }
+
+    private func syncApprovalsLiveActivity(
+        workspaceName: String? = nil,
+        expectedGeneration: UInt64? = nil,
+        using container: AppContainer
+    ) async {
+        guard let server = activeServer else { return }
+        let targetServerID = server.id
+        let gen = expectedGeneration ?? workspaceGeneration
+        let displayName = workspaceName ?? (brandConfig?.brandNameZh ?? brandConfig?.brandName) ?? server.name
+        if pendingApprovalsCount > 0 {
+            let cachedApprovals = (try? await container.offlineCacheStore.readApprovals(for: server.id)) ?? []
+            guard !Task.isCancelled, workspaceGeneration == gen, activeServer?.id == targetServerID else {
+                return
+            }
+            let highestRisk = cachedApprovals
+                .filter { $0.status == .pending }
+                .map { FDBApprovalRiskSummaryTier.from($0.riskLevel) }
+                .max() ?? .medium
+            await container.liveActivityController.syncApprovalCountdownActivity(
+                serverID: server.id,
+                workspaceName: displayName,
+                state: FDBApprovalCountdownLiveState(
+                    workspaceName: displayName,
+                    pendingCount: pendingApprovalsCount,
+                    highestRiskTier: highestRisk
+                )
+            )
+        } else {
+            guard !Task.isCancelled, workspaceGeneration == gen, activeServer?.id == targetServerID else {
+                return
+            }
+            await container.liveActivityController.syncApprovalCountdownActivity(
+                serverID: server.id,
+                workspaceName: displayName,
+                state: nil
+            )
+        }
     }
 
     // MARK: - Private Control-Plane Monitors & Helpers
@@ -812,11 +1081,23 @@ public final class FDBAppShellRouter {
         lastAuthEventID = nil
         let endpoint = ServerEndpoint(serverID: server.id, baseURL: server.baseURL)
         let targetServerID = server.id
+        let expectedGeneration = workspaceGeneration
 
         authEventsTask = Task { [weak self] in
+            defer {
+                if let self,
+                   self.authEventStreamServerID == targetServerID,
+                   self.workspaceGeneration == expectedGeneration {
+                    self.authEventsTask = nil
+                    self.authEventStreamServerID = nil
+                }
+            }
             var backoffMs: UInt64 = 1_000
             while !Task.isCancelled {
-                guard let self, self.isSceneActive, self.activeServer?.id == targetServerID else {
+                guard let self,
+                      self.isSceneActive,
+                      self.workspaceGeneration == expectedGeneration,
+                      self.activeServer?.id == targetServerID else {
                     break
                 }
                 let resumeID = self.lastAuthEventID
@@ -829,6 +1110,10 @@ public final class FDBAppShellRouter {
                         }
                         backoffMs = 1_000
                         if Self.isSessionRevocationAuthEvent(frame) {
+                            // Detach task handle before handleSessionExpired -> transitionAfterServerEnded
+                            // calls stopAuthEventStream(), preventing self-cancellation mid-teardown.
+                            self.authEventsTask = nil
+                            self.authEventStreamServerID = nil
                             await self.handleSessionExpired(using: container)
                             return
                         }
@@ -837,6 +1122,8 @@ public final class FDBAppShellRouter {
                     if Task.isCancelled { break }
                     let presented = HumanError.present(anyError: error)
                     if presented.recoveryAction == .signInAgain, self.activeServer?.id == targetServerID {
+                        self.authEventsTask = nil
+                        self.authEventStreamServerID = nil
                         await self.handleSessionExpired(using: container)
                         return
                     }
@@ -992,9 +1279,19 @@ public struct FDBAppRootView: View {
                 let container = activeContainer
                 let vm = ensureOnboardingViewModel(using: container)
                 await router.restoreSession(using: container)
+                for queuedRoute in FDBSystemDeepLinkBridge.shared.drainPendingRoutes() {
+                    await router.consumeSystemRoute(queuedRoute, onboardingViewModel: vm)
+                }
                 if let pending = router.activeDeepLink {
                     router.activeDeepLink = nil
                     await router.consumeDeepLink(pending, onboardingViewModel: vm)
+                }
+            }
+            .task {
+                let container = activeContainer
+                for await route in FDBSystemDeepLinkBridge.shared.routesStream() {
+                    let vm = ensureOnboardingViewModel(using: container)
+                    await router.consumeSystemRoute(route, onboardingViewModel: vm)
                 }
             }
             .onChange(of: router.activeDeepLink) { _, nextLink in
@@ -1300,6 +1597,8 @@ private final class WorkspaceTabCoordinator {
 private struct AuthenticatedShellView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     let server: ServerProfile
@@ -1368,9 +1667,56 @@ private struct AuthenticatedShellView: View {
             if coordinator?.serverID != server.id {
                 coordinator = tabs
             }
-            await tabs.voiceController.refresh(for: server.id, using: container)
+            await tabs.voiceController.refresh(
+                for: server.id,
+                workspaceName: server.name,
+                using: container
+            )
+            await container.indexWorkspaceInSpotlight(
+                server: server,
+                workspaceDisplayName: tabs.hubViewModel.workspaceName
+            )
+            if router.pendingVoiceStartRequest {
+                router.pendingVoiceStartRequest = false
+                await tabs.voiceController.startRecording(
+                    server: server,
+                    preferredSpaceSlug: tabs.spacesViewModel.activeSpace?.slug,
+                    using: container
+                )
+            }
             if let fileTarget = router.deepLinkedSpaceFile {
                 await openDeepLinkedFile(fileTarget, spacesViewModel: tabs.spacesViewModel)
+            }
+        }
+        .onChange(of: router.pendingVoiceStartRequest) { _, requested in
+            guard requested else { return }
+            router.pendingVoiceStartRequest = false
+            Task {
+                await tabs.voiceController.startRecording(
+                    server: server,
+                    preferredSpaceSlug: tabs.spacesViewModel.activeSpace?.slug,
+                    using: container
+                )
+            }
+        }
+        .onChange(of: router.activeChatConversationID) { oldConvID, newConvID in
+            if oldConvID != nil && newConvID == nil {
+                Task {
+                    await tabs.hubViewModel.refreshOnForegroundIfNeeded()
+                    await container.indexWorkspaceInSpotlight(
+                        server: server,
+                        workspaceDisplayName: tabs.hubViewModel.workspaceName
+                    )
+                }
+            }
+        }
+        .onChange(of: router.foregroundRefreshTrigger) { _, _ in
+            Task {
+                await tabs.hubViewModel.refreshOnForegroundIfNeeded()
+                await container.indexWorkspaceInSpotlight(
+                    server: server,
+                    workspaceDisplayName: tabs.hubViewModel.workspaceName
+                )
             }
         }
         .onChange(of: router.deepLinkedSpaceFile) { _, nextTarget in
@@ -1388,9 +1734,35 @@ private struct AuthenticatedShellView: View {
             if oldTab == .spaces && newTab != .spaces && tabs.spacesViewModel.pane == .list {
                 router.clearDeepLinkedSpaceSelection()
             }
+            if newTab == .hub && oldTab != .hub {
+                Task {
+                    await tabs.hubViewModel.refreshOnForegroundIfNeeded()
+                }
+            }
+        }
+        .onChange(of: router.commandPaletteQuery) { _, nextQuery in
+            guard router.isCommandPalettePresented else { return }
+            Task {
+                await router.updateCommandPaletteQuery(nextQuery, using: container)
+            }
         }
         .onDisappear {
             tabs.voiceController.stopPolling()
+        }
+        .sheet(isPresented: $router.isCommandPalettePresented) {
+            ShellCommandPaletteSheet(
+                query: $router.commandPaletteQuery,
+                entries: router.commandPaletteResults,
+                onSelect: { entry in
+                    router.executeCommandPaletteAction(entry.action) {
+                        await tabs.hubViewModel.createNewConversation()
+                    }
+                },
+                onClose: {
+                    router.closeCommandPalette()
+                }
+            )
+            .presentationDetents([.medium, .large])
         }
         .sheet(
             item: Binding(
@@ -1478,17 +1850,7 @@ private struct AuthenticatedShellView: View {
             VStack(spacing: 0) {
                 controlPlaneBannersAndVoiceBar(tabs: tabs)
                 keepAliveTabContent(tabs: tabs)
-                ToneTabBar(
-                    items: tabItems,
-                    selectedID: Binding(
-                        get: { router.selectedTab.rawValue },
-                        set: { newID in
-                            if let nextTab = FDBMainTab(rawValue: newID) {
-                                router.selectedTab = nextTab
-                            }
-                        }
-                    )
-                )
+                compactBottomTabBar
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(theme.colors.bg.color(for: colorScheme))
@@ -1546,16 +1908,19 @@ private struct AuthenticatedShellView: View {
                         .clipShape(.rect(cornerRadius: ToneTokens.Radii.md, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .accessibilityIdentifier("tab_\(tab.rawValue)")
+                    .accessibilityIdentifier("fdb.tab.\(tab.rawValue)")
                 }
             }
             .padding(.horizontal, ToneTokens.Spacing.space2)
 
             Spacer()
 
-            voiceQuickTriggerButton(tabs: tabs)
-                .padding(.horizontal, ToneTokens.Spacing.space3)
-                .padding(.bottom, ToneTokens.Spacing.space4)
+            VStack(spacing: ToneTokens.Spacing.space2) {
+                commandPaletteTriggerButton
+                voiceQuickTriggerButton(tabs: tabs, identifier: "voice_capture_sidebar_open_btn")
+            }
+            .padding(.horizontal, ToneTokens.Spacing.space3)
+            .padding(.bottom, ToneTokens.Spacing.space4)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(theme.colors.bgSurface.color(for: colorScheme))
@@ -1564,10 +1929,6 @@ private struct AuthenticatedShellView: View {
     @ViewBuilder
     private func controlPlaneBannersAndVoiceBar(tabs: WorkspaceTabCoordinator) -> some View {
         let voice = tabs.voiceController
-        let showVoiceSection = router.workspaceMeetingsAvailable
-            || voice.isActiveOrHasPendingWork
-            || voice.isPanelExpanded
-            || router.selectedTab == .hub
 
         VStack(spacing: ToneTokens.Spacing.space2) {
             if router.mustChangePasswordRequired {
@@ -1597,83 +1958,103 @@ private struct AuthenticatedShellView: View {
                 .padding(.top, ToneTokens.Spacing.space2)
             }
 
-            if showVoiceSection {
-                if voice.isPanelExpanded || voice.isActiveOrHasPendingWork {
-                    VStack(spacing: ToneTokens.Spacing.space2) {
-                        ToneVoiceCaptureStatusBar(
-                            model: VoiceCaptureToneBridge.statusBarModel(from: voice.snapshot),
-                            onStart: {
-                                Task {
-                                    await voice.startRecording(
-                                        server: server,
-                                        preferredSpaceSlug: tabs.spacesViewModel.activeSpace?.slug,
-                                        using: container
-                                    )
-                                }
-                            },
-                            onStop: {
-                                Task {
-                                    let knownSpaces = tabs.spacesViewModel.spaces.isEmpty
-                                        ? tabs.hubViewModel.spaces
-                                        : tabs.spacesViewModel.spaces
-                                    await voice.stopAndFinalize(
-                                        server: server,
-                                        availableSpaces: knownSpaces,
-                                        using: container
-                                    )
-                                }
-                            },
-                            onResume: {
-                                Task {
-                                    await voice.resumeRecording(server: server, using: container)
-                                }
-                            },
-                            onRetryUploads: {
-                                Task {
-                                    await voice.retryPendingUploads(server: server, using: container)
-                                }
-                            }
-                        )
-
-                        if voice.snapshot.state == .idle && voice.snapshot.pendingUploadCount == 0 {
-                            HStack {
-                                Spacer()
-                                ToneButton(
-                                    "收起录音面板",
-                                    variant: .ghost,
-                                    accessibilityIdentifier: "voice_capture_collapse_btn"
-                                ) {
-                                    voice.isPanelExpanded = false
-                                }
-                            }
-                        }
-                    }
-                    .padding(.horizontal, ToneTokens.Spacing.space4)
-                    .padding(.top, ToneTokens.Spacing.space2)
-                } else if horizontalSizeClass != .regular && router.selectedTab == .hub {
+            if voice.isPanelExpanded || voice.isActiveOrHasPendingWork {
+                VStack(spacing: ToneTokens.Spacing.space2) {
                     HStack {
-                        voiceQuickTriggerButton(tabs: tabs)
-                        if let feedback = voice.statusFeedbackMessage {
-                            Text(feedback)
-                                .toneFont(.xs, weight: .regular)
-                                .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
-                                .lineLimit(1)
-                        }
+                        commandPaletteTriggerButton
                         Spacer()
+                        if voice.snapshot.state == .idle && voice.snapshot.pendingUploadCount == 0 {
+                            ToneButton(
+                                "收起录音面板",
+                                variant: .ghost,
+                                accessibilityIdentifier: "voice_capture_collapse_btn"
+                            ) {
+                                voice.isPanelExpanded = false
+                            }
+                        }
                     }
-                    .padding(.horizontal, ToneTokens.Spacing.space4)
-                    .padding(.top, ToneTokens.Spacing.space2)
+
+                    ToneVoiceCaptureStatusBar(
+                        model: VoiceCaptureToneBridge.statusBarModel(from: voice.snapshot),
+                        onStart: {
+                            Task {
+                                await voice.startRecording(
+                                    server: server,
+                                    preferredSpaceSlug: tabs.spacesViewModel.activeSpace?.slug,
+                                    using: container
+                                )
+                            }
+                        },
+                        onStop: {
+                            Task {
+                                let knownSpaces = tabs.spacesViewModel.spaces.isEmpty
+                                    ? tabs.hubViewModel.spaces
+                                    : tabs.spacesViewModel.spaces
+                                await voice.stopAndFinalize(
+                                    server: server,
+                                    availableSpaces: knownSpaces,
+                                    using: container
+                                )
+                            }
+                        },
+                        onResume: {
+                            Task {
+                                await voice.resumeRecording(server: server, using: container)
+                            }
+                        },
+                        onRetryUploads: {
+                            Task {
+                                await voice.retryPendingUploads(server: server, using: container)
+                            }
+                        }
+                    )
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("fdb.voice.bar")
                 }
+                .padding(.horizontal, ToneTokens.Spacing.space4)
+                .padding(.top, ToneTokens.Spacing.space2)
+            } else {
+                HStack(spacing: ToneTokens.Spacing.space2) {
+                    if horizontalSizeClass != .regular {
+                        commandPaletteTriggerButton
+                    }
+                    voiceQuickTriggerButton(tabs: tabs, identifier: "fdb.voice.bar")
+                    if let feedback = voice.statusFeedbackMessage {
+                        Text(feedback)
+                            .toneFont(.xs, weight: .regular)
+                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, ToneTokens.Spacing.space4)
+                .padding(.top, ToneTokens.Spacing.space2)
             }
         }
     }
 
-    private func voiceQuickTriggerButton(tabs: WorkspaceTabCoordinator) -> some View {
+    private var commandPaletteTriggerButton: some View {
+        ToneButton(
+            "搜索与指令",
+            systemImage: "magnifyingglass",
+            variant: .secondary,
+            accessibilityIdentifier: "fdb.command_palette.trigger"
+        ) {
+            Task {
+                await router.openCommandPalette(using: container)
+            }
+        }
+    }
+
+    private func voiceQuickTriggerButton(
+        tabs: WorkspaceTabCoordinator,
+        identifier: String = "fdb.voice.bar"
+    ) -> some View {
         ToneButton(
             "随手录音",
             systemImage: "mic",
             variant: .secondary,
-            accessibilityIdentifier: "voice_capture_open_panel_btn"
+            accessibilityIdentifier: identifier
         ) {
             tabs.voiceController.statusFeedbackMessage = nil
             tabs.voiceController.isPanelExpanded = true
@@ -1709,10 +2090,93 @@ private struct AuthenticatedShellView: View {
             }
 
             tabLayer(for: .settings) {
-                SettingsRootView(viewModel: tabs.settingsViewModel)
+                VStack(spacing: 0) {
+                    HStack(spacing: ToneTokens.Spacing.space3) {
+                        Text(server.name)
+                            .toneFont(.sm, weight: .semibold)
+                            .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                            .lineLimit(1)
+                        Spacer()
+                        ToneButton(
+                            "退出工作区",
+                            systemImage: "rectangle.portrait.and.arrow.right",
+                            variant: .dangerOutline,
+                            isLoading: tabs.settingsViewModel.isLoggingOut,
+                            accessibilityIdentifier: "fdb.settings.logout"
+                        ) {
+                            Task {
+                                let pending = (try? await container.offlineCacheStore.listPendingOutboxMutations(for: server.id)) ?? []
+                                if pending.isEmpty {
+                                    await tabs.settingsViewModel.logout()
+                                } else {
+                                    await tabs.settingsViewModel.requestLogout()
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, ToneTokens.Spacing.space4)
+                    .padding(.vertical, ToneTokens.Spacing.space2)
+                    .background(theme.colors.bgSurface.color(for: colorScheme))
+
+                    SettingsRootView(viewModel: tabs.settingsViewModel)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var compactBottomTabBar: some View {
+        let visible = router.visibleTabs
+        return VStack(spacing: 0) {
+            Rectangle()
+                .fill(theme.colors.borderColor(subtle: true, for: colorScheme, contrast: colorSchemeContrast))
+                .frame(height: 0.5)
+
+            HStack(spacing: 0) {
+                ForEach(visible, id: \.rawValue) { tab in
+                    let isSelected = router.selectedTab == tab
+                    let badgeCount = tab == .approvals ? router.pendingApprovalsCount : 0
+                    Button {
+                        ToneMotion.withToneAnimation(.snappy, reduceMotion: reduceMotion) {
+                            router.selectedTab = tab
+                        }
+                    } label: {
+                        VStack(spacing: ToneTokens.Spacing.space1) {
+                            ZStack(alignment: .topTrailing) {
+                                Image(systemName: tab.systemImage)
+                                    .font(.system(size: ToneTokens.TouchTargets.iconLg, weight: isSelected ? .semibold : .regular))
+                                    .frame(width: ToneTokens.TouchTargets.iconXl, height: ToneTokens.TouchTargets.iconXl)
+
+                                if badgeCount > 0 {
+                                    Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
+                                        .toneFont(.xs, weight: .semibold, monospacedDigits: true)
+                                        .foregroundStyle(theme.colors.inkOnDanger.color(for: colorScheme))
+                                        .padding(.horizontal, ToneTokens.Spacing.space1)
+                                        .background(theme.colors.dangerSolid.color(for: colorScheme))
+                                        .toneClippedCapsule()
+                                        .offset(x: 10, y: -6)
+                                }
+                            }
+                            Text(tab.title)
+                                .toneFont(.xs, weight: isSelected ? .semibold : .medium)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(
+                            isSelected
+                                ? theme.colors.ink.color(for: colorScheme)
+                                : theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast)
+                        )
+                        .frame(maxWidth: .infinity, minHeight: ToneTokens.TouchTargets.mobileTabBarHeight)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(tab.title)
+                    .accessibilityIdentifier("fdb.tab.\(tab.rawValue)")
+                    .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                }
+            }
+            .background(theme.colors.bgSurface.color(for: colorScheme))
+        }
     }
 
     private func tabLayer<Content: View>(
@@ -1727,22 +2191,12 @@ private struct AuthenticatedShellView: View {
             .accessibilityHidden(!isActive)
     }
 
-    private var tabItems: [ToneTabItem] {
-        router.visibleTabs.map { tab in
-            ToneTabItem(
-                id: tab.rawValue,
-                title: tab.title,
-                systemImage: tab.systemImage,
-                badgeCount: tab == .approvals ? router.pendingApprovalsCount : 0
-            )
-        }
-    }
-
     private func keyboardShortcutsOverlay(tabs: WorkspaceTabCoordinator) -> some View {
         ZStack {
-            Button("搜索空间文档") {
-                router.focusSpacesSearch()
-                tabs.spacesViewModel.pane = .search
+            Button("打开指令面板") {
+                Task {
+                    await router.openCommandPalette(using: container)
+                }
             }
             .keyboardShortcut("k", modifiers: .command)
 
@@ -1754,7 +2208,9 @@ private struct AuthenticatedShellView: View {
             .keyboardShortcut("n", modifiers: .command)
 
             Button("返回") {
-                if router.activeChatConversationID != nil {
+                if router.isCommandPalettePresented {
+                    router.closeCommandPalette()
+                } else if router.activeChatConversationID != nil {
                     router.activeChatConversationID = nil
                 } else if tabs.voiceController.isPanelExpanded && tabs.voiceController.snapshot.state == .idle {
                     tabs.voiceController.isPanelExpanded = false
