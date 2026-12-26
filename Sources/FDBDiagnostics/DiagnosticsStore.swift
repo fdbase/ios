@@ -1,17 +1,26 @@
 import FDBCore
 import Foundation
 
-/// Concurrency-safe `actor` managing diagnostics preferences (`install_id`, toggles,
-/// 24h telemetry throttle) and the atomic pending crash file queue with
+/// Concurrency-safe `actor` managing privacy-by-default opt-in diagnostics preferences
+/// (`install_id`, toggles defaulting to `false` until explicit onboarding consent, 24h telemetry throttle)
+/// and the bounded atomic pending crash ring (`16 files × 256 KB × 30 days`) protected with
 /// `FileProtectionType.completeUntilFirstUserAuthentication`.
 public actor DiagnosticsStore {
     public static let telemetryThrottleIntervalMs: Int64 = 24 * 60 * 60 * 1_000
+    public static let maxPendingCrashReports: Int = 16
+    public static let maxCrashPayloadBytes: Int = 256 * 1_024
+    public static let maxCrashAgeMs: Int64 = 30 * 24 * 60 * 60 * 1_000
+    public static let truncatedPayloadMarker = "\n[TRUNCATED_AT_256KB]"
 
     private let baseDirectory: URL
     private let crashesDirectory: URL
     private let preferencesFileURL: URL
     private let clockEpochMs: @Sendable () -> Int64
     private let uuidGenerator: @Sendable () -> String
+    private let encoder: JSONEncoder
+    private let decoder: JSONDecoder
+    private let isoParser: ISO8601DateFormatter
+    private let isoFractionalParser: ISO8601DateFormatter
 
     private var cachedPreferences: DiagnosticsPreferencesSnapshot?
 
@@ -25,6 +34,19 @@ public actor DiagnosticsStore {
         self.preferencesFileURL = baseDirectory.appendingPathComponent("diagnostics-preferences.json", isDirectory: false)
         self.clockEpochMs = clockEpochMs
         self.uuidGenerator = uuidGenerator
+
+        let jsonEncoder = JSONEncoder()
+        jsonEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        self.encoder = jsonEncoder
+        self.decoder = JSONDecoder()
+
+        let standardISO = ISO8601DateFormatter()
+        standardISO.formatOptions = [.withInternetDateTime]
+        self.isoParser = standardISO
+
+        let fractionalISO = ISO8601DateFormatter()
+        fractionalISO.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        self.isoFractionalParser = fractionalISO
     }
 
     public static func defaultBaseDirectory() -> URL {
@@ -34,22 +56,23 @@ public actor DiagnosticsStore {
         return appSupport.appendingPathComponent("FDBaseDiagnostics", isDirectory: true)
     }
 
-    // MARK: - Preferences
+    // MARK: - Preferences (Privacy-by-Default Opt-In)
 
     public func loadPreferences() -> DiagnosticsPreferencesSnapshot {
         if let cachedPreferences {
             return cachedPreferences
         }
         if let data = try? Data(contentsOf: preferencesFileURL),
-           let decoded = try? JSONDecoder().decode(DiagnosticsPreferencesSnapshot.self, from: data),
+           let decoded = try? decoder.decode(DiagnosticsPreferencesSnapshot.self, from: data),
            !decoded.installID.isEmpty {
             cachedPreferences = decoded
             return decoded
         }
+        // Fail-closed privacy-by-default: zero unconsented crash or telemetry transmissions until explicit opt-in.
         let fresh = DiagnosticsPreferencesSnapshot(
             installID: uuidGenerator(),
-            crashReportingEnabled: true,
-            telemetryEnabled: true,
+            crashReportingEnabled: false,
+            telemetryEnabled: false,
             ingestBaseURL: DiagnosticsPreferencesSnapshot.defaultIngestBaseURL,
             lastTelemetrySentAtEpochMs: nil
         )
@@ -152,30 +175,60 @@ public actor DiagnosticsStore {
         return updated
     }
 
-    // MARK: - Pending Crash Queue (Atomic Write + CompleteUntilFirstUserAuthentication)
+    // MARK: - Pending Crash Ring Queue (16 × 256 KB × 30d + CompleteUntilFirstUserAuthentication)
 
     @discardableResult
     public func savePendingCrash(_ report: PendingCrashReport) throws -> PendingCrashReport {
         try ensureDirectory(crashesDirectory)
+        let redactedPayload = DiagnosticsRedactor.redact(report.redactedPayloadJSON)
+        let cappedPayload = Self.capUTF8Payload(
+            redactedPayload,
+            maxBytes: Self.maxCrashPayloadBytes,
+            marker: Self.truncatedPayloadMarker
+        )
+
         let sanitizedReport = PendingCrashReport(
             id: sanitizeFileComponent(report.id),
             occurredAtISO8601: report.occurredAtISO8601,
             platform: report.platform,
             appVersion: report.appVersion,
-            osVersion: report.osVersion,
+            osVersion: DiagnosticsRedactor.redact(report.osVersion),
             kind: DiagnosticsRedactor.redact(report.kind),
             summary: DiagnosticsRedactor.redact(report.summary),
-            redactedPayloadJSON: DiagnosticsRedactor.redact(report.redactedPayloadJSON)
+            redactedPayloadJSON: cappedPayload
         )
         let targetURL = crashFileURL(for: sanitizedReport.id)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(sanitizedReport)
         try writeProtectedAtomically(data: data, to: targetURL)
+        _ = pruneAndLoadCrashRing()
         return sanitizedReport
     }
 
     public func listPendingCrashes() -> [PendingCrashReport] {
+        pruneAndLoadCrashRing()
+    }
+
+    public func readPendingCrash(id: String) -> PendingCrashReport? {
+        let url = crashFileURL(for: sanitizeFileComponent(id))
+        guard let data = try? Data(contentsOf: url),
+              let report = try? decoder.decode(PendingCrashReport.self, from: data) else {
+            return nil
+        }
+        if isExpired(report: report) {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        return report
+    }
+
+    public func removePendingCrash(id: String) {
+        let url = crashFileURL(for: sanitizeFileComponent(id))
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    // MARK: - Private Helpers
+
+    private func pruneAndLoadCrashRing() -> [PendingCrashReport] {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
             at: crashesDirectory,
@@ -185,29 +238,64 @@ public actor DiagnosticsStore {
             return []
         }
 
-        let decoder = JSONDecoder()
-        var reports: [PendingCrashReport] = []
+        var validEntries: [(url: URL, report: PendingCrashReport)] = []
         for url in urls where url.lastPathComponent.hasPrefix("pending-") && url.pathExtension == "json" {
-            if let data = try? Data(contentsOf: url),
-               let report = try? decoder.decode(PendingCrashReport.self, from: data) {
-                reports.append(report)
+            guard let data = try? Data(contentsOf: url),
+                  let report = try? decoder.decode(PendingCrashReport.self, from: data) else {
+                try? fm.removeItem(at: url)
+                continue
             }
+            if isExpired(report: report) {
+                try? fm.removeItem(at: url)
+                continue
+            }
+            validEntries.append((url: url, report: report))
         }
-        return reports.sorted { $0.occurredAtISO8601 > $1.occurredAtISO8601 }
+
+        validEntries.sort { lhs, rhs in
+            if lhs.report.occurredAtISO8601 != rhs.report.occurredAtISO8601 {
+                return lhs.report.occurredAtISO8601 > rhs.report.occurredAtISO8601
+            }
+            return lhs.report.id > rhs.report.id
+        }
+
+        if validEntries.count > Self.maxPendingCrashReports {
+            for overflow in validEntries[Self.maxPendingCrashReports...] {
+                try? fm.removeItem(at: overflow.url)
+            }
+            validEntries = Array(validEntries.prefix(Self.maxPendingCrashReports))
+        }
+
+        return validEntries.map(\.report)
     }
 
-    public func readPendingCrash(id: String) -> PendingCrashReport? {
-        let url = crashFileURL(for: sanitizeFileComponent(id))
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(PendingCrashReport.self, from: data)
+    private func isExpired(report: PendingCrashReport) -> Bool {
+        guard let occurredDate = isoFractionalParser.date(from: report.occurredAtISO8601)
+            ?? isoParser.date(from: report.occurredAtISO8601) else {
+            return false
+        }
+        let occurredMs = Int64(occurredDate.timeIntervalSince1970 * 1_000.0)
+        let nowMs = clockEpochMs()
+        guard nowMs > occurredMs else { return false }
+        return (nowMs - occurredMs) > Self.maxCrashAgeMs
     }
 
-    public func removePendingCrash(id: String) {
-        let url = crashFileURL(for: sanitizeFileComponent(id))
-        try? FileManager.default.removeItem(at: url)
+    private static func capUTF8Payload(_ text: String, maxBytes: Int, marker: String) -> String {
+        guard text.utf8.count > maxBytes else { return text }
+        let markerBytes = marker.utf8.count
+        let targetBudget = max(0, maxBytes - markerBytes)
+        var usedBytes = 0
+        var endIdx = text.startIndex
+        for idx in text.indices {
+            let scalarLen = String(text[idx]).utf8.count
+            if usedBytes + scalarLen > targetBudget {
+                break
+            }
+            usedBytes += scalarLen
+            endIdx = text.index(after: idx)
+        }
+        return String(text[..<endIdx]) + marker
     }
-
-    // MARK: - Private Helpers
 
     private func crashFileURL(for sanitizedID: String) -> URL {
         crashesDirectory.appendingPathComponent("pending-\(sanitizedID).json", isDirectory: false)
@@ -224,14 +312,18 @@ public actor DiagnosticsStore {
 
     private func persistPreferences(_ snapshot: DiagnosticsPreferencesSnapshot) {
         try? ensureDirectory(baseDirectory)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(snapshot) else { return }
         try? writeProtectedAtomically(data: data, to: preferencesFileURL)
     }
 
     private func ensureDirectory(_ url: URL) throws {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        #if os(iOS)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: url.path
+        )
+        #endif
     }
 
     private func writeProtectedAtomically(data: Data, to url: URL) throws {

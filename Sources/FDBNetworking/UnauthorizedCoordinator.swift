@@ -1,7 +1,7 @@
 import Foundation
 
 /// Single-flight per-server HTTP 401 gate that coalesces concurrent unauthorized failures
-/// into a single credential refresh / sign-out callback, preventing 401 storms.
+/// into a single credential refresh / token-rotation callback across both REST and SSE clients.
 public actor UnauthorizedCoordinator {
     public typealias Handler = @Sendable (String) async -> Bool
 
@@ -11,16 +11,28 @@ public actor UnauthorizedCoordinator {
         var inFlightTask: Task<Bool, Never>?
     }
 
-    private let handler: Handler
+    private var handler: Handler
     private var states: [String: ServerFlightState] = [:]
 
     public init(handler: @escaping Handler = { _ in false }) {
         self.handler = handler
     }
 
+    /// Updates or attaches a live token-rotation / refresh handler after initialization.
+    public func setHandler(_ newHandler: @escaping Handler) {
+        handler = newHandler
+    }
+
     /// Captures the current 401 generation for `serverID` before issuing a network call.
     public func currentGeneration(for serverID: String) -> UInt64 {
         states[serverID]?.generation ?? 0
+    }
+
+    /// Clears stored flight state for a removed server profile.
+    public func resetServer(_ serverID: String) {
+        if let flight = states.removeValue(forKey: serverID) {
+            flight.inFlightTask?.cancel()
+        }
     }
 
     /// Coordinates recovery for an HTTP 401 observed against `seenGeneration`.

@@ -1,26 +1,153 @@
 import FDBCore
 import FDBSecurity
 import Foundation
+import os
+
+/// Wire response returned by `POST /api/v1/auth/api-tokens/{id}/rotate`.
+public struct RotatedAPITokenResponse: Sendable, Codable, Equatable, Hashable, CustomStringConvertible {
+    public let token: String
+    public let tokenID: String?
+    public let expiresAt: String?
+    public let scopes: [String]
+
+    public init(
+        token: String,
+        tokenID: String? = nil,
+        expiresAt: String? = nil,
+        scopes: [String] = []
+    ) {
+        self.token = token
+        self.tokenID = tokenID
+        self.expiresAt = expiresAt
+        self.scopes = scopes
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case token
+        case apiToken = "api_token"
+        case desktopToken = "desktop_token"
+        case id
+        case tokenID = "token_id"
+        case desktopTokenID = "desktop_token_id"
+        case expiresAt = "expires_at"
+        case desktopTokenExpiresAt = "desktop_token_expires_at"
+        case scopes
+        case desktopTokenScopes = "desktop_token_scopes"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let resolvedToken = try container.decodeIfPresent(String.self, forKey: .token)
+            ?? container.decodeIfPresent(String.self, forKey: .apiToken)
+            ?? container.decodeIfPresent(String.self, forKey: .desktopToken)
+            ?? ""
+        token = resolvedToken
+        tokenID = try container.decodeIfPresent(String.self, forKey: .tokenID)
+            ?? container.decodeIfPresent(String.self, forKey: .desktopTokenID)
+            ?? container.decodeIfPresent(String.self, forKey: .id)
+        expiresAt = try container.decodeIfPresent(String.self, forKey: .expiresAt)
+            ?? container.decodeIfPresent(String.self, forKey: .desktopTokenExpiresAt)
+        scopes = try container.decodeIfPresent([String].self, forKey: .scopes)
+            ?? container.decodeIfPresent([String].self, forKey: .desktopTokenScopes)
+            ?? []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(token, forKey: .token)
+        try container.encodeIfPresent(tokenID, forKey: .tokenID)
+        try container.encodeIfPresent(expiresAt, forKey: .expiresAt)
+        try container.encode(scopes, forKey: .scopes)
+    }
+
+    public var description: String {
+        "RotatedAPITokenResponse(token=[REDACTED], tokenID=\(tokenID ?? "nil"), expiresAt=\(expiresAt ?? "nil"))"
+    }
+}
+
+/// Thread-safe reusable pool of `JSONEncoder` and `JSONDecoder` instances eliminating
+/// per-request heap allocations while avoiding concurrent mutation of Foundation codecs.
+private final class JSONCodecPool: Sendable {
+    // safety-audit: Encoders/decoders are exclusively checked out & returned under OSAllocatedUnfairLock; never shared concurrently across threads.
+    private struct Storage: @unchecked Sendable {
+        var decoders: [JSONDecoder] = []
+        var encoders: [JSONEncoder] = []
+    }
+
+    private static let maxPooled = 8
+    private let storage = OSAllocatedUnfairLock<Storage>(initialState: Storage())
+
+    func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        let decoder: JSONDecoder = storage.withLock { s in
+            s.decoders.popLast() ?? JSONDecoder()
+        }
+        defer {
+            storage.withLock { s in
+                if s.decoders.count < Self.maxPooled {
+                    s.decoders.append(decoder)
+                }
+            }
+        }
+        return try decoder.decode(type, from: data)
+    }
+
+    func encode<T: Encodable>(_ value: T) throws -> Data {
+        let encoder: JSONEncoder = storage.withLock { s in
+            if let reused = s.encoders.popLast() {
+                return reused
+            }
+            let created = JSONEncoder()
+            created.outputFormatting = [.sortedKeys]
+            return created
+        }
+        defer {
+            storage.withLock { s in
+                if s.encoders.count < Self.maxPooled {
+                    s.encoders.append(encoder)
+                }
+            }
+        }
+        return try encoder.encode(value)
+    }
+}
 
 /// Zero-dependency native `URLSession` implementation of ``FDBAPIClientProtocol``
 /// with full live `fdbased` wire-parity:
-/// - Explicit `User-Agent: FDBase-iOS/0.1.0 (iOS; Apple)` on every request.
-/// - Session cookie preference on `/api/v1/auth/sessions*` and `/api/v1/auth/logout`.
+/// - Explicit `User-Agent: FDBase-iOS/<clientVersion> (iOS; Apple)` on every request.
+/// - Session cookie preference on `/api/v1/auth/sessions*`, `/api/v1/auth/api-tokens/*/rotate`, and `/api/v1/auth/logout`.
 /// - `Set-Cookie: fdbase_session=...` capture on login, pair-code redeem, and desktop exchange.
 /// - Header-only `Idempotency-Key` on `POST /api/v1/approvals/{id}/decide`.
 /// - `ETag` / `If-None-Match` (`304 Not Modified`) caching on `/capabilities` & `/shell/bootstrap`.
 /// - Automatic `404`/`405` parallel fallback for `/api/v1/shell/bootstrap`.
-/// - Single-flight 401 gate via ``UnauthorizedCoordinator``.
+/// - `429 Retry-After` + idempotent `GET` transient retry with jittered backoff.
+/// - Single-flight 401 gate & API token rotation via ``UnauthorizedCoordinator``.
 public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
-    public static let defaultUserAgent = "FDBase-iOS/0.1.0 (iOS; Apple)"
+    public typealias SleepClosure = @Sendable (UInt64) async throws -> Void
+
+    public static let defaultClientVersion = "0.1.0"
+    public static let defaultUserAgent = makeUserAgent(clientVersion: defaultClientVersion)
     public static let sessionCookieName = "fdbase_session"
 
+    private static let codecPool = JSONCodecPool()
+    private static let setCookieFallbackRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)\bfdbase_session=([^;\s,]+)"#
+    )
+
     private let session: URLSession
+    private let ownsSession: Bool
     private let credentialVault: any CredentialVaultProtocol
     private let pinningDelegate: SPKIPinningDelegate?
     private let unauthorizedCoordinator: UnauthorizedCoordinator
+    private let maxIdempotentRetries: Int
+    private let retrySleep: SleepClosure
     private let userAgent: String
     private let logger: any SafeLoggerProtocol
+
+    public static func makeUserAgent(clientVersion: String) -> String {
+        let cleaned = clientVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let version = cleaned.isEmpty ? defaultClientVersion : cleaned
+        return "FDBase-iOS/\(version) (iOS; Apple)"
+    }
 
     public init(
         session: URLSession? = nil,
@@ -28,23 +155,44 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         pinningDelegate: SPKIPinningDelegate? = nil,
         unauthorizedCoordinator: UnauthorizedCoordinator = UnauthorizedCoordinator(),
         userAgent: String = URLSessionFDBAPIClient.defaultUserAgent,
+        clientVersion: String? = nil,
+        maxIdempotentRetries: Int = 2,
+        retrySleep: @escaping SleepClosure = { try await Task.sleep(nanoseconds: $0) },
         logger: any SafeLoggerProtocol = SafeLogger()
     ) {
         if let session {
             self.session = session
+            self.ownsSession = false
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.httpShouldSetCookies = false
             config.httpCookieAcceptPolicy = .never
             config.timeoutIntervalForRequest = 30
             config.timeoutIntervalForResource = 60
+            #if os(iOS)
+            config.multipathServiceType = .handover
+            #endif
             self.session = URLSession(configuration: config, delegate: pinningDelegate, delegateQueue: nil)
+            self.ownsSession = true
         }
         self.credentialVault = credentialVault
         self.pinningDelegate = pinningDelegate
         self.unauthorizedCoordinator = unauthorizedCoordinator
-        self.userAgent = userAgent
+        self.maxIdempotentRetries = max(0, min(maxIdempotentRetries, 5))
+        self.retrySleep = retrySleep
+        if let clientVersion, userAgent == URLSessionFDBAPIClient.defaultUserAgent {
+            self.userAgent = Self.makeUserAgent(clientVersion: clientVersion)
+        } else {
+            self.userAgent = userAgent
+        }
         self.logger = logger
+    }
+
+    /// Explicitly releases owned `URLSession` connections when tearing down a client instance.
+    public func invalidate() {
+        if ownsSession {
+            session.invalidateAndCancel()
+        }
     }
 
     // MARK: - Discovery & Shell
@@ -55,7 +203,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             pathSegments: ["api", "v1", "health"],
             method: "GET"
         ) { data, _ in
-            try Self.makeDecoder().decode(ServerHealthResponse.self, from: data)
+            try Self.codecPool.decode(ServerHealthResponse.self, from: data)
         }
     }
 
@@ -78,12 +226,19 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         }
     }
 
-    /// Evaluates version skew against `ServerCapabilities` and throws
-    /// `FDBAppError.versionHardBlocked` when below `hard_block_below`.
+    /// Evaluates version skew AND `api_version` compatibility against `ServerCapabilities`,
+    /// throwing `FDBAppError.versionHardBlocked` when incompatible.
     public func evaluateVersionSkew(
         clientVersion: String,
         capabilities: ServerCapabilities
     ) throws -> VersionSkewState {
+        let apiVer = capabilities.apiVersion.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !apiVer.isEmpty && apiVer != "v1" {
+            let required = Self.nonBlank(capabilities.minMobileVersion)
+                ?? Self.nonBlank(capabilities.hardBlockBelow)
+                ?? capabilities.serverVersion
+            throw FDBAppError.versionHardBlocked(clientVersion: clientVersion, requiredVersion: required)
+        }
         let state = VersionSkewEvaluator.evaluate(
             clientVersion: clientVersion,
             capabilities: capabilities
@@ -123,14 +278,14 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             pathSegments: ["api", "v1", "brand"],
             method: "GET"
         ) { data, _ in
-            try Self.makeDecoder().decode(BrandConfig.self, from: data)
+            try Self.codecPool.decode(BrandConfig.self, from: data)
         }
     }
 
-    // MARK: - Authentication & Sessions
+    // MARK: - Authentication, Token Rotation & Sessions
 
     public func login(endpoint: ServerEndpoint, request: LoginRequest) async throws -> LoginResponse {
-        let bodyData = try Self.makeEncoder().encode(request)
+        let bodyData = try Self.codecPool.encode(request)
         return try await executeUnauthenticated(
             baseURL: endpoint.baseURL,
             pathSegments: ["api", "v1", "auth", "login"],
@@ -138,7 +293,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             bodyData: bodyData,
             includeOriginHeader: true
         ) { data, response in
-            let parsed = try Self.makeDecoder().decode(LoginResponse.self, from: data)
+            let parsed = try Self.codecPool.decode(LoginResponse.self, from: data)
             let cookie = Self.extractSessionCookie(from: response)
             return parsed.withSessionCookie(cookie)
         }
@@ -150,7 +305,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             pathSegments: ["api", "v1", "auth", "me"],
             method: "GET"
         ) { data, _ in
-            try Self.makeDecoder().decode(ShellAuthMe.self, from: data)
+            try Self.codecPool.decode(ShellAuthMe.self, from: data)
         }
     }
 
@@ -166,9 +321,10 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
     }
 
     public func revokeAuthSession(endpoint: ServerEndpoint, sessionID: String) async throws -> Bool {
-        try await executeAuthenticated(
+        let safeSessionID = try Self.validateSinglePathSegment(sessionID, fieldName: "session_id")
+        return try await executeAuthenticated(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "auth", "sessions", sessionID],
+            pathSegments: ["api", "v1", "auth", "sessions", safeSessionID],
             method: "DELETE",
             preferSessionCookie: true
         ) { data, _ in
@@ -176,8 +332,6 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         }
     }
 
-    /// Revokes all sessions other than the current session (`POST /api/v1/auth/sessions/revoke-others`).
-    /// Prefers `Cookie: fdbase_session=...` as required by live `fdbased`.
     public func revokeOtherAuthSessions(endpoint: ServerEndpoint) async throws -> Bool {
         try await executeAuthenticated(
             endpoint: endpoint,
@@ -187,6 +341,75 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             preferSessionCookie: true
         ) { data, _ in
             Self.parseBooleanFlag(from: data, key: "ok", defaultValue: true)
+        }
+    }
+
+    /// Rotates a scoped API / desktop Bearer token via `POST /api/v1/auth/api-tokens/{id}/rotate`
+    /// (falling back to `/api/v1/auth/tokens/{id}/rotate` on older server builds), preferring
+    /// session-cookie authentication so expired Bearer tokens can be rotated seamlessly.
+    public func rotateAPIToken(
+        endpoint: ServerEndpoint,
+        tokenID: String
+    ) async throws -> RotatedAPITokenResponse {
+        let safeTokenID = try Self.validateSinglePathSegment(tokenID, fieldName: "token_id")
+        do {
+            return try await executeTokenRotationRequest(
+                endpoint: endpoint,
+                pathSegments: ["api", "v1", "auth", "api-tokens", safeTokenID, "rotate"]
+            )
+        } catch let appError as FDBAppError {
+            if case let .httpStatus(status, rawBody) = appError, status == 404 {
+                let trimmed = rawBody?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !trimmed.hasPrefix("{") {
+                    return try await executeTokenRotationRequest(
+                        endpoint: endpoint,
+                        pathSegments: ["api", "v1", "auth", "tokens", safeTokenID, "rotate"]
+                    )
+                }
+            }
+            throw appError
+        }
+    }
+
+    /// Attempts single-flight credential recovery for `endpoint` using stored `refreshHint` (token ID)
+    /// and `sessionCookie`, updating `credentialVault` in-place when rotation succeeds.
+    public func refreshCredentials(for endpoint: ServerEndpoint) async -> Bool {
+        guard let existing = try? await credentialVault.readCredentials(for: endpoint.serverID) else {
+            return false
+        }
+        guard let tokenID = Self.nonBlank(existing.refreshHint) else {
+            return false
+        }
+        do {
+            let rotated = try await rotateAPIToken(endpoint: endpoint, tokenID: tokenID)
+            guard let newToken = Self.nonBlank(rotated.token) else {
+                return false
+            }
+            let updated = ServerCredentials(
+                bearerToken: newToken,
+                sessionCookie: existing.sessionCookie,
+                refreshHint: Self.nonBlank(rotated.tokenID) ?? tokenID,
+                sessionID: existing.sessionID,
+                tokenExpiresAt: Self.nonBlank(rotated.expiresAt) ?? existing.tokenExpiresAt,
+                spkiPins: existing.spkiPins
+            )
+            try await credentialVault.saveCredentials(updated, for: endpoint.serverID)
+            return true
+        } catch {
+            logger.log(.warning, category: "FDBNetworking", message: "Token rotation failed for server \(endpoint.serverID)")
+            return false
+        }
+    }
+
+    /// Convenience helper wiring `unauthorizedCoordinator` to automatically rotate API tokens for known endpoints.
+    public func attachTokenRotationHandler(
+        endpointResolver: @escaping @Sendable (String) async -> ServerEndpoint?
+    ) async {
+        await unauthorizedCoordinator.setHandler { [weak self] serverID in
+            guard let self, let endpoint = await endpointResolver(serverID) else {
+                return false
+            }
+            return await self.refreshCredentials(for: endpoint)
         }
     }
 
@@ -203,7 +426,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
     }
 
     public func previewPairCode(baseURL: String, code: String) async throws -> PairCodePreview {
-        let bodyData = try Self.makeEncoder().encode(PairCodePreviewRequest(code: code))
+        let bodyData = try Self.codecPool.encode(PairCodePreviewRequest(code: code))
         return try await executeUnauthenticated(
             baseURL: baseURL,
             pathSegments: ["api", "v1", "auth", "pair-codes", "preview"],
@@ -211,7 +434,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             bodyData: bodyData,
             includeOriginHeader: true
         ) { data, _ in
-            try Self.makeDecoder().decode(PairCodePreview.self, from: data)
+            try Self.codecPool.decode(PairCodePreview.self, from: data)
         }
     }
 
@@ -219,7 +442,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         baseURL: String,
         request: PairCodeRedeemRequest
     ) async throws -> PairCodeRedeemResponse {
-        let bodyData = try Self.makeEncoder().encode(request)
+        let bodyData = try Self.codecPool.encode(request)
         return try await executeUnauthenticated(
             baseURL: baseURL,
             pathSegments: ["api", "v1", "auth", "pair-codes", "redeem"],
@@ -227,7 +450,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             bodyData: bodyData,
             includeOriginHeader: true
         ) { data, response in
-            let result = try Self.makeDecoder().decode(PairCodeRedeemResult.self, from: data)
+            let result = try Self.codecPool.decode(PairCodeRedeemResult.self, from: data)
             let cookie = Self.extractSessionCookie(from: response)
             return PairCodeRedeemResponse(result: result, sessionCookie: cookie)
         }
@@ -247,7 +470,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         baseURL: String,
         request: DesktopExchangeRequest
     ) async throws -> LoginResponse {
-        let bodyData = try Self.makeEncoder().encode(request)
+        let bodyData = try Self.codecPool.encode(request)
         return try await executeUnauthenticated(
             baseURL: baseURL,
             pathSegments: ["api", "v1", "auth", "desktop", "exchange"],
@@ -255,7 +478,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             bodyData: bodyData,
             includeOriginHeader: true
         ) { data, response in
-            let parsed = try Self.makeDecoder().decode(LoginResponse.self, from: data)
+            let parsed = try Self.codecPool.decode(LoginResponse.self, from: data)
             let cookie = Self.extractSessionCookie(from: response)
             return parsed.withSessionCookie(cookie)
         }
@@ -278,13 +501,14 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         spaceSlug: String,
         path: String?
     ) async throws -> [FileTreeNode] {
+        let safeSpaceSlug = try Self.validateSinglePathSegment(spaceSlug, fieldName: "space_slug")
         var query: [URLQueryItem] = []
         if let path, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             query.append(URLQueryItem(name: "path", value: path))
         }
         return try await executeAuthenticated(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "spaces", spaceSlug, "tree"],
+            pathSegments: ["api", "v1", "spaces", safeSpaceSlug, "tree"],
             method: "GET",
             queryItems: query
         ) { data, _ in
@@ -297,9 +521,10 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         spaceSlug: String,
         path: String
     ) async throws -> FileContent {
-        try await executeAuthenticated(
+        let safeSpaceSlug = try Self.validateSinglePathSegment(spaceSlug, fieldName: "space_slug")
+        return try await executeAuthenticated(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "spaces", spaceSlug, "file"],
+            pathSegments: ["api", "v1", "spaces", safeSpaceSlug, "file"],
             method: "GET",
             queryItems: [URLQueryItem(name: "path", value: path)]
         ) { data, response in
@@ -307,7 +532,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             let rawText = String(data: data, encoding: .utf8) ?? ""
             let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
             if contentType.contains("json") || trimmed.hasPrefix("{") {
-                let decoded = try Self.makeDecoder().decode(FileContent.self, from: data)
+                let decoded = try Self.codecPool.decode(FileContent.self, from: data)
                 let resolvedPath = decoded.path.isEmpty ? path : decoded.path
                 let resolvedName = decoded.name ?? resolvedPath.split(separator: "/").last.map(String.init)
                 return FileContent(
@@ -409,8 +634,6 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
 
     // MARK: - Conversations (workspace-hub-chat Plugin Proxy)
 
-    /// Discovers whether the optional `workspace-hub-chat` plugin is installed and active
-    /// on the connected FDBase server via `GET /api/v1/extensions/ui-manifest`.
     public func discoverWorkspaceHubChatAvailable(endpoint: ServerEndpoint) async throws -> Bool {
         let manifest = try await fetchUIManifest(endpoint: endpoint)
         return manifest.isWorkspaceHubChatAvailable()
@@ -454,7 +677,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         endpoint: ServerEndpoint,
         request: CreateConversationRequest
     ) async throws -> ConversationSummary {
-        let bodyData = try Self.makeEncoder().encode(request)
+        let bodyData = try Self.codecPool.encode(request)
         let pathSegments = try Self.resolveExtensionRouteSegments(
             slug: FDBExtensionSlugs.workspaceHubChat,
             path: "conversations"
@@ -465,7 +688,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             method: "POST",
             bodyData: bodyData
         ) { data, _ in
-            try Self.makeDecoder().decode(ConversationSummary.self, from: data)
+            try Self.codecPool.decode(ConversationSummary.self, from: data)
         }
     }
 
@@ -487,7 +710,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             method: "GET",
             queryItems: items
         ) { data, _ in
-            try Self.makeDecoder().decode(ConversationUnreadSummary.self, from: data)
+            try Self.codecPool.decode(ConversationUnreadSummary.self, from: data)
         }
     }
 
@@ -544,7 +767,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         request: SendMessageRequest
     ) async throws -> SendMessageResult {
         let safeID = try Self.validateSinglePathSegment(conversationID, fieldName: "conversation_id")
-        let bodyData = try Self.makeEncoder().encode(request)
+        let bodyData = try Self.codecPool.encode(request)
         let pathSegments = try Self.resolveExtensionRouteSegments(
             slug: FDBExtensionSlugs.workspaceHubChat,
             path: "conversations/\(safeID)/messages"
@@ -558,7 +781,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             if data.isEmpty {
                 return SendMessageResult()
             }
-            let decoded = try Self.makeDecoder().decode(SendMessageResult.self, from: data)
+            let decoded = try Self.codecPool.decode(SendMessageResult.self, from: data)
             if let userMsg = decoded.userMessage, userMsg.conversationID.isEmpty {
                 let patched = ChatMessage(
                     id: userMsg.id,
@@ -589,7 +812,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         request: TriggerAgentRunRequest
     ) async throws -> TriggerAgentRunResult {
         let safeID = try Self.validateSinglePathSegment(conversationID, fieldName: "conversation_id")
-        let bodyData = try Self.makeEncoder().encode(request)
+        let bodyData = try Self.codecPool.encode(request)
         let pathSegments = try Self.resolveExtensionRouteSegments(
             slug: FDBExtensionSlugs.workspaceHubChat,
             path: "conversations/\(safeID)/trigger-run"
@@ -600,7 +823,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             method: "POST",
             bodyData: bodyData
         ) { data, _ in
-            let decoded = try Self.makeDecoder().decode(TriggerAgentRunResult.self, from: data)
+            let decoded = try Self.codecPool.decode(TriggerAgentRunResult.self, from: data)
             if let msg = decoded.message, msg.conversationID.isEmpty {
                 let patched = ChatMessage(
                     id: msg.id,
@@ -626,7 +849,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
 
     public func stopConversation(endpoint: ServerEndpoint, conversationID: String) async throws -> Bool {
         let safeID = try Self.validateSinglePathSegment(conversationID, fieldName: "conversation_id")
-        let bodyData = try Self.makeEncoder().encode(StopConversationBody(reason: "user_canceled"))
+        let bodyData = try Self.codecPool.encode(StopConversationBody(reason: "user_canceled"))
         let pathSegments = try Self.resolveExtensionRouteSegments(
             slug: FDBExtensionSlugs.workspaceHubChat,
             path: "conversations/\(safeID)/stop"
@@ -648,7 +871,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
     ) async throws -> Bool {
         let safeID = try Self.validateSinglePathSegment(conversationID, fieldName: "conversation_id")
         let payload = MarkReadBody(lastReadSeq: lastReadSeq)
-        let bodyData = try Self.makeEncoder().encode(payload)
+        let bodyData = try Self.codecPool.encode(payload)
         let pathSegments = try Self.resolveExtensionRouteSegments(
             slug: FDBExtensionSlugs.workspaceHubChat,
             path: "conversations/\(safeID)/read"
@@ -669,14 +892,14 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         endpoint: ServerEndpoint,
         request: CreateAgentRunRequest
     ) async throws -> StartAgentRunResult {
-        let bodyData = try Self.makeEncoder().encode(request)
+        let bodyData = try Self.codecPool.encode(request)
         return try await executeAuthenticated(
             endpoint: endpoint,
             pathSegments: ["api", "v1", "agent", "runs"],
             method: "POST",
             bodyData: bodyData
         ) { data, _ in
-            try Self.makeDecoder().decode(StartAgentRunResult.self, from: data)
+            try Self.codecPool.decode(StartAgentRunResult.self, from: data)
         }
     }
 
@@ -725,7 +948,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             pathSegments: ["api", "v1", "agent", "runs", safeRunID],
             method: "GET"
         ) { data, _ in
-            try Self.makeDecoder().decode(AgentRunDetail.self, from: data)
+            try Self.codecPool.decode(AgentRunDetail.self, from: data)
         }
     }
 
@@ -736,14 +959,14 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
     ) async throws -> CancelAgentRunResult {
         let safeRunID = try Self.validateSinglePathSegment(runID, fieldName: "run_id")
         let body = CancelAgentRunBody(reason: Self.nonBlank(reason))
-        let bodyData = try Self.makeEncoder().encode(body)
+        let bodyData = try Self.codecPool.encode(body)
         return try await executeAuthenticated(
             endpoint: endpoint,
             pathSegments: ["api", "v1", "agent", "runs", safeRunID, "cancel"],
             method: "POST",
             bodyData: bodyData
         ) { data, _ in
-            try Self.makeDecoder().decode(CancelAgentRunResult.self, from: data)
+            try Self.codecPool.decode(CancelAgentRunResult.self, from: data)
         }
     }
 
@@ -797,17 +1020,18 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             method: "GET",
             queryItems: items
         ) { data, _ in
-            try Self.makeDecoder().decode(ApprovalCountSummary.self, from: data)
+            try Self.codecPool.decode(ApprovalCountSummary.self, from: data)
         }
     }
 
     public func fetchApproval(endpoint: ServerEndpoint, approvalID: String) async throws -> ApprovalItem {
-        try await executeAuthenticated(
+        let safeApprovalID = try Self.validateSinglePathSegment(approvalID, fieldName: "approval_id")
+        return try await executeAuthenticated(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "approvals", approvalID],
+            pathSegments: ["api", "v1", "approvals", safeApprovalID],
             method: "GET"
         ) { data, _ in
-            try Self.makeDecoder().decode(ApprovalItem.self, from: data)
+            try Self.codecPool.decode(ApprovalItem.self, from: data)
         }
     }
 
@@ -815,9 +1039,10 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         endpoint: ServerEndpoint,
         approvalID: String
     ) async throws -> [ApprovalTimelineEntry] {
-        try await executeAuthenticated(
+        let safeApprovalID = try Self.validateSinglePathSegment(approvalID, fieldName: "approval_id")
+        return try await executeAuthenticated(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "approvals", approvalID, "timeline"],
+            pathSegments: ["api", "v1", "approvals", safeApprovalID, "timeline"],
             method: "GET"
         ) { data, _ in
             let decoded = try Self.decodeListEnvelope(
@@ -829,7 +1054,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
                 guard entry.approvalID.isEmpty else { return entry }
                 return ApprovalTimelineEntry(
                     id: entry.id,
-                    approvalID: approvalID,
+                    approvalID: safeApprovalID,
                     actorName: entry.actorName,
                     action: entry.action,
                     humanAction: entry.humanAction,
@@ -846,6 +1071,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         decision: ApprovalDecision,
         idempotencyKey: String
     ) async throws -> DecideApprovalResponse {
+        let safeApprovalID = try Self.validateSinglePathSegment(approvalID, fieldName: "approval_id")
         let trimmedKey = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else {
             throw FDBAppError.problem(
@@ -857,12 +1083,10 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
                 )
             )
         }
-        // ApprovalDecision intentionally omits idempotency_key from JSON body because live fdbased
-        // Huma strict schema rejects unknown body properties; send strictly in HTTP header.
-        let bodyData = try Self.makeEncoder().encode(decision)
+        let bodyData = try Self.codecPool.encode(decision)
         return try await executeAuthenticated(
             endpoint: endpoint,
-            pathSegments: ["api", "v1", "approvals", approvalID, "decide"],
+            pathSegments: ["api", "v1", "approvals", safeApprovalID, "decide"],
             method: "POST",
             bodyData: bodyData,
             extraHeaders: ["Idempotency-Key": trimmedKey]
@@ -870,7 +1094,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             if data.isEmpty {
                 return DecideApprovalResponse()
             }
-            let decoded = try Self.makeDecoder().decode(DecideApprovalResponse.self, from: data)
+            let decoded = try Self.codecPool.decode(DecideApprovalResponse.self, from: data)
             return DecideApprovalResponse(
                 id: decoded.id ?? decoded.approval?.id,
                 status: decoded.status ?? decoded.approval?.status,
@@ -899,7 +1123,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             method: "GET",
             queryItems: items
         ) { data, _ in
-            try Self.makeDecoder().decode(DashboardOverview.self, from: data)
+            try Self.codecPool.decode(DashboardOverview.self, from: data)
         }
     }
 
@@ -909,11 +1133,11 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             pathSegments: ["api", "v1", "extensions", "ui-manifest"],
             method: "GET"
         ) { data, _ in
-            try Self.makeDecoder().decode(UIManifest.self, from: data)
+            try Self.codecPool.decode(UIManifest.self, from: data)
         }
     }
 
-    // MARK: - Dynamic Plugin Tone IR & Ontology Actions
+    // MARK: - Dynamic Plugin Tone IR & Ontology Actions (PR #11 Preserved)
 
     public func fetchToneIRDocument(
         endpoint: ServerEndpoint,
@@ -962,7 +1186,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         let safeSpace = try Self.validateSinglePathSegment(spaceSlug, fieldName: "space_slug")
         let safeNamespace = try Self.validateSinglePathSegment(namespace, fieldName: "namespace")
         let safeActionType = try Self.validateSinglePathSegment(actionType, fieldName: "action_type")
-        let bodyData = try Self.makeEncoder().encode(request)
+        let bodyData = try Self.codecPool.encode(request)
 
         return try await executeAuthenticated(
             endpoint: endpoint,
@@ -980,7 +1204,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
                     requiresApproval: pending
                 )
             }
-            let decoded = try Self.makeDecoder().decode(OntologyActionExecuteResponse.self, from: data)
+            let decoded = try Self.codecPool.decode(OntologyActionExecuteResponse.self, from: data)
             if response.statusCode == 202 && !decoded.isPendingApproval {
                 return OntologyActionExecuteResponse(
                     executionID: decoded.executionID,
@@ -997,9 +1221,9 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         }
     }
 
-    /// Strictly validates a single dynamic URL path segment (such as `conversation_id` or `run_id`),
-    /// blocking empty values, path separators, dot-segments (`..`), query/fragment delimiters,
-    /// control characters, and raw or multi-encoded traversal payloads.
+    /// Strictly validates a single dynamic URL path segment (such as `conversation_id`, `approval_id`,
+    /// `space_slug`, `session_id`, `token_id`, or `run_id`), blocking empty values, path separators,
+    /// dot-segments (`..`), query/fragment delimiters, control characters, and raw or multi-encoded traversal payloads.
     public static func validateSinglePathSegment(
         _ raw: String,
         fieldName: String
@@ -1066,11 +1290,6 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         return trimmed
     }
 
-    /// Resolves and validates a canonical control-plane extension proxy route:
-    /// `/api/v1/ext/routes/<slug>/<subpath>`.
-    ///
-    /// Rejects non-canonical plugin slugs, path traversal (`..`, `%2e%2e`, `%252e%252e`),
-    /// backslashes, control characters, malformed percent-encoding, and inline query/fragment delimiters.
     public static func resolveExtensionRouteSegments(
         slug: String,
         path: String
@@ -1178,9 +1397,6 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         return ["api", "v1", "ext", "routes", trimmedSlug] + subSegments
     }
 
-    /// Invokes a control-plane authenticated extension proxy route (`/api/v1/ext/routes/<slug>/*`),
-    /// forwarding hardware-stored Bearer or Session Cookie auth, `Origin`, `User-Agent`, and optional
-    /// `Idempotency-Key` headers while blocking caller spoofing of auth or `X-Fdbase-*` identity headers.
     public func invokeExtensionRoute(
         endpoint: ServerEndpoint,
         slug: String,
@@ -1280,11 +1496,44 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         )
     }
 
-    // MARK: - Core Execution Engine
+    // MARK: - Core Execution Engine (401 Single-Flight + 429 Retry-After + Idempotent GET Retry)
 
     private enum ConditionalOutcome<T: Sendable & Equatable & Hashable> {
         case success(CachedResponse<T>)
         case httpFailure(Int, FDBAppError)
+    }
+
+    private func executeTokenRotationRequest(
+        endpoint: ServerEndpoint,
+        pathSegments: [String]
+    ) async throws -> RotatedAPITokenResponse {
+        let url = try buildURL(baseURL: endpoint.baseURL, pathSegments: pathSegments, queryItems: [])
+        let request = try await buildRequest(
+            url: url,
+            method: "POST",
+            bodyData: Data("{}".utf8),
+            endpoint: endpoint,
+            includeOriginHeader: true,
+            extraHeaders: [:],
+            preferSessionCookie: true
+        )
+        let (data, httpResponse) = try await performDataRequestWithRetry(
+            request,
+            host: url.host,
+            isRetrySafe: false
+        )
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw FDBNetworkErrorMapper.mapHTTPFailure(
+                status: httpResponse.statusCode,
+                contentType: httpResponse.value(forHTTPHeaderField: "Content-Type"),
+                bodyData: data
+            )
+        }
+        let parsed = try Self.codecPool.decode(RotatedAPITokenResponse.self, from: data)
+        guard Self.nonBlank(parsed.token) != nil else {
+            throw FDBAppError.decodingFailed(detail: "rotated_api_token_missing")
+        }
+        return parsed
     }
 
     private func executeConditional<T: Decodable & Sendable & Equatable & Hashable>(
@@ -1300,7 +1549,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             extraHeaders["If-None-Match"] = etag
         }
 
-        var attempt = 0
+        var authAttempt = 0
         while true {
             let generation: UInt64
             if let endpoint {
@@ -1319,7 +1568,11 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
                 preferSessionCookie: false
             )
 
-            let (data, httpResponse) = try await performDataRequest(request, host: url.host)
+            let (data, httpResponse) = try await performDataRequestWithRetry(
+                request,
+                host: url.host,
+                isRetrySafe: true
+            )
             let status = httpResponse.statusCode
             let responseETag = httpResponse.value(forHTTPHeaderField: "ETag")
 
@@ -1333,20 +1586,20 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
                 )
             }
 
-            if status == 401, let endpoint, attempt == 0 {
+            if status == 401, let endpoint, authAttempt == 0 {
                 let recovered = await unauthorizedCoordinator.handleUnauthorized(
                     serverID: endpoint.serverID,
                     seenGeneration: generation
                 )
                 if recovered {
-                    attempt += 1
+                    authAttempt += 1
                     continue
                 }
             }
 
             if (200...299).contains(status) {
                 do {
-                    let parsed = try Self.makeDecoder().decode(type, from: data)
+                    let parsed = try Self.codecPool.decode(type, from: data)
                     return .success(CachedResponse(value: parsed, etag: responseETag, notModified: false))
                 } catch {
                     throw FDBNetworkErrorMapper.mapTransportError(error, host: url.host, pinningDelegate: pinningDelegate)
@@ -1382,7 +1635,12 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             extraHeaders: extraHeaders,
             preferSessionCookie: false
         )
-        let (data, httpResponse) = try await performDataRequest(request, host: url.host)
+        let isRetrySafe = Self.isRequestRetrySafe(method: method, extraHeaders: extraHeaders)
+        let (data, httpResponse) = try await performDataRequestWithRetry(
+            request,
+            host: url.host,
+            isRetrySafe: isRetrySafe
+        )
         let status = httpResponse.statusCode
         guard (200...299).contains(status) else {
             throw FDBNetworkErrorMapper.mapHTTPFailure(
@@ -1409,7 +1667,8 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         parser: (Data, HTTPURLResponse) throws -> T
     ) async throws -> T {
         let url = try buildURL(baseURL: endpoint.baseURL, pathSegments: pathSegments, queryItems: queryItems)
-        var attempt = 0
+        let isRetrySafe = Self.isRequestRetrySafe(method: method, extraHeaders: extraHeaders)
+        var authAttempt = 0
 
         while true {
             let generation = await unauthorizedCoordinator.currentGeneration(for: endpoint.serverID)
@@ -1423,16 +1682,20 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
                 preferSessionCookie: preferSessionCookie
             )
 
-            let (data, httpResponse) = try await performDataRequest(request, host: url.host)
+            let (data, httpResponse) = try await performDataRequestWithRetry(
+                request,
+                host: url.host,
+                isRetrySafe: isRetrySafe
+            )
             let status = httpResponse.statusCode
 
-            if status == 401, attempt == 0 {
+            if status == 401, authAttempt == 0 {
                 let recovered = await unauthorizedCoordinator.handleUnauthorized(
                     serverID: endpoint.serverID,
                     seenGeneration: generation
                 )
                 if recovered {
-                    attempt += 1
+                    authAttempt += 1
                     continue
                 }
             }
@@ -1453,23 +1716,86 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         }
     }
 
-    private func performDataRequest(
+    private func performDataRequestWithRetry(
         _ request: URLRequest,
-        host: String?
+        host: String?,
+        isRetrySafe: Bool
     ) async throws -> (Data, HTTPURLResponse) {
-        do {
-            let (data, response) = try await session.data(for: request)
-            guard let httpResponse = response as? HTTPURLResponse else {
-                throw FDBAppError.unexpected(typeName: "NonHTTPURLResponse", detail: nil)
+        var retryIndex = 0
+        while true {
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let httpResponse = response as? HTTPURLResponse else {
+                    throw FDBAppError.unexpected(typeName: "NonHTTPURLResponse", detail: nil)
+                }
+
+                let status = httpResponse.statusCode
+                if retryIndex < maxIdempotentRetries {
+                    if status == 429 && (isRetrySafe || httpResponse.value(forHTTPHeaderField: "Retry-After") != nil) {
+                        let waitNs = FDBNetworkErrorMapper.parseRetryAfterNanoseconds(
+                            httpResponse.value(forHTTPHeaderField: "Retry-After")
+                        ) ?? Self.transientBackoffNanoseconds(attempt: retryIndex)
+                        retryIndex += 1
+                        try await retrySleep(waitNs)
+                        continue
+                    }
+                    if isRetrySafe && (status == 502 || status == 503 || status == 504) {
+                        let waitNs = FDBNetworkErrorMapper.parseRetryAfterNanoseconds(
+                            httpResponse.value(forHTTPHeaderField: "Retry-After")
+                        ) ?? Self.transientBackoffNanoseconds(attempt: retryIndex)
+                        retryIndex += 1
+                        try await retrySleep(waitNs)
+                        continue
+                    }
+                }
+                return (data, httpResponse)
+            } catch {
+                let mapped = FDBNetworkErrorMapper.mapTransportError(
+                    error,
+                    host: host,
+                    pinningDelegate: pinningDelegate
+                )
+                if isRetrySafe,
+                   retryIndex < maxIdempotentRetries,
+                   let urlError = error as? URLError,
+                   Self.isTransientRetryableURLError(urlError, mapped: mapped) {
+                    let waitNs = Self.transientBackoffNanoseconds(attempt: retryIndex)
+                    retryIndex += 1
+                    try await retrySleep(waitNs)
+                    continue
+                }
+                throw mapped
             }
-            return (data, httpResponse)
-        } catch {
-            throw FDBNetworkErrorMapper.mapTransportError(
-                error,
-                host: host,
-                pinningDelegate: pinningDelegate
-            )
         }
+    }
+
+    private static func isRequestRetrySafe(method: String, extraHeaders: [String: String]) -> Bool {
+        let upper = method.uppercased()
+        if upper == "GET" || upper == "HEAD" {
+            return true
+        }
+        return extraHeaders.keys.contains { $0.lowercased() == "idempotency-key" }
+    }
+
+    private static func isTransientRetryableURLError(_ urlError: URLError, mapped: FDBAppError) -> Bool {
+        switch mapped {
+        case .spkiPinMismatch, .tlsError, .cancelled:
+            return false
+        default:
+            break
+        }
+        switch urlError.code {
+        case .networkConnectionLost, .timedOut:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func transientBackoffNanoseconds(attempt: Int) -> UInt64 {
+        let baseMs = UInt64(150) << UInt64(min(max(attempt, 0), 4))
+        let jitteredMs = UInt64(Double(baseMs) * Double.random(in: 0.6...1.0))
+        return max(UInt64(25), jitteredMs) * 1_000_000
     }
 
     private func buildRequest(
@@ -1546,10 +1872,12 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
 
     private static func extractOrigin(from url: URL) -> String? {
         guard let scheme = url.scheme?.lowercased(),
-              let host = url.host?.lowercased(), !host.isEmpty else {
+              let rawHost = url.host, !rawHost.isEmpty else {
             return nil
         }
-        let formattedHost = host.contains(":") ? "[\(host)]" : host
+        let bareHost = PairCodeURIValidator.canonicalHost(rawHost)
+        guard !bareHost.isEmpty else { return nil }
+        let formattedHost = bareHost.contains(":") ? "[\(bareHost)]" : bareHost
         if let port = url.port {
             let isDefault = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
             return isDefault ? "\(scheme)://\(formattedHost)" : "\(scheme)://\(formattedHost):\(port)"
@@ -1569,7 +1897,6 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
     }
 
     static func extractSessionCookie(from response: HTTPURLResponse) -> String? {
-        // 1. Prefer Foundation's RFC 6265 cookie parser (correctly handles commas in Expires dates)
         if let url = response.url {
             var stringHeaders: [String: String] = [:]
             for (k, v) in response.allHeaderFields {
@@ -1584,16 +1911,13 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             }
         }
 
-        // 2. Fallback regex scan on Set-Cookie header in case URL was nil or header non-standard
-        if let rawSetCookie = response.value(forHTTPHeaderField: "Set-Cookie") {
-            let pattern = #"(?i)\bfdbase_session=([^;\s,]+)"#
-            if let regex = try? NSRegularExpression(pattern: pattern),
-               let match = regex.firstMatch(in: rawSetCookie, range: NSRange(rawSetCookie.startIndex..<rawSetCookie.endIndex, in: rawSetCookie)),
-               let valueRange = Range(match.range(at: 1), in: rawSetCookie) {
-                let val = String(rawSetCookie[valueRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !val.isEmpty {
-                    return val
-                }
+        if let rawSetCookie = response.value(forHTTPHeaderField: "Set-Cookie"),
+           let regex = setCookieFallbackRegex,
+           let match = regex.firstMatch(in: rawSetCookie, range: NSRange(rawSetCookie.startIndex..<rawSetCookie.endIndex, in: rawSetCookie)),
+           let valueRange = Range(match.range(at: 1), in: rawSetCookie) {
+            let val = String(rawSetCookie[valueRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !val.isEmpty {
+                return val
             }
         }
         return nil
@@ -1605,11 +1929,10 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
         envelopeKeys: [String]
     ) throws -> [T] {
         guard !data.isEmpty else { return [] }
-        let decoder = makeDecoder()
-        if let direct = try? decoder.decode([T].self, from: data) {
+        if let direct = try? codecPool.decode([T].self, from: data) {
             return direct
         }
-        let wrapper = try decoder.decode(DynamicListEnvelope<T>.self, from: data)
+        let wrapper = try codecPool.decode(DynamicListEnvelope<T>.self, from: data)
         for key in envelopeKeys {
             if let list = wrapper.lists[key] {
                 return list
@@ -1709,7 +2032,7 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
 
     private static func parseAnyBooleanFlag(from data: Data, keys: [String], defaultValue: Bool) -> Bool {
         guard !data.isEmpty,
-              let json = try? makeDecoder().decode([String: AnyJSONValue].self, from: data) else {
+              let json = try? codecPool.decode([String: AnyJSONValue].self, from: data) else {
             return defaultValue
         }
         for key in keys {
@@ -1718,16 +2041,6 @@ public final class URLSessionFDBAPIClient: FDBAPIClientProtocol, Sendable {
             }
         }
         return defaultValue
-    }
-
-    private static func makeDecoder() -> JSONDecoder {
-        JSONDecoder()
-    }
-
-    private static func makeEncoder() -> JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        return encoder
     }
 }
 

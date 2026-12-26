@@ -179,10 +179,17 @@ struct FDBDiagnosticsTests {
         let store = DiagnosticsStore(baseDirectory: tempDir, clockEpochMs: { clock.get() })
 
         let initial = await store.loadPreferences()
-        #expect(initial.crashReportingEnabled == true)
-        #expect(initial.telemetryEnabled == true)
+        // Privacy-by-default: cold install MUST NOT auto-enable crash or telemetry transmissions before explicit consent!
+        #expect(initial.crashReportingEnabled == false)
+        #expect(initial.telemetryEnabled == false)
         #expect(initial.ingestBaseURL == DiagnosticsPreferencesSnapshot.defaultIngestBaseURL)
         #expect(!initial.installID.isEmpty)
+        #expect(await store.shouldSendTelemetryNow() == false)
+
+        // Explicit onboarding consent enables crash reporting & 24h-throttled telemetry
+        let consented = await store.setOnboardingConsent(enabled: true)
+        #expect(consented.crashReportingEnabled == true)
+        #expect(consented.telemetryEnabled == true)
 
         // Concurrent preference reads & crash writes stay race-free
         await withTaskGroup(of: Void.self) { group in
@@ -308,7 +315,10 @@ struct FDBDiagnosticsTests {
         )
         #expect(receipt.ticketCode == "FDB-IOS-9001")
 
-        // 3. POST /v1/telemetry (first call sends, second call within 24h throttles)
+        // 3. POST /v1/telemetry: unconsented fresh store sends NOTHING; after explicit consent first call sends, second call within 24h throttles
+        let unconsentedTelemetry = await client.sendTelemetryIfDue(appVersion: "1.2.0", osVersion: "iOS 18.2")
+        #expect(unconsentedTelemetry == false)
+        _ = await client.setOnboardingConsent(enabled: true)
         let firstTelemetry = await client.sendTelemetryIfDue(appVersion: "1.2.0", osVersion: "iOS 18.2")
         let secondTelemetry = await client.sendTelemetryIfDue(appVersion: "1.2.0", osVersion: "iOS 18.2")
         #expect(firstTelemetry == true)
@@ -332,5 +342,131 @@ struct FDBDiagnosticsTests {
         let telemetryBodyStr = String(data: requests[2].body, encoding: .utf8) ?? ""
         #expect(telemetryBodyStr.contains("\"platform\":\"ios\""))
         #expect(telemetryBodyStr.contains("\"app_version\":\"1.2.0\""))
+    }
+
+    @Test("Crash 环形队列强制 16 文件上限、256 KB UTF-8 安全截断与 30 天过期淘汰")
+    func crashRingEnforcesCountByteCapAnd30DayTTL() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Fixed reference clock: 2026-12-25T12:00:00Z (1798199999000 ~= Dec 2026)
+        let refDate = ISO8601DateFormatter().date(from: "2026-12-25T12:00:00Z") ?? Date()
+        let refMs = Int64(refDate.timeIntervalSince1970 * 1_000.0)
+        let store = DiagnosticsStore(baseDirectory: tempDir, clockEpochMs: { refMs })
+
+        // 1. Expired (>30 days old) crash report is automatically pruned
+        _ = try await store.savePendingCrash(
+            PendingCrashReport(
+                id: "expired_old",
+                occurredAtISO8601: "2026-10-01T00:00:00Z",
+                platform: "ios",
+                appVersion: "1.0.0",
+                osVersion: "iOS 18.0",
+                kind: "metrickit_crash",
+                summary: "stale",
+                redactedPayloadJSON: "{}"
+            )
+        )
+        #expect(await store.listPendingCrashes().isEmpty)
+
+        // 2. Oversized >256 KB multi-byte UTF-8 CJK payload is truncated safely at <= 256 KB with marker
+        let hugeCJK = "{\"dump\":\"" + String(repeating: "崩溃堆栈帧数据🚀", count: 16_000) + "\"}"
+        #expect(hugeCJK.utf8.count > DiagnosticsStore.maxCrashPayloadBytes)
+        let oversizedSaved = try await store.savePendingCrash(
+            PendingCrashReport(
+                id: "huge_cjk",
+                occurredAtISO8601: "2026-12-25T11:59:00Z",
+                platform: "ios",
+                appVersion: "1.0.0",
+                osVersion: "iOS 18.0",
+                kind: "metrickit_crash",
+                summary: "oversized",
+                redactedPayloadJSON: hugeCJK
+            )
+        )
+        #expect(oversizedSaved.redactedPayloadJSON.utf8.count <= DiagnosticsStore.maxCrashPayloadBytes)
+        #expect(oversizedSaved.redactedPayloadJSON.hasSuffix(DiagnosticsStore.truncatedPayloadMarker))
+
+        // 3. Writing 22 recent crash files retains strictly the newest 16 reports
+        for idx in 0..<22 {
+            let minute = String(format: "%02d", idx)
+            _ = try await store.savePendingCrash(
+                PendingCrashReport(
+                    id: "ring_\(minute)",
+                    occurredAtISO8601: "2026-12-25T10:\(minute):00Z",
+                    platform: "ios",
+                    appVersion: "1.0.0",
+                    osVersion: "iOS 18.0",
+                    kind: "caught_error",
+                    summary: "item \(idx)",
+                    redactedPayloadJSON: "{\"idx\":\(idx)}"
+                )
+            )
+        }
+
+        let retained = await store.listPendingCrashes()
+        #expect(retained.count == DiagnosticsStore.maxPendingCrashReports)
+        #expect(retained.first?.id == "huge_cjk")
+        #expect(!retained.contains { $0.id == "ring_00" })
+        #expect(!retained.contains { $0.id == "ring_05" })
+    }
+
+    @Test("DiagnosticsRedactor 阻断未闭合 PEM、Cookie/Basic/PairURI/短 fdb_ 令牌与 iOS 沙盒路径泄露")
+    func redactorClosesUnclosedPEMCookiesPairURIAndSandboxPaths() {
+        let pemBegin = "-----BEGIN " + "EC PRIVATE KEY-----"
+        let unclosedPEM = "crash dump:\n\(pemBegin)\n" + String(repeating: "MIIEowIBAAKCAQEA", count: 2_000)
+        let redactedPEM = DiagnosticsRedactor.redact(unclosedPEM)
+        #expect(redactedPEM == "crash dump:\n[REDACTED_PRIVATE_KEY]")
+        #expect(!redactedPEM.contains("MIIEowIBAAKCAQEA"))
+
+        let containerPath = "/private/var/mobile/Containers/Data/Application/12345678-ABCD-EF01-2345-6789ABCDEF01/Library/Caches/db.sqlite"
+        let composite = """
+        Authorization: Basic dXNlcjpzZWNyZXRwYXNz
+        Cookie: fdbase_session=sess_live_secret_999; theme=dark
+        pair=fdb://pair?origin=https%3A%2F%2Flan.local&code=OTPCODE888&exp=999
+        short=fdb_tok_12345
+        path=\(containerPath)
+        """
+        let actual = DiagnosticsRedactor.redact(composite)
+        #expect(!actual.contains("dXNlcjpzZWNyZXRwYXNz"))
+        #expect(!actual.contains("sess_live_secret_999"))
+        #expect(!actual.contains("OTPCODE888"))
+        #expect(!actual.contains("fdb_tok_12345"))
+        #expect(!actual.contains("12345678-ABCD-EF01-2345-6789ABCDEF01"))
+        #expect(actual.contains("/var/mobile/Containers/Data/Application/[REDACTED]/Library/Caches/db.sqlite"))
+
+        // Second pass on already-redacted payload is idempotent
+        #expect(DiagnosticsRedactor.redact(actual) == actual)
+    }
+
+    @Test("submitFeedback 严格校验服务端回执：200 畸形 JSON 或空 ticket_code 抛出 decodingFailed 而绝不伪造假工单号")
+    func submitFeedbackNeverFabricatesFakeTicketCode() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = DiagnosticsStore(baseDirectory: tempDir)
+        let client = DiagnosticsClient(
+            store: store,
+            session: makeStubSession(),
+            isOnlineProvider: { true },
+            appVersion: "1.2.0",
+            osVersion: "iOS 18.2"
+        )
+
+        // 1. Malformed non-JSON 200 OK body throws decodingFailed
+        StubURLProtocol.state.reset(statusCode: 200, responseData: Data("<html>proxy 200 ok</html>".utf8))
+        await #expect(throws: FDBAppError.decodingFailed(detail: "invalid_feedback_receipt")) {
+            _ = try await client.submitFeedback(
+                FeedbackSubmission(category: .bug, description: "Proxy swallowed response")
+            )
+        }
+
+        // 2. Empty ticket_code in 200 JSON throws decodingFailed
+        StubURLProtocol.state.reset(statusCode: 200, responseData: Data("{\"ticket_code\":\"   \"}".utf8))
+        await #expect(throws: FDBAppError.decodingFailed(detail: "empty_feedback_ticket_code")) {
+            _ = try await client.submitFeedback(
+                FeedbackSubmission(category: .bug, description: "Blank ticket code")
+            )
+        }
     }
 }

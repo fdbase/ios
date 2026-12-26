@@ -1,6 +1,7 @@
 import CryptoKit
 import FDBCore
 import Foundation
+import os
 import Security
 
 #if canImport(AuthenticationServices)
@@ -66,11 +67,13 @@ public enum OIDCAuthenticatorError: Error, Sendable, Equatable, Hashable {
 }
 
 /// Pure RFC 7636 S256 PKCE generator, authorization URL builder, and strict CSRF callback
-/// verifier. Rejects malformed percent-encoding (e.g. `%ZZ`), mismatched state, and expired sessions.
+/// verifier. Rejects malformed percent-encoding (`%ZZ`), mismatched callback scheme/host/path,
+/// mismatched state, and expired sessions.
 public struct OIDCPKCECoordinator: Sendable {
     public static let defaultVerifierEntropyBytes = 64
     public static let defaultStateEntropyBytes = 32
     public static let defaultMaxSessionAgeSeconds: TimeInterval = 600
+    public static let defaultRedirectURI = "fdb://auth/callback"
 
     public init() {}
 
@@ -151,6 +154,7 @@ public struct OIDCPKCECoordinator: Sendable {
     public func verifyCallback(
         expectedSession: OIDCPKCESession,
         callbackURL: String,
+        expectedRedirectURI: String = defaultRedirectURI,
         now: Date = Date(),
         maxSessionAgeSeconds: TimeInterval = defaultMaxSessionAgeSeconds
     ) -> OIDCCallbackVerification {
@@ -159,16 +163,15 @@ public struct OIDCPKCECoordinator: Sendable {
         }
 
         let trimmed = callbackURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let schemeRange = trimmed.range(of: "://") else {
+        guard let expectedTarget = Self.parseCallbackTarget(expectedRedirectURI),
+              let actualTarget = Self.parseCallbackTarget(trimmed),
+              actualTarget.scheme == expectedTarget.scheme,
+              actualTarget.host == expectedTarget.host,
+              actualTarget.path == expectedTarget.path else {
             return .malformedCallback
         }
-        let afterScheme = String(trimmed[schemeRange.upperBound...])
-        let withoutFragment = afterScheme.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? afterScheme
-        let queryParts = withoutFragment.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
-        let rawQuery: String? = queryParts.count > 1 ? String(queryParts[1]) : nil
 
-        guard let params = Self.parseStrictQuery(rawQuery) else {
+        guard let params = Self.parseStrictQuery(actualTarget.rawQuery) else {
             return .malformedCallback
         }
 
@@ -193,6 +196,60 @@ public struct OIDCPKCECoordinator: Sendable {
                 state: returnedState,
                 codeVerifier: expectedSession.codeVerifier
             )
+        )
+    }
+
+    private struct ParsedCallbackTarget {
+        let scheme: String
+        let host: String
+        let path: String
+        let rawQuery: String?
+    }
+
+    private static func parseCallbackTarget(_ rawURL: String) -> ParsedCallbackTarget? {
+        guard !rawURL.isEmpty,
+              !rawURL.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }),
+              let schemeRange = rawURL.range(of: "://") else {
+            return nil
+        }
+        let scheme = rawURL[..<schemeRange.lowerBound].lowercased()
+        guard !scheme.isEmpty else { return nil }
+
+        let afterScheme = String(rawURL[schemeRange.upperBound...])
+        let withoutFragment = afterScheme
+            .split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map(String.init) ?? afterScheme
+        let queryParts = withoutFragment.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let authorityAndPath = String(queryParts[0])
+        if authorityAndPath.contains("@") || authorityAndPath.contains("\\") {
+            return nil
+        }
+
+        let slashIndex = authorityAndPath.firstIndex(of: "/")
+        let rawAuthority = slashIndex.map { String(authorityAndPath[..<$0]) } ?? authorityAndPath
+        let rawPath = slashIndex.map { String(authorityAndPath[$0...]) } ?? ""
+
+        guard let decodedAuthority = FDBDeepLinkParser.safePercentDecode(rawAuthority)?.lowercased(),
+              !decodedAuthority.isEmpty,
+              let decodedPath = FDBDeepLinkParser.safePercentDecode(rawPath) else {
+            return nil
+        }
+
+        var normalizedPath = decodedPath
+        while normalizedPath.count > 1 && normalizedPath.hasSuffix("/") {
+            normalizedPath.removeLast()
+        }
+        if normalizedPath.contains("..") {
+            return nil
+        }
+
+        let rawQuery: String? = queryParts.count > 1 ? String(queryParts[1]) : nil
+        return ParsedCallbackTarget(
+            scheme: scheme,
+            host: decodedAuthority,
+            path: normalizedPath,
+            rawQuery: rawQuery
         )
     }
 
@@ -257,7 +314,7 @@ public struct OIDCPKCECoordinator: Sendable {
 }
 
 /// System browser OIDC PKCE authenticator using Apple's `ASWebAuthenticationSession`
-/// (zero `WKWebView` credential interception).
+/// (zero `WKWebView` credential interception) with single-flight concurrency guard.
 public final class OIDCAuthenticator: OIDCAuthLauncherProtocol, Sendable {
     public typealias WebAuthSessionLauncher = @Sendable (URL, String) async throws -> URL
 
@@ -266,6 +323,7 @@ public final class OIDCAuthenticator: OIDCAuthLauncherProtocol, Sendable {
     private let maxSessionAgeSeconds: TimeInterval
     private let prefersEphemeralSession: Bool
     private let launcher: WebAuthSessionLauncher?
+    private let inFlightLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     public init(
         coordinator: OIDCPKCECoordinator = OIDCPKCECoordinator(),
@@ -281,6 +339,10 @@ public final class OIDCAuthenticator: OIDCAuthLauncherProtocol, Sendable {
         self.launcher = launcher
     }
 
+    public var isAuthenticationInFlight: Bool {
+        inFlightLock.withLock { $0 }
+    }
+
     public func authenticate(
         baseURL: String,
         providerSlug: String,
@@ -291,6 +353,20 @@ public final class OIDCAuthenticator: OIDCAuthLauncherProtocol, Sendable {
               !cleanScheme.contains(":"),
               !cleanScheme.contains("/") else {
             throw OIDCAuthenticatorError.invalidCallbackScheme
+        }
+
+        let acquired = inFlightLock.withLock { active -> Bool in
+            if active {
+                return false
+            }
+            active = true
+            return true
+        }
+        guard acquired else {
+            throw OIDCAuthenticatorError.sessionFailed("oidc_session_already_in_progress")
+        }
+        defer {
+            inFlightLock.withLock { $0 = false }
         }
 
         let session = try coordinator.createSession(providerSlug: providerSlug)
@@ -312,6 +388,7 @@ public final class OIDCAuthenticator: OIDCAuthLauncherProtocol, Sendable {
         let verification = coordinator.verifyCallback(
             expectedSession: session,
             callbackURL: callbackURL.absoluteString,
+            expectedRedirectURI: redirectURI,
             maxSessionAgeSeconds: maxSessionAgeSeconds
         )
 
@@ -407,13 +484,25 @@ private final class ActiveWebAuthSessionHolder {
 
     private func handleCompletion(callbackURL: URL?, error: (any Error)?) {
         if let error {
-            if let authError = error as? ASWebAuthenticationSessionError,
-               authError.code == .canceledLogin {
-                finish(with: .failure(OIDCAuthenticatorError.userCancelled))
+            if let authError = error as? ASWebAuthenticationSessionError {
+                if authError.code == .canceledLogin {
+                    finish(with: .failure(OIDCAuthenticatorError.userCancelled))
+                } else {
+                    finish(
+                        with: .failure(
+                            OIDCAuthenticatorError.sessionFailed(
+                                "ASWebAuthenticationSessionError(code=\(authError.code.rawValue))"
+                            )
+                        )
+                    )
+                }
             } else {
+                let nsError = error as NSError
                 finish(
                     with: .failure(
-                        OIDCAuthenticatorError.sessionFailed(String(describing: type(of: error)))
+                        OIDCAuthenticatorError.sessionFailed(
+                            "\(type(of: error))(domain=\(nsError.domain),code=\(nsError.code))"
+                        )
                     )
                 )
             }
@@ -439,20 +528,41 @@ private final class ActiveWebAuthSessionHolder {
 
 @MainActor
 private final class DefaultPresentationAnchorProvider: NSObject, ASWebAuthenticationPresentationContextProviding {
+    #if canImport(UIKit)
+    private var retainedFallbackWindow: UIWindow?
+    #endif
+
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         #if canImport(UIKit)
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        if let activeWindow = scenes
-            .first(where: { $0.activationState == .foregroundActive })?
-            .windows
-            .first(where: { $0.isKeyWindow }) {
-            return activeWindow
+        // 1. Prefer foregroundActive key window or visible window
+        let activeScenes = scenes.filter { $0.activationState == .foregroundActive }
+        if let keyWin = activeScenes.flatMap(\.windows).first(where: { $0.isKeyWindow && !$0.isHidden }) {
+            return keyWin
         }
-        if let anyWindow = scenes.first?.windows.first {
+        if let visibleActive = activeScenes.flatMap(\.windows).first(where: { !$0.isHidden }) {
+            return visibleActive
+        }
+        // 2. Support iPad Split View / Stage Manager / modal transitions (.foregroundInactive)
+        let inactiveScenes = scenes.filter { $0.activationState == .foregroundInactive }
+        if let inactiveKey = inactiveScenes.flatMap(\.windows).first(where: { $0.isKeyWindow && !$0.isHidden }) {
+            return inactiveKey
+        }
+        if let visibleInactive = inactiveScenes.flatMap(\.windows).first(where: { !$0.isHidden }) {
+            return visibleInactive
+        }
+        // 3. Fallback to any existing window on a connected scene
+        if let anyWindow = scenes.flatMap(\.windows).first {
             return anyWindow
         }
-        if let firstScene = scenes.first {
-            return UIWindow(windowScene: firstScene)
+        // 4. Retain fallback scene-bound UIWindow for the lifetime of the session
+        if let targetScene = activeScenes.first ?? inactiveScenes.first ?? scenes.first {
+            if let existing = retainedFallbackWindow, existing.windowScene === targetScene {
+                return existing
+            }
+            let created = UIWindow(windowScene: targetScene)
+            retainedFallbackWindow = created
+            return created
         }
         return ASPresentationAnchor()
         #elseif canImport(AppKit)

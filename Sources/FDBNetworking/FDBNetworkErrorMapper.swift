@@ -58,10 +58,13 @@ public enum FDBNetworkErrorMapper: Sendable {
             return .cancelled
         }
 
-        // Check whether SPKIPinningDelegate rejected this host's TLS handshake (TOFU or pin mismatch)
-        if let host, !host.isEmpty,
-           let tlsRejection = pinningDelegate?.consumeLastTLSError(forHost: host) {
-            return mapSPKIError(tlsRejection)
+        // Canonicalize IPv6 brackets before querying SPKIPinningDelegate's FIFO error queue
+        if let host {
+            let canonical = PairCodeURIValidator.canonicalHost(host)
+            if !canonical.isEmpty,
+               let tlsRejection = pinningDelegate?.consumeLastTLSError(forHost: canonical) {
+                return mapSPKIError(tlsRejection)
+            }
         }
 
         if let spkiError = error as? SPKIPinningError {
@@ -92,7 +95,7 @@ public enum FDBNetworkErrorMapper: Sendable {
 
         return .unexpected(
             typeName: String(describing: type(of: error)),
-            detail: HumanErrorPresenter.redactDiagnostic(String(describing: error))
+            detail: SafeLogger.redact(String(describing: error))
         )
     }
 
@@ -112,5 +115,46 @@ public enum FDBNetworkErrorMapper: Sendable {
         case .invalidCertificateDER:
             return .tlsError(detail: "invalid_certificate_der")
         }
+    }
+
+    /// Parses an HTTP `Retry-After` response header (delta-seconds or RFC 7231 HTTP-date),
+    /// clamping to `[0, maxSeconds]` so untrusted servers cannot stall clients indefinitely.
+    public static func parseRetryAfterNanoseconds(
+        _ rawHeader: String?,
+        now: Date = Date(),
+        maxSeconds: TimeInterval = 30.0
+    ) -> UInt64? {
+        guard let trimmed = rawHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        if let seconds = Double(trimmed), seconds.isFinite {
+            let clamped = min(max(seconds, 0.0), maxSeconds)
+            return UInt64(clamped * 1_000_000_000.0)
+        }
+        if let parsedDate = parseHTTPDate(trimmed) {
+            let delta = parsedDate.timeIntervalSince(now)
+            let clamped = min(max(delta, 0.0), maxSeconds)
+            return UInt64(clamped * 1_000_000_000.0)
+        }
+        return nil
+    }
+
+    private static func parseHTTPDate(_ value: String) -> Date? {
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy",
+        ]
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        for format in formats {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: value) {
+                return date
+            }
+        }
+        return nil
     }
 }

@@ -1,30 +1,118 @@
 import FDBCore
 import Foundation
+import os
+#if canImport(Network)
+import Network
+#endif
 
-/// Native `URLSession`-backed L2 Wire v1 diagnostics, feedback, and transparent telemetry client
-/// with a hard offline circuit-breaker (`ADR-0009`).
+#if canImport(Network)
+// safety-audit: NWPathMonitor runs on a dedicated serial DispatchQueue; latest online snapshot is protected by OSAllocatedUnfairLock.
+private final class DiagnosticsNetworkReachability: @unchecked Sendable {
+    private let monitor: NWPathMonitor
+    private let queue: DispatchQueue
+    private let online = OSAllocatedUnfairLock<Bool>(initialState: true)
+
+    init() {
+        self.monitor = NWPathMonitor()
+        self.queue = DispatchQueue(label: "com.fdbase.diagnostics.reachability", qos: .utility)
+        let lockRef = self.online
+        monitor.pathUpdateHandler = { path in
+            let satisfied = (path.status == .satisfied)
+            lockRef.withLock { $0 = satisfied }
+        }
+        monitor.start(queue: queue)
+    }
+
+    deinit {
+        stop()
+    }
+
+    var isOnline: Bool {
+        online.withLock { $0 }
+    }
+
+    func stop() {
+        monitor.cancel()
+    }
+}
+#endif
+
+/// Native isolated-`URLSession`-backed L2 Wire v1 diagnostics, feedback, and transparent telemetry client
+/// with a real `NWPathMonitor` offline circuit-breaker and strict server receipt validation (`ADR-0009`).
 public final class DiagnosticsClient: DiagnosticsServiceProtocol, Sendable {
+    // safety-audit: ISO8601DateFormatter is exclusively accessed while holding isoLock.
+    private struct LockedISOFormatter: @unchecked Sendable {
+        let formatter: ISO8601DateFormatter
+    }
+
+    private static let isoFormatter = OSAllocatedUnfairLock<LockedISOFormatter>(
+        initialState: LockedISOFormatter(formatter: ISO8601DateFormatter())
+    )
+
     private let store: DiagnosticsStore
     private let session: URLSession
+    private let ownsSession: Bool
     private let isOnlineProvider: @Sendable () -> Bool
+    #if canImport(Network)
+    private let ownedReachability: DiagnosticsNetworkReachability?
+    #endif
     private let appVersion: String
     private let osVersion: String
     private let clockDate: @Sendable () -> Date
 
     public init(
         store: DiagnosticsStore,
-        session: URLSession = .shared,
-        isOnlineProvider: @escaping @Sendable () -> Bool = { true },
+        session: URLSession? = nil,
+        isOnlineProvider: (@Sendable () -> Bool)? = nil,
         appVersion: String = "0.1.0",
         osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
         clockDate: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.store = store
-        self.session = session
-        self.isOnlineProvider = isOnlineProvider
+        if let session {
+            self.session = session
+            self.ownsSession = false
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.httpShouldSetCookies = false
+            config.httpCookieAcceptPolicy = .never
+            config.httpCookieStorage = nil
+            config.urlCache = nil
+            config.timeoutIntervalForRequest = 8
+            config.timeoutIntervalForResource = 15
+            self.session = URLSession(configuration: config)
+            self.ownsSession = true
+        }
+
+        #if canImport(Network)
+        if let isOnlineProvider {
+            self.ownedReachability = nil
+            self.isOnlineProvider = isOnlineProvider
+        } else if session == nil {
+            let reachability = DiagnosticsNetworkReachability()
+            self.ownedReachability = reachability
+            self.isOnlineProvider = { reachability.isOnline }
+        } else {
+            self.ownedReachability = nil
+            self.isOnlineProvider = { true }
+        }
+        #else
+        self.isOnlineProvider = isOnlineProvider ?? { true }
+        #endif
+
         self.appVersion = appVersion
         self.osVersion = osVersion
         self.clockDate = clockDate
+    }
+
+    /// Explicitly invalidates owned ephemeral `URLSession` and `NWPathMonitor` resources during teardown.
+    public func invalidate() {
+        #if canImport(Network)
+        ownedReachability?.stop()
+        #endif
+        if ownsSession {
+            session.invalidateAndCancel()
+        }
     }
 
     public func loadPreferences() async -> DiagnosticsPreferencesSnapshot {
@@ -129,11 +217,17 @@ public final class DiagnosticsClient: DiagnosticsServiceProtocol, Sendable {
             body: wirePayload
         )
         let data = try await performRequest(request)
-        if let receipt = try? JSONDecoder().decode(FeedbackTicketReceipt.self, from: data),
-           !receipt.ticketCode.isEmpty {
-            return receipt
+        let receipt: FeedbackTicketReceipt
+        do {
+            receipt = try JSONDecoder().decode(FeedbackTicketReceipt.self, from: data)
+        } catch {
+            throw FDBAppError.decodingFailed(detail: "invalid_feedback_receipt")
         }
-        return FeedbackTicketReceipt(ticketCode: "FDB-\(UUID().uuidString.prefix(8).uppercased())")
+        let cleanCode = receipt.ticketCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanCode.isEmpty else {
+            throw FDBAppError.decodingFailed(detail: "empty_feedback_ticket_code")
+        }
+        return FeedbackTicketReceipt(ticketCode: cleanCode, receivedAt: receipt.receivedAt)
     }
 
     public func sendTelemetryIfDue(appVersion: String, osVersion: String) async -> Bool {
@@ -148,13 +242,14 @@ public final class DiagnosticsClient: DiagnosticsServiceProtocol, Sendable {
             return false
         }
 
-        let formatter = ISO8601DateFormatter()
+        let now = clockDate()
+        let sentAt = Self.formatISO8601(now)
         let wirePayload = DiagnosticsWireTelemetryPayload(
             installID: prefs.installID,
             platform: "ios",
             appVersion: appVersion,
             osVersion: DiagnosticsRedactor.redact(osVersion),
-            sentAt: formatter.string(from: clockDate())
+            sentAt: sentAt
         )
 
         guard let request = try? buildWireRequest(
@@ -188,6 +283,7 @@ public final class DiagnosticsClient: DiagnosticsServiceProtocol, Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 8
+        request.httpShouldHandleCookies = false
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("v1", forHTTPHeaderField: "X-FDB-Wire-Version")
@@ -195,6 +291,10 @@ public final class DiagnosticsClient: DiagnosticsServiceProtocol, Sendable {
         encoder.outputFormatting = [.sortedKeys]
         request.httpBody = try encoder.encode(body)
         return request
+    }
+
+    static func formatISO8601(_ date: Date) -> String {
+        isoFormatter.withLock { $0.formatter.string(from: date) }
     }
 
     private func performRequest(_ request: URLRequest) async throws -> Data {
