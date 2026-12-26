@@ -118,6 +118,7 @@ public final class SpacesViewModel {
     private let onSessionExpired: (@MainActor () -> Void)?
     private var dynamicControllers: [String: DynamicToneIRSlotController] = [:]
     private var inlineMediaCache: [String: ToneLoadedMedia] = [:]
+    private var activePreviewPath: String?
 
     public init(
         endpoint: ServerEndpoint,
@@ -137,6 +138,19 @@ public final class SpacesViewModel {
             endpoint: endpoint,
             apiClient: apiClient
         )
+    }
+
+    /// Resolves a human-readable space title instead of exposing raw technical slugs on L0 search cards.
+    public func spaceDisplayName(for slug: String) -> String {
+        let trimmed = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let matched = spaces.first(where: { $0.slug == trimmed }), !matched.name.isEmpty {
+            return matched.name
+        }
+        if let active = activeSpace, active.slug == trimmed, !active.name.isEmpty {
+            return active.name
+        }
+        return trimmed
     }
 
     public func loadSpaces() async {
@@ -225,13 +239,30 @@ public final class SpacesViewModel {
     }
 
     public func openSearchHit(_ hit: SearchHit) async {
-        guard let path = hit.path?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else {
+        if let path = hit.path?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+            let matchedSpace = spaces.first { $0.slug == hit.spaceSlug }
+                ?? SpaceSummary(id: hit.spaceSlug, slug: hit.spaceSlug, name: hit.spaceSlug)
+            activeSpace = matchedSpace
+            await loadFilePreview(spaceSlug: hit.spaceSlug, path: path)
             return
         }
-        let matchedSpace = spaces.first { $0.slug == hit.spaceSlug }
-            ?? SpaceSummary(id: hit.spaceSlug, slug: hit.spaceSlug, name: hit.spaceSlug)
-        activeSpace = matchedSpace
-        await loadFilePreview(spaceSlug: hit.spaceSlug, path: path)
+
+        if let uri = hit.resourceURI?.trimmingCharacters(in: .whitespacesAndNewlines),
+           uri.lowercased().hasPrefix("fdb://"),
+           FDBDeepLinkParser.parse(uri) != nil {
+            onOpenDeepLink?(uri)
+            return
+        }
+
+        if let deepLink = Self.resolveDeepLinkFromRouteHint(hit.routeHint) {
+            onOpenDeepLink?(deepLink)
+            return
+        }
+
+        let trimmedSlug = hit.spaceSlug.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSlug.isEmpty {
+            await openSpaceBySlug(trimmedSlug)
+        }
     }
 
     public func submitSearch() async {
@@ -264,11 +295,37 @@ public final class SpacesViewModel {
         }
     }
 
+    public func retryCurrentPane() async {
+        error = nil
+        switch pane {
+        case .list:
+            await loadSpaces()
+        case .tree:
+            if let space = activeSpace {
+                await loadTree(space: space, path: currentPath, nextStack: pathStack)
+            } else {
+                await loadSpaces()
+            }
+        case .filePreview:
+            let retryPath = previewFile?.path ?? unsupportedPreviewMetadata?.path ?? activePreviewPath
+            if let space = activeSpace, let path = retryPath, !path.isEmpty {
+                await loadFilePreview(spaceSlug: space.slug, path: path)
+            } else if let space = activeSpace {
+                await loadTree(space: space, path: currentPath, nextStack: pathStack)
+            } else {
+                await loadSpaces()
+            }
+        case .search:
+            await submitSearch()
+        }
+    }
+
     @discardableResult
     public func navigateUp() async -> Bool {
         switch pane {
         case .filePreview:
             pane = activeSpace != nil ? .tree : .list
+            activePreviewPath = nil
             previewFile = nil
             previewMedia = nil
             unsupportedPreviewMetadata = nil
@@ -469,6 +526,7 @@ public final class SpacesViewModel {
         sizeBytesHint: Int64 = 0
     ) async {
         pane = .filePreview
+        activePreviewPath = path
         previewFile = nil
         previewMedia = nil
         unsupportedPreviewMetadata = nil
@@ -592,6 +650,41 @@ public final class SpacesViewModel {
             if presented.recoveryAction == .signInAgain {
                 onSessionExpired?()
             }
+        }
+    }
+
+    private static func resolveDeepLinkFromRouteHint(_ routeHint: String?) -> String? {
+        guard let raw = routeHint?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        if raw.lowercased().hasPrefix("fdb://"), FDBDeepLinkParser.parse(raw) != nil {
+            return raw
+        }
+        let withoutQuery = raw.split(separator: "?", maxSplits: 1).first.map(String.init) ?? raw
+        let parts = withoutQuery.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard let head = parts.first?.lowercased() else { return nil }
+        switch head {
+        case "approvals":
+            if parts.count >= 2 {
+                let candidate = "fdb://approvals/\(parts.last ?? "")"
+                return FDBDeepLinkParser.parse(candidate) != nil ? candidate : nil
+            }
+            return "fdb://approvals"
+        case "chat", "conversations":
+            if parts.count >= 2 {
+                let candidate = "fdb://chat/\(parts[1])"
+                return FDBDeepLinkParser.parse(candidate) != nil ? candidate : nil
+            }
+            return "fdb://chat"
+        case "spaces":
+            if parts.count >= 2 {
+                let candidate = "fdb://spaces/\(parts[1])"
+                return FDBDeepLinkParser.parse(candidate) != nil ? candidate : nil
+            }
+            return "fdb://spaces"
+        default:
+            return nil
         }
     }
 

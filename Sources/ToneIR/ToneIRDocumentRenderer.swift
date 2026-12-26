@@ -2,6 +2,81 @@ import FDBCore
 import SwiftUI
 import ToneUI
 
+/// Controls whether Tone IR blocks render standalone elevated `ToneCard` containers (`.card`)
+/// or flat concentric sections (`.flat`) when embedded inside an outer card such as a chat bubble,
+/// strictly preventing Card-in-Card violations (`P0-04` / `TONE-MOBILE-009`).
+public enum ToneIRSurfaceStyle: Sendable, Hashable {
+    case card
+    case flat
+}
+
+public extension EnvironmentValues {
+    @Entry var toneIRSurfaceStyle: ToneIRSurfaceStyle = .card
+    @Entry var toneIRDemotePrimaryActions: Bool = false
+}
+
+public extension View {
+    /// Sets the container surface style for all descendant `ToneIRDocumentView` / `ToneIRBlockView` nodes.
+    func toneIRSurfaceStyle(_ style: ToneIRSurfaceStyle) -> some View {
+        environment(\.toneIRSurfaceStyle, style)
+    }
+
+    /// Demotes embedded Tone IR primary action buttons to `.secondary` when the host screen
+    /// already owns the viewport's single Primary CTA (`P0-05`).
+    func toneIRDemotePrimaryActions(_ demote: Bool = true) -> some View {
+        environment(\.toneIRDemotePrimaryActions, demote)
+    }
+}
+
+/// Adaptive Tone IR block surface respecting `toneIRSurfaceStyle` (zero Card-in-Card).
+struct ToneIRBlockSurface<Content: View>: View {
+    @Environment(\.toneTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.toneIRSurfaceStyle) private var surfaceStyle
+
+    private let elevation: ToneCardElevation
+    private let padding: CGFloat
+    private let radius: CGFloat
+    private let content: Content
+
+    init(
+        elevation: ToneCardElevation = .standard,
+        padding: CGFloat = ToneTokens.Spacing.cardPadding,
+        radius: CGFloat = ToneTokens.Radii.lg,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.elevation = elevation
+        self.padding = padding
+        self.radius = radius
+        self.content = content()
+    }
+
+    var body: some View {
+        switch surfaceStyle {
+        case .card:
+            ToneCard(elevation: elevation, padding: padding, radius: radius) {
+                content
+            }
+        case .flat:
+            let innerRadius = ToneShapes.concentricRadius(
+                outer: ToneTokens.Radii.lg,
+                padding: ToneTokens.Spacing.space2
+            )
+            content
+                .padding(min(padding, ToneTokens.Spacing.space4))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(theme.colors.bgSubtle.color(for: colorScheme))
+                .toneClipped(innerRadius)
+                .toneBorder(
+                    theme.colors.borderColor(subtle: true, for: colorScheme, contrast: colorSchemeContrast),
+                    radius: innerRadius,
+                    lineWidth: 1.0
+                )
+        }
+    }
+}
+
 /// Pure SwiftUI `@ViewBuilder` dispatcher for all 14 canonical L1 Tone IR blocks
 /// (ZERO `AnyView`, ZERO `UUID()` inside `body`, ZERO `WKWebView`).
 public struct ToneIRBlockView: View {
@@ -59,55 +134,95 @@ public struct ToneIRDocumentView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private let document: ToneIRDocument
+    private let prevalidated: ToneIRValidatedDocument?
     private let callbacks: ToneIRCallbacks
     private let validator: any ToneIRValidator
+    private let surfaceStyleOverride: ToneIRSurfaceStyle?
 
     public init(
         document: ToneIRDocument,
         callbacks: ToneIRCallbacks = ToneIRCallbacks(),
-        validator: any ToneIRValidator = DefaultToneIRValidator.shared
+        validator: any ToneIRValidator = DefaultToneIRValidator.shared,
+        surfaceStyle: ToneIRSurfaceStyle? = nil
     ) {
         self.document = document
+        self.prevalidated = nil
         self.callbacks = callbacks
         self.validator = validator
+        self.surfaceStyleOverride = surfaceStyle
+    }
+
+    public init(
+        validatedDocument: ToneIRValidatedDocument,
+        callbacks: ToneIRCallbacks = ToneIRCallbacks(),
+        surfaceStyle: ToneIRSurfaceStyle? = nil
+    ) {
+        self.document = validatedDocument.document
+        self.prevalidated = validatedDocument
+        self.callbacks = callbacks
+        self.validator = DefaultToneIRValidator.shared
+        self.surfaceStyleOverride = surfaceStyle
     }
 
     public var body: some View {
-        switch validator.validate(document) {
-        case .valid:
-            let topLevel = IndexedToneIRBlock.wrap(document.topLevelBlocks, prefix: "doc")
-            VStack(alignment: .leading, spacing: ToneTokens.Spacing.sectionGap) {
-                if document.root == nil,
-                   (document.title?.isEmpty == false) || (document.description?.isEmpty == false) {
-                    VStack(alignment: .leading, spacing: ToneTokens.Spacing.space1_5) {
-                        if let title = document.title, !title.isEmpty {
-                            Text(title)
-                                .toneFont(.xlPlus, weight: .semibold)
-                                .foregroundStyle(theme.colors.ink.color(for: colorScheme))
-                        }
-                        if let description = document.description, !description.isEmpty {
-                            Text(description)
-                                .toneFont(.caption, weight: .regular)
-                                .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+        let validationResult: ToneIRValidationResult = {
+            if let prevalidated {
+                return .valid(blockCount: prevalidated.blockCount, maxDepth: prevalidated.maxDepth)
+            }
+            return validator.validate(document)
+        }()
+
+        Group {
+            switch validationResult {
+            case .valid:
+                let topLevel = IndexedToneIRBlock.wrap(document.topLevelBlocks, prefix: "doc")
+                LazyVStack(alignment: .leading, spacing: ToneTokens.Spacing.sectionGap) {
+                    if document.root == nil,
+                       (document.title?.isEmpty == false) || (document.description?.isEmpty == false) {
+                        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space1_5) {
+                            if let title = document.title, !title.isEmpty {
+                                Text(title)
+                                    .toneFont(.xlPlus, weight: .semibold)
+                                    .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                            }
+                            if let description = document.description, !description.isEmpty {
+                                Text(description)
+                                    .toneFont(.caption, weight: .regular)
+                                    .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            }
                         }
                     }
-                }
 
-                ForEach(topLevel) { item in
-                    ToneIRBlockView(block: item.block, callbacks: callbacks)
+                    ForEach(topLevel) { item in
+                        ToneIRBlockView(block: item.block, callbacks: callbacks)
+                    }
                 }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-        case let .invalid(issues):
-            let diag = issues.map { "\($0.code) @ \($0.path): \($0.message)" }.joined(separator: "\n")
-            ToneErrorView(
-                model: ToneErrorUiModel(
-                    title: "此视图暂时无法展示",
-                    message: "视图内容未通过安全校验，已自动拦截。",
-                    diagnostic: diag
+            case let .invalid(issues):
+                let diag = issues.map { "\($0.code) @ \($0.path): \($0.message)" }.joined(separator: "\n")
+                ToneErrorView(
+                    model: ToneErrorUiModel(
+                        title: "此视图暂时无法展示",
+                        message: "视图内容未通过安全校验，已自动拦截。",
+                        diagnostic: diag
+                    )
                 )
-            )
+            }
+        }
+        .modifier(OptionalToneIRSurfaceStyleModifier(styleOverride: surfaceStyleOverride))
+    }
+}
+
+private struct OptionalToneIRSurfaceStyleModifier: ViewModifier {
+    let styleOverride: ToneIRSurfaceStyle?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let styleOverride {
+            content.toneIRSurfaceStyle(styleOverride)
+        } else {
+            content
         }
     }
 }

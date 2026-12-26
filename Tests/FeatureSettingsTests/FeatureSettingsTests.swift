@@ -77,12 +77,17 @@ private actor MockSettingsVault: CredentialVaultProtocol {
 
 private actor MockSettingsCache: OfflineCacheStoreProtocol {
     var profiles: [ServerProfile] = []
+    var pendingOutbox: [OutboxMutation] = []
     var clearedCaches: [String] = []
     var removedProfiles: [String] = []
 
     func seedProfiles(_ profiles: [ServerProfile]) { self.profiles = profiles }
+    func seedOutbox(_ items: [OutboxMutation]) { self.pendingOutbox = items }
 
-    func clearServerCache(serverID: String) async throws { clearedCaches.append(serverID) }
+    func clearServerCache(serverID: String) async throws {
+        clearedCaches.append(serverID)
+        pendingOutbox.removeAll { $0.serverID == serverID }
+    }
     func upsertServerProfile(_ profile: ServerProfile) async throws {}
     func listServerProfiles() async throws -> [ServerProfile] { profiles }
     func getActiveServerProfile() async throws -> ServerProfile? { profiles.first(where: \.isActive) }
@@ -98,10 +103,20 @@ private actor MockSettingsCache: OfflineCacheStoreProtocol {
     func readApprovals(for serverID: String) async throws -> [ApprovalItem] { [] }
     func cacheBrand(_ brand: BrandConfig, etag: String?, for serverID: String) async throws {}
     func readBrand(for serverID: String) async throws -> BrandConfig? { nil }
-    func enqueueOutboxMutation(_ mutation: OutboxMutation) async throws {}
-    func listPendingOutboxMutations(for serverID: String) async throws -> [OutboxMutation] { [] }
+    func enqueueOutboxMutation(_ mutation: OutboxMutation) async throws {
+        struct InvalidUUIDKeyError: Error {}
+        guard UUID(uuidString: mutation.idempotencyKey) != nil else {
+            throw InvalidUUIDKeyError()
+        }
+        pendingOutbox.append(mutation)
+    }
+    func listPendingOutboxMutations(for serverID: String) async throws -> [OutboxMutation] {
+        pendingOutbox.filter { $0.serverID == serverID }
+    }
     func recordOutboxFailure(idempotencyKey: String, lastError: String?) async throws {}
-    func removeOutboxMutation(idempotencyKey: String) async throws {}
+    func removeOutboxMutation(idempotencyKey: String) async throws {
+        pendingOutbox.removeAll { $0.idempotencyKey == idempotencyKey }
+    }
 }
 
 private actor MockThemeStore: ThemePreferenceStoreProtocol {
@@ -113,7 +128,7 @@ private actor MockThemeStore: ThemePreferenceStoreProtocol {
 
 @Suite("FeatureSettings ViewModel")
 struct FeatureSettingsTests {
-    private let endpoint = ServerEndpoint(serverID: "srv_1", baseURL: "https://team.example.com")
+    private let endpoint = ServerEndpoint(serverID: "srv_1", baseURL: "https://team.example.com:8443")
 
     @MainActor
     @Test("Switches theme mode, loads/revokes sessions, and wipes vault & SQLite cache on logout")
@@ -126,7 +141,7 @@ struct FeatureSettingsTests {
         var loggedOutCalled = false
 
         await cache.seedProfiles([
-            ServerProfile(id: "srv_1", name: "生产工作区", baseURL: "https://team.example.com", serverVersion: "0.4.2", isActive: true),
+            ServerProfile(id: "srv_1", name: "生产工作区", baseURL: "https://team.example.com:8443", serverVersion: "0.4.2", isActive: true),
         ])
         await api.setSessions([
             SessionInfo(id: "sess_current", clientLabel: "iPhone 17", current: true),
@@ -146,6 +161,7 @@ struct FeatureSettingsTests {
         await vm.load()
         #expect(vm.sessions.count == 2)
         #expect(vm.serverVersion == "0.4.2")
+        #expect(vm.activeServerHostDisplay == "team.example.com")
         #expect(vm.diagnosticSummary.contains("server_version=0.4.2"))
 
         // Theme switch persists non-secret ThemeMode
@@ -157,6 +173,7 @@ struct FeatureSettingsTests {
         // Revoke non-current session
         await vm.revokeSession("sess_other")
         #expect(await api.revokedSessionIDs == ["sess_other"])
+        #expect(vm.revokingSessionIDs.isEmpty)
         #expect(vm.sessions.count == 1)
         #expect(vm.sessions[0].id == "sess_current")
 
@@ -166,6 +183,60 @@ struct FeatureSettingsTests {
         #expect(await vault.clearedServers == ["srv_1"])
         #expect(await cache.clearedCaches == ["srv_1"])
         #expect(await cache.removedProfiles == ["srv_1"])
+        #expect(loggedOutCalled == true)
+    }
+
+    @MainActor
+    @Test("Two-step logout confirmation detects unsynced offline drafts, supports cancel, and executes logout only on confirm")
+    func twoStepLogoutConfirmationWithPendingOfflineDrafts() async {
+        let api = MockSettingsAPIClient()
+        let vault = MockSettingsVault()
+        let cache = MockSettingsCache()
+        let themeStore = MockThemeStore()
+        var loggedOutCalled = false
+
+        await cache.seedOutbox([
+            OutboxMutation(
+                idempotencyKey: "00000000-0000-4000-8000-000000000001",
+                serverID: "srv_1",
+                mutationType: .chatMessageDraft,
+                payloadJSON: #"{"conversation_id":"conv_1","content":"待发送草稿"}"#,
+                createdAtEpochMs: 1_000
+            ),
+            OutboxMutation(
+                idempotencyKey: "00000000-0000-4000-8000-000000000002",
+                serverID: "srv_1",
+                mutationType: .noteDraft,
+                payloadJSON: "{}",
+                createdAtEpochMs: 2_000
+            ),
+        ])
+
+        let vm = SettingsViewModel(
+            endpoint: endpoint,
+            apiClient: api,
+            credentialVault: vault,
+            offlineCacheStore: cache,
+            themePreferenceStore: themeStore,
+            onLoggedOut: { loggedOutCalled = true }
+        )
+
+        await vm.requestLogout()
+        #expect(vm.isShowingLogoutConfirmation == true)
+        #expect(vm.pendingOfflineDraftCount == 2)
+        #expect(await api.logoutCallCount == 0)
+        #expect(loggedOutCalled == false)
+
+        vm.cancelLogout()
+        #expect(vm.isShowingLogoutConfirmation == false)
+        #expect(await vault.clearedServers.isEmpty)
+
+        await vm.requestLogout()
+        await vm.confirmLogout()
+        #expect(vm.isShowingLogoutConfirmation == false)
+        #expect(vm.pendingOfflineDraftCount == 0)
+        #expect(await api.logoutCallCount == 1)
+        #expect(await vault.clearedServers == ["srv_1"])
         #expect(loggedOutCalled == true)
     }
 }

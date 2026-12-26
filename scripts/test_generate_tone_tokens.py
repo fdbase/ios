@@ -18,6 +18,10 @@ SPEC.loader.exec_module(GEN)
 
 SAMPLE_TOKENS_CATEGORIZED = {
     "meta": {"systemId": "TN-BRAND-111", "toneVersion": "1.3.0"},
+    "neutralScale": {
+        "0": {"hex": "#ffffff", "srgb": [1.0, 1.0, 1.0, 1.0], "displayP3": [1.0, 1.0, 1.0, 1.0]},
+        "950": {"hex": "#0a0a0b", "srgb": [0.0392, 0.0392, 0.0431, 1.0], "displayP3": [0.0392, 0.0392, 0.0428, 1.0]},
+    },
     "colors": {
         "surfaces": {
             "bg": {
@@ -65,6 +69,8 @@ SAMPLE_TOKENS_CATEGORIZED = {
             "light": {"raw": "rgba(9, 9, 11, 0.14)", "srgb": [0.0353, 0.0353, 0.0431, 0.14]},
             "dark": {"raw": "rgba(255, 255, 255, 0.22)", "srgb": [1.0, 1.0, 1.0, 0.22]},
         },
+        "blurPtDp": 16,
+        "saturatePct": {"light": 145, "dark": 135},
     },
     "spacing": {
         "scalePtDp": {"0.5": 2, "4": 16},
@@ -84,7 +90,17 @@ SAMPLE_TOKENS_CATEGORIZED = {
             "2xl": {"sizeSpPt": 25, "lineHeightSpPt": 30.5, "weight": 600, "trackingEm": -0.018},
         }
     },
+    "elevation": {
+        "levels": {
+            "card": {"lightShadowAlpha": 0.035, "darkShadowAlpha": 0.32, "blurPtDp": 3, "offsetYPtDp": 1},
+            "modal": {"lightShadowAlpha": 0.13, "darkShadowAlpha": 0.64, "blurPtDp": 44, "offsetYPtDp": 20},
+        },
+        "zIndex": {"base": 0, "toast": 70},
+    },
     "motion": {
+        "contract": {"uiMaxMs": 250, "pageTravelPtDp": 14, "zeroIdleNoise": True},
+        "durationsMs": {"instant": 75, "surface": 220},
+        "pressScale": {"button": 0.98, "icon": 0.95, "card": 0.99},
         "springs": {
             "snappy": {
                 "stiffness": 520,
@@ -103,6 +119,10 @@ SAMPLE_TOKENS_CATEGORIZED = {
 SAMPLE_TOKENS_GROUPED = {
     "version": "1.3.0",
     "brand": "TN-BRAND-111",
+    "neutralScale": {
+        "0": {"hex": "#ffffff", "srgb": [1.0, 1.0, 1.0, 1.0], "displayP3": [1.0, 1.0, 1.0, 1.0]},
+        "950": {"hex": "#0a0a0b", "srgb": [0.0392, 0.0392, 0.0431, 1.0], "displayP3": [0.0392, 0.0392, 0.0428, 1.0]},
+    },
     "colors": {
         "light": {
             "bg-canvas": "#F8F7F4",
@@ -138,7 +158,21 @@ class TestGenerateToneTokens(unittest.TestCase):
         self.assertIn("public static let iconMd: CGFloat = 16.0", sw1)
         self.assertIn("public static let size2xl = ToneTypeScaleSpec(", sw1)
         self.assertIn("response: 0.261, dampingFraction: 0.878", sw1)
-        self.assertIn(".spring(duration: response, bounce: bounce)", sw1)
+        self.assertIn(".spring(response: response, dampingFraction: dampingFraction)", sw1)
+        self.assertIn("traits.displayGamut == .P3", sw1)
+        self.assertIn("traits.accessibilityContrast == .high", sw1)
+        self.assertIn("public enum NeutralScale: Sendable", sw1)
+        self.assertIn("public static let n0 = ToneColorValue(", sw1)
+        self.assertIn("public static let n950 = ToneColorValue(", sw1)
+        self.assertIn("public enum Elevation: Sendable", sw1)
+        self.assertIn("public static let card = ToneElevationSpec(", sw1)
+        self.assertIn("public static let toast: Double = 70.0", sw1)
+        self.assertIn("public enum DurationsMs: Sendable", sw1)
+        self.assertIn("public static let instant: Int = 75", sw1)
+        self.assertIn("public enum PressScale: Sendable", sw1)
+        self.assertIn("public static let button: CGFloat = 0.98", sw1)
+        self.assertIn("public enum MediaGlass: Sendable", sw1)
+        self.assertIn("public static let blurRadius: CGFloat = 16.0", sw1)
 
     def test_grouped_light_dark_schema_supported(self) -> None:
         sw = GEN.generate_swift(SAMPLE_TOKENS_GROUPED)
@@ -182,7 +216,11 @@ class TestGenerateToneTokens(unittest.TestCase):
 
     def test_missing_dark_token_raises(self) -> None:
         bad = {
-            "colors": {"light": {"accent": "#1F5EFF"}, "dark": {}},
+            "neutralScale": {
+        "0": {"hex": "#ffffff", "srgb": [1.0, 1.0, 1.0, 1.0], "displayP3": [1.0, 1.0, 1.0, 1.0]},
+        "950": {"hex": "#0a0a0b", "srgb": [0.0392, 0.0392, 0.0431, 1.0], "displayP3": [0.0392, 0.0392, 0.0428, 1.0]},
+    },
+    "colors": {"light": {"accent": "#1F5EFF"}, "dark": {}},
             "spacing": {"md": 16},
             "radii": {"md": 12},
             "typography": {"body": {"size": 14}},

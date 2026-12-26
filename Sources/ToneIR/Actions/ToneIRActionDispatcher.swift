@@ -352,6 +352,29 @@ public struct ToneIRActionDispatcher: Sendable {
     }
 }
 
+/// Shareable document export artifact produced by `ToneIRActionSession` / `ExportDocButton`.
+public struct ToneIRExportPayload: Sendable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let filename: String
+    public let format: String
+    public let paperSize: String
+    public let content: String
+
+    public init(
+        id: String = UUID().uuidString,
+        filename: String,
+        format: String,
+        paperSize: String,
+        content: String
+    ) {
+        self.id = id
+        self.filename = filename
+        self.format = format
+        self.paperSize = paperSize
+        self.content = content
+    }
+}
+
 /// Stateful `@MainActor` session coordinating live `ToneIRCallbacks` execution, in-flight
 /// progress, HITL approval handoffs, and calm result feedback banners.
 @Observable
@@ -359,6 +382,7 @@ public struct ToneIRActionDispatcher: Sendable {
 public final class ToneIRActionSession {
     public var isExecuting: Bool = false
     public var outcome: ToneIRActionOutcome?
+    public var exportedPayload: ToneIRExportPayload?
 
     private let dispatcher: ToneIRActionDispatcher
 
@@ -376,6 +400,7 @@ public final class ToneIRActionSession {
 
     public func clearOutcome() {
         outcome = nil
+        exportedPayload = nil
     }
 
     @discardableResult
@@ -484,6 +509,64 @@ public final class ToneIRActionSession {
         return result
     }
 
+    @discardableResult
+    public func exportDocument(
+        blockID: String,
+        actionURI: String? = nil,
+        format: String,
+        paperSize: String,
+        title: String? = nil,
+        summaryLines: [String] = [],
+        defaultSpaceSlug: String? = nil,
+        expectedExtensionID: String? = nil
+    ) async -> ToneIRActionOutcome? {
+        let normalizedFormat = format.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ext = normalizedFormat.isEmpty ? "md" : normalizedFormat
+        let cleanTitle = (title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? blockID
+        let filename = "\(cleanTitle)_\(paperSize).\(ext)"
+        var lines: [String] = [
+            "# \(cleanTitle)",
+            "格式：\(ext.uppercased())（\(paperSize)）",
+        ]
+        lines.append(contentsOf: summaryLines.filter { !$0.isEmpty })
+
+        if let trimmedURI = actionURI?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedURI.isEmpty {
+            let actionResult = await runAction(
+                actionURI: trimmedURI,
+                params: [
+                    "block_id": blockID,
+                    "format": ext,
+                    "paper_size": paperSize,
+                ],
+                defaultSpaceSlug: defaultSpaceSlug,
+                expectedExtensionID: expectedExtensionID
+            )
+            if case .succeeded = actionResult {
+                exportedPayload = ToneIRExportPayload(
+                    filename: filename,
+                    format: ext,
+                    paperSize: paperSize,
+                    content: lines.joined(separator: "\n")
+                )
+            }
+            return actionResult
+        }
+
+        let payload = ToneIRExportPayload(
+            filename: filename,
+            format: ext,
+            paperSize: paperSize,
+            content: lines.joined(separator: "\n")
+        )
+        exportedPayload = payload
+        let result = ToneIRActionOutcome.succeeded(
+            message: "已生成 \(ext.uppercased())（\(paperSize)）导出内容，可点击分享或保存。"
+        )
+        outcome = result
+        return result
+    }
+
     /// Builds a wired `ToneIRCallbacks` instance that dispatches every interactive block event
     /// through the authenticated host network layer instead of no-op closures.
     public func makeCallbacks(
@@ -551,9 +634,13 @@ public final class ToneIRActionSession {
             onExport: { [weak self] blockID, format, paperSize in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    let message = "已发起 \(format.uppercased())（\(paperSize)）导出请求。"
-                    self.outcome = .succeeded(message: message)
-                    _ = blockID
+                    await self.exportDocument(
+                        blockID: blockID,
+                        format: format,
+                        paperSize: paperSize,
+                        defaultSpaceSlug: defaultSpaceSlug(),
+                        expectedExtensionID: expectedExtensionID
+                    )
                 }
             },
             onFormSubmit: { [weak self] blockID, actionURI, values in
@@ -621,24 +708,27 @@ public struct ToneIRActionFeedbackBanner: View {
 
     private let isExecuting: Bool
     private let outcome: ToneIRActionOutcome?
+    private let exportedPayload: ToneIRExportPayload?
     private let onOpenApproval: ((String?) -> Void)?
     private let onDismiss: (() -> Void)?
 
     public init(
         isExecuting: Bool,
         outcome: ToneIRActionOutcome?,
+        exportedPayload: ToneIRExportPayload? = nil,
         onOpenApproval: ((String?) -> Void)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         self.isExecuting = isExecuting
         self.outcome = outcome
+        self.exportedPayload = exportedPayload
         self.onOpenApproval = onOpenApproval
         self.onDismiss = onDismiss
     }
 
     public var body: some View {
         if isExecuting {
-            ToneCard {
+            ToneIRBlockSurface {
                 HStack(spacing: ToneTokens.Spacing.space3) {
                     ToneSpinner(size: ToneTokens.TouchTargets.iconMd)
                     Text("正在执行操作…")
@@ -648,36 +738,59 @@ public struct ToneIRActionFeedbackBanner: View {
                 }
             }
         } else if let outcome {
-            switch outcome {
-            case let .succeeded(message):
-                ToneInlineBanner(
-                    title: "操作已完成",
-                    message: message,
-                    tone: .success,
-                    actionTitle: onDismiss == nil ? nil : "知道了",
-                    action: onDismiss
-                )
+            VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
+                switch outcome {
+                case let .succeeded(message):
+                    ToneInlineBanner(
+                        title: "操作已完成",
+                        message: message,
+                        tone: .success,
+                        actionTitle: onDismiss == nil ? nil : "知道了",
+                        action: onDismiss
+                    )
 
-            case let .loadedDocument(_, message):
-                ToneInlineBanner(
-                    title: "视图已更新",
-                    message: message,
-                    tone: .success,
-                    actionTitle: onDismiss == nil ? nil : "知道了",
-                    action: onDismiss
-                )
+                case let .loadedDocument(_, message):
+                    ToneInlineBanner(
+                        title: "视图已更新",
+                        message: message,
+                        tone: .success,
+                        actionTitle: onDismiss == nil ? nil : "知道了",
+                        action: onDismiss
+                    )
 
-            case let .pendingApproval(approvalID, message):
-                ToneInlineBanner(
-                    title: "已提交审批确认",
-                    message: message,
-                    tone: .warning,
-                    actionTitle: onOpenApproval == nil ? nil : "查看审批",
-                    action: onOpenApproval.map { handler in { handler(approvalID) } }
-                )
+                case let .pendingApproval(approvalID, message):
+                    ToneInlineBanner(
+                        title: "已提交审批确认",
+                        message: message,
+                        tone: .warning,
+                        actionTitle: onOpenApproval == nil ? nil : "查看审批",
+                        action: onOpenApproval.map { handler in { handler(approvalID) } }
+                    )
 
-            case let .failed(error):
-                ToneHumanErrorView(error: error, onAction: onDismiss)
+                case let .failed(error):
+                    ToneHumanErrorView(error: error, onAction: onDismiss)
+                }
+
+                if let exportedPayload {
+                    ShareLink(
+                        item: exportedPayload.content,
+                        subject: Text(exportedPayload.filename)
+                    ) {
+                        HStack(spacing: ToneTokens.Spacing.space2) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: ToneTokens.TouchTargets.iconMd, weight: .medium))
+                            Text("分享或保存 \(exportedPayload.filename)")
+                                .toneFont(.sm, weight: .medium)
+                        }
+                        .foregroundStyle(theme.colors.inkOnSecondary.color(for: colorScheme))
+                        .padding(.horizontal, ToneTokens.Spacing.space4)
+                        .frame(maxWidth: .infinity, minHeight: ToneTokens.TouchTargets.iosMinPt)
+                        .background(theme.colors.secondary.color(for: colorScheme))
+                        .toneClipped(.md)
+                        .toneBorder(theme.colors.border.color(for: colorScheme), radius: ToneTokens.Radii.md, lineWidth: 1.0)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
     }

@@ -120,6 +120,7 @@ public final class HubViewModel {
     public var error: HumanError?
 
     public var lastOpenedConversationID: String?
+    public private(set) var lastSuccessfulLoadEpochMs: Int64?
     public let toneIRActionSession: ToneIRActionSession
 
     public var isPersonalMode: Bool {
@@ -135,6 +136,8 @@ public final class HubViewModel {
     private let apiClient: any FDBAPIClientProtocol
     private let offlineCacheStore: any OfflineCacheStoreProtocol
     private let fallbackWorkspaceName: String
+    private let foregroundRefreshIntervalMs: Int64
+    private let clockEpochMs: @Sendable () -> Int64
     private let onOpenConversation: (@MainActor (String) -> Void)?
     private let onOpenApprovals: (@MainActor () -> Void)?
     private let onOpenSpace: (@MainActor (String) -> Void)?
@@ -153,6 +156,8 @@ public final class HubViewModel {
         apiClient: any FDBAPIClientProtocol,
         offlineCacheStore: any OfflineCacheStoreProtocol,
         fallbackWorkspaceName: String = "",
+        foregroundRefreshIntervalMs: Int64 = 15_000,
+        clockEpochMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000.0) },
         onOpenConversation: (@MainActor (String) -> Void)? = nil,
         onOpenApprovals: (@MainActor () -> Void)? = nil,
         onOpenSpace: (@MainActor (String) -> Void)? = nil,
@@ -167,6 +172,8 @@ public final class HubViewModel {
         self.apiClient = apiClient
         self.offlineCacheStore = offlineCacheStore
         self.fallbackWorkspaceName = fallbackWorkspaceName
+        self.foregroundRefreshIntervalMs = foregroundRefreshIntervalMs
+        self.clockEpochMs = clockEpochMs
         self.workspaceName = fallbackWorkspaceName
         self.onOpenConversation = onOpenConversation
         self.onOpenApprovals = onOpenApprovals
@@ -240,6 +247,7 @@ public final class HubViewModel {
                    !resolved.extensionApps.contains(where: { $0.id == selected.id }) {
                     selectedExtensionApp = nil
                 }
+                lastSuccessfulLoadEpochMs = clockEpochMs()
                 isLoading = false
                 isOffline = false
                 error = nil
@@ -254,6 +262,7 @@ public final class HubViewModel {
                 )
                 isChatAvailable = resolvedChatAvailable
                 conversations = resolvedConversations
+                lastSuccessfulLoadEpochMs = clockEpochMs()
                 isLoading = false
                 isOffline = false
                 error = nil
@@ -268,6 +277,15 @@ public final class HubViewModel {
                 return
             }
             await loadOfflineFallback(networkError: presented)
+        }
+    }
+
+    /// Throttled foreground / tab-return sync using ETag conditional `fetchShellBootstrap` so
+    /// pending approval badges and unread conversation counts stay fresh without redundant double-loads.
+    public func refreshOnForegroundIfNeeded() async {
+        guard !isLoading, let lastLoad = lastSuccessfulLoadEpochMs else { return }
+        if clockEpochMs() - lastLoad >= foregroundRefreshIntervalMs {
+            await load()
         }
     }
 

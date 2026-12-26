@@ -14,6 +14,7 @@ public enum ToneSemanticTone: String, Sendable, Hashable, CaseIterable {
 public struct ToneChip: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let title: String
     private let systemImage: String?
@@ -57,7 +58,9 @@ public struct ToneChip: View {
             )
             .toneClippedCapsule()
             .toneCapsuleBorder(
-                isSelected ? .clear : theme.colors.border.color(for: colorScheme),
+                isSelected
+                    ? .clear
+                    : theme.colors.borderColor(subtle: false, for: colorScheme, contrast: colorSchemeContrast),
                 lineWidth: isSelected ? 0.0 : 1.0
             )
             .contentShape(ToneShapes.capsule)
@@ -72,6 +75,7 @@ public struct ToneChip: View {
 public struct ToneBadge: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let text: String
     private let tone: ToneSemanticTone
@@ -112,7 +116,7 @@ public struct ToneBadge: View {
     private var borderColor: Color {
         switch tone {
         case .neutral:
-            return theme.colors.border.color(for: colorScheme)
+            return theme.colors.borderColor(subtle: false, for: colorScheme, contrast: colorSchemeContrast)
         case .success:
             return theme.colors.successBorder.color(for: colorScheme)
         case .warning:

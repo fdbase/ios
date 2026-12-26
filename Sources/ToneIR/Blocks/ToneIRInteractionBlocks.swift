@@ -2,11 +2,76 @@ import FDBCore
 import SwiftUI
 import ToneUI
 
-// MARK: - 10. FormBlock (L0 <= 4 fields + ToneL2Disclosure for advanced, >= 16pt inputs)
+// MARK: - 10. FormBlock (L0 <= 4 fields + ToneL2Disclosure for advanced, >= 16pt inputs, numeric & optional date validation)
+
+/// Pure validation & payload builder for `FormBlock` (directly unit-testable).
+public enum ToneFormValidationEngine: Sendable {
+    public static func validateAndBuildPayload(
+        fields: [ToneIRFormField],
+        textValues: [String: String],
+        boolValues: [String: Bool],
+        dateValues: [String: Date],
+        touchedDateFields: Set<String>
+    ) -> (payload: [String: String], errors: [String: String]) {
+        var nextErrors: [String: String] = [:]
+        var payload: [String: String] = [:]
+        let dateFormatter = ISO8601DateFormatter()
+        dateFormatter.formatOptions = [.withFullDate]
+
+        for field in fields {
+            let fieldType = field.type.lowercased()
+            switch fieldType {
+            case "checkbox":
+                let val = boolValues[field.fieldKey] ?? field.defaultValue?.boolValue ?? false
+                payload[field.fieldKey] = val ? "true" : "false"
+
+            case "date":
+                if touchedDateFields.contains(field.fieldKey), let picked = dateValues[field.fieldKey] {
+                    payload[field.fieldKey] = dateFormatter.string(from: picked)
+                } else if let defaultDateStr = field.defaultValue?.stringValue,
+                          !defaultDateStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    payload[field.fieldKey] = defaultDateStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                } else if field.required {
+                    if let fallbackDate = dateValues[field.fieldKey] {
+                        payload[field.fieldKey] = dateFormatter.string(from: fallbackDate)
+                    } else {
+                        nextErrors[field.fieldKey] = "请选择\(field.label)"
+                    }
+                }
+
+            case "number":
+                let val = (textValues[field.fieldKey] ?? field.defaultValue?.displayString ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if val.isEmpty {
+                    if field.required {
+                        nextErrors[field.fieldKey] = "请填写\(field.label)"
+                    }
+                } else if Double(val) == nil {
+                    nextErrors[field.fieldKey] = "请输入有效的数字"
+                } else {
+                    payload[field.fieldKey] = val
+                }
+
+            default:
+                let val = (textValues[field.fieldKey] ?? field.defaultValue?.displayString ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if field.required && val.isEmpty {
+                    nextErrors[field.fieldKey] = "请填写\(field.label)"
+                } else if !val.isEmpty || field.required {
+                    payload[field.fieldKey] = val
+                }
+            }
+        }
+
+        return (payload, nextErrors)
+    }
+}
 
 struct ToneFormBlockView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.toneIRDemotePrimaryActions) private var demotePrimaryActions
 
     let block: ToneIRBlock
     let callbacks: ToneIRCallbacks
@@ -14,6 +79,7 @@ struct ToneFormBlockView: View {
     @State private var textValues: [String: String] = [:]
     @State private var boolValues: [String: Bool] = [:]
     @State private var dateValues: [String: Date] = [:]
+    @State private var touchedDateFields: Set<String> = []
     @State private var fieldErrors: [String: String] = [:]
 
     var body: some View {
@@ -21,7 +87,7 @@ struct ToneFormBlockView: View {
         let primaryFields = Array(fields.prefix(4))
         let advancedFields = fields.count > 4 ? Array(fields.dropFirst(4)) : []
 
-        ToneCard {
+        ToneIRBlockSurface {
             VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
                 if let title = block.title, !title.isEmpty {
                     Text(title)
@@ -50,7 +116,7 @@ struct ToneFormBlockView: View {
 
                     ToneButton(
                         block.action?.submitLabel ?? "提交表单",
-                        variant: .primary,
+                        variant: demotePrimaryActions ? .secondary : .primary,
                         fullWidth: true
                     ) {
                         submitForm(fields: fields)
@@ -90,7 +156,7 @@ struct ToneFormBlockView: View {
                 } label: {
                     HStack {
                         Text(selectedOptionLabel(for: field))
-                            .font(ToneTypography.inputFont)
+                            .toneInputFont()
                             .foregroundStyle(
                                 (textValues[field.fieldKey]?.isEmpty ?? true)
                                     ? theme.colors.inkFaint.color(for: colorScheme)
@@ -99,16 +165,18 @@ struct ToneFormBlockView: View {
                         Spacer()
                         Image(systemName: "chevron.up.chevron.down")
                             .font(.system(size: ToneTokens.TouchTargets.iconSm, weight: .medium))
-                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                     }
                     .padding(.horizontal, ToneTokens.Spacing.space3)
                     .frame(minHeight: ToneTokens.TouchTargets.iosMinPt)
                     .background(theme.colors.bgInput.color(for: colorScheme))
                     .toneClipped(.md)
                     .toneBorder(
-                        errorText == nil
-                            ? theme.colors.borderControl.color(for: colorScheme)
-                            : theme.colors.danger.color(for: colorScheme),
+                        theme.colors.controlBorderColor(
+                            hasError: errorText != nil,
+                            for: colorScheme,
+                            contrast: colorSchemeContrast
+                        ),
                         radius: ToneTokens.Radii.md,
                         lineWidth: 1.0
                     )
@@ -123,14 +191,56 @@ struct ToneFormBlockView: View {
 
         case "date":
             VStack(alignment: .leading, spacing: ToneTokens.Spacing.space1_5) {
-                DatePicker(
-                    field.required ? "\(field.label) *" : field.label,
-                    selection: dateBinding(for: field),
-                    displayedComponents: [.date]
-                )
-                .font(ToneTypography.inputFont)
-                .frame(minHeight: ToneTokens.TouchTargets.iosMinPt)
+                if field.required || touchedDateFields.contains(field.fieldKey) {
+                    HStack(spacing: ToneTokens.Spacing.space2) {
+                        DatePicker(
+                            field.required ? "\(field.label) *" : field.label,
+                            selection: dateBinding(for: field),
+                            displayedComponents: [.date]
+                        )
+                        .toneInputFont()
+                        .frame(minHeight: ToneTokens.TouchTargets.iosMinPt)
+
+                        if !field.required {
+                            ToneButton("清除", variant: .ghost) {
+                                touchedDateFields.remove(field.fieldKey)
+                                dateValues.removeValue(forKey: field.fieldKey)
+                            }
+                        }
+                    }
+                } else {
+                    HStack {
+                        Text(field.label)
+                            .toneFont(.sm, weight: .medium)
+                            .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
+                        Spacer()
+                        ToneButton("选择日期", systemImage: "calendar", variant: .secondary) {
+                            let initial = dateValues[field.fieldKey] ?? Date()
+                            dateValues[field.fieldKey] = initial
+                            touchedDateFields.insert(field.fieldKey)
+                            fieldErrors.removeValue(forKey: field.fieldKey)
+                        }
+                    }
+                    .frame(minHeight: ToneTokens.TouchTargets.iosMinPt)
+                }
+
+                if let errorText {
+                    Text(errorText)
+                        .toneFont(.xs, weight: .medium)
+                        .foregroundStyle(theme.colors.dangerInk.color(for: colorScheme))
+                }
             }
+
+        case "number":
+            ToneTextField(
+                label: field.required ? "\(field.label) *" : field.label,
+                placeholder: field.placeholder ?? "",
+                text: textBinding(for: field),
+                errorMessage: errorText
+            )
+            #if os(iOS)
+            .keyboardType(.decimalPad)
+            #endif
 
         case "textarea":
             ToneTextField(
@@ -175,6 +285,8 @@ struct ToneFormBlockView: View {
             get: { dateValues[field.fieldKey] ?? Date() },
             set: { newValue in
                 dateValues[field.fieldKey] = newValue
+                touchedDateFields.insert(field.fieldKey)
+                fieldErrors.removeValue(forKey: field.fieldKey)
             }
         )
     }
@@ -188,47 +300,43 @@ struct ToneFormBlockView: View {
     }
 
     private func submitForm(fields: [ToneIRFormField]) {
-        var nextErrors: [String: String] = [:]
-        var payload: [String: String] = [:]
-        let dateFormatter = ISO8601DateFormatter()
-        dateFormatter.formatOptions = [.withFullDate]
-
-        for field in fields {
-            let fieldType = field.type.lowercased()
-            switch fieldType {
-            case "checkbox":
-                let val = boolValues[field.fieldKey] ?? field.defaultValue?.boolValue ?? false
-                payload[field.fieldKey] = val ? "true" : "false"
-            case "date":
-                let val = dateValues[field.fieldKey] ?? Date()
-                payload[field.fieldKey] = dateFormatter.string(from: val)
-            default:
-                let val = (textValues[field.fieldKey] ?? field.defaultValue?.displayString ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if field.required && val.isEmpty {
-                    nextErrors[field.fieldKey] = "请填写\(field.label)"
-                } else {
-                    payload[field.fieldKey] = val
-                }
+        var effectiveTouched = touchedDateFields
+        var effectiveDates = dateValues
+        for field in fields where field.type.lowercased() == "date" && field.required {
+            if effectiveDates[field.fieldKey] == nil {
+                effectiveDates[field.fieldKey] = Date()
             }
+            effectiveTouched.insert(field.fieldKey)
         }
 
-        fieldErrors = nextErrors
-        guard nextErrors.isEmpty else { return }
-        callbacks.onFormSubmit(block.id ?? "form", block.action?.actionURI, payload)
+        let result = ToneFormValidationEngine.validateAndBuildPayload(
+            fields: fields,
+            textValues: textValues,
+            boolValues: boolValues,
+            dateValues: effectiveDates,
+            touchedDateFields: effectiveTouched
+        )
+        fieldErrors = result.errors
+        guard result.errors.isEmpty else { return }
+        callbacks.onFormSubmit(block.id ?? "form", block.action?.actionURI, result.payload)
     }
 }
 
 // MARK: - 11. DiffReviewBlock (strikethrough before -> after, neutral hairline)
 
-struct ToneDiffReviewBlockView: View {
+public struct ToneDiffReviewBlockView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
-    let block: ToneIRBlock
+    private let block: ToneIRBlock
 
-    var body: some View {
-        ToneCard(elevation: .elevated) {
+    public init(block: ToneIRBlock) {
+        self.block = block
+    }
+
+    public var body: some View {
+        ToneIRBlockSurface(elevation: .elevated) {
             VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
                 if let title = block.title, !title.isEmpty {
                     Text(title)
@@ -239,7 +347,7 @@ struct ToneDiffReviewBlockView: View {
                 if block.items.isEmpty {
                     Text("暂无变更对比")
                         .toneFont(.caption, weight: .regular)
-                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                        .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                 } else {
                     VStack(spacing: 0) {
                         ForEach(Array(block.items.enumerated()), id: \.offset) { idx, item in
@@ -250,13 +358,13 @@ struct ToneDiffReviewBlockView: View {
                             VStack(alignment: .leading, spacing: ToneTokens.Spacing.space1) {
                                 Text(label)
                                     .toneFont(.xs, weight: .medium)
-                                    .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                                    .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
 
                                 HStack(spacing: ToneTokens.Spacing.space2) {
                                     Text(before)
                                         .toneFont(.sm, weight: .regular, monospacedDigits: true)
                                         .strikethrough(true, color: theme.colors.inkMuted.color(for: colorScheme))
-                                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                                        .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
 
                                     Image(systemName: "arrow.right")
                                         .font(.system(size: ToneTokens.TouchTargets.iconXs, weight: .medium))
@@ -289,12 +397,14 @@ struct ToneDiffReviewBlockView: View {
 struct ToneApprovalActionCardBlockView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     let block: ToneIRBlock
     let callbacks: ToneIRCallbacks
 
     @State private var noteText: String = ""
-    @State private var feedbackTrigger: Int = 0
+    @State private var approveHapticTrigger: Int = 0
+    @State private var rejectHapticTrigger: Int = 0
 
     var body: some View {
         let allowNote = block.props?["allow_note"]?.boolValue ?? true
@@ -303,7 +413,7 @@ struct ToneApprovalActionCardBlockView: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? "pending"
 
-        ToneCard(elevation: .elevated) {
+        ToneIRBlockSurface(elevation: .elevated) {
             VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
                 HStack(alignment: .top, spacing: ToneTokens.Spacing.space2) {
                     Text(block.title ?? "待审批操作")
@@ -311,7 +421,17 @@ struct ToneApprovalActionCardBlockView: View {
                         .foregroundStyle(theme.colors.ink.color(for: colorScheme))
                     Spacer(minLength: ToneTokens.Spacing.space2)
                     if let riskLevel = block.riskLevel, !riskLevel.isEmpty {
-                        ToneBadge(riskLevel.uppercased(), tone: riskTone)
+                        ToneBadge(humanizedRiskLabel(riskLevel), tone: riskTone)
+                    }
+                }
+
+                if !block.scope.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: ToneTokens.Spacing.space1_5) {
+                            ForEach(block.scope, id: \.self) { item in
+                                ToneBadge(item, tone: .neutral)
+                            }
+                        }
                     }
                 }
 
@@ -321,7 +441,7 @@ struct ToneApprovalActionCardBlockView: View {
                             HStack(spacing: ToneTokens.Spacing.space2) {
                                 Text(param.label)
                                     .toneFont(.sm, weight: .medium)
-                                    .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                                    .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                                 Spacer()
                                 Text(param.value)
                                     .toneFont(.sm, weight: .semibold, monospacedDigits: true)
@@ -356,7 +476,7 @@ struct ToneApprovalActionCardBlockView: View {
 
                     HStack(spacing: ToneTokens.Spacing.space3) {
                         ToneButton("批准操作", variant: .primary, fullWidth: true) {
-                            feedbackTrigger += 1
+                            approveHapticTrigger += 1
                             let cleanedNote = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
                             callbacks.onApprove(
                                 block.id ?? "approval",
@@ -366,7 +486,7 @@ struct ToneApprovalActionCardBlockView: View {
                         }
 
                         ToneButton("拒绝操作", variant: .dangerOutline, fullWidth: true) {
-                            feedbackTrigger += 1
+                            rejectHapticTrigger += 1
                             let cleanedNote = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
                             callbacks.onReject(
                                 block.id ?? "approval",
@@ -378,14 +498,30 @@ struct ToneApprovalActionCardBlockView: View {
                 }
             }
         }
-        .sensoryFeedback(.selection, trigger: feedbackTrigger)
+        .sensoryFeedback(.success, trigger: approveHapticTrigger)
+        .sensoryFeedback(.warning, trigger: rejectHapticTrigger)
+    }
+
+    private func humanizedRiskLabel(_ level: String) -> String {
+        switch level.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "L3", "HIGH", "CRITICAL":
+            return "高风险"
+        case "L2", "MEDIUM", "MODERATE":
+            return "中等风险"
+        case "L1":
+            return "常规风险"
+        case "L0", "LOW":
+            return "低风险"
+        default:
+            return level
+        }
     }
 
     private func riskBadgeTone(_ level: String?) -> ToneSemanticTone {
         switch level?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
         case "L3", "HIGH", "CRITICAL":
             return .danger
-        case "L2", "MEDIUM":
+        case "L2", "MEDIUM", "MODERATE":
             return .warning
         case "L1", "LOW":
             return .info
@@ -395,63 +531,99 @@ struct ToneApprovalActionCardBlockView: View {
     }
 }
 
-// MARK: - 13. ExportDocButton
+// MARK: - 13. ExportDocButton (real ShareLink export + wired callback, zero fake banner on no-op)
 
 struct ToneExportDocButtonBlockView: View {
+    @Environment(\.toneTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
     let block: ToneIRBlock
     let callbacks: ToneIRCallbacks
 
-    @State private var isExporting: Bool = false
-    @State private var didRequestExport: Bool = false
+    @State private var generatedShareText: String?
 
     var body: some View {
         let format = (block.action?.format ?? "pdf").uppercased()
         let paperSize = block.action?.paperSize ?? "A4"
+        let docTitle = block.title ?? "导出文档"
 
         VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
-            ToneButton(
-                block.title ?? "导出文档",
-                systemImage: "square.and.arrow.up",
-                variant: .secondary,
-                isLoading: isExporting,
-                fullWidth: true
-            ) {
-                isExporting = true
-                callbacks.onExport(block.id ?? "export", format.lowercased(), paperSize)
-                isExporting = false
-                didRequestExport = true
-            }
-
-            if didRequestExport {
-                ToneInlineBanner(
-                    title: "已发起 \(format)（\(paperSize)）导出",
-                    tone: .info
-                )
+            if callbacks.hasExportHandler {
+                ToneButton(
+                    docTitle,
+                    systemImage: "square.and.arrow.up",
+                    variant: .secondary,
+                    fullWidth: true
+                ) {
+                    callbacks.onExport(block.id ?? "export", format.lowercased(), paperSize)
+                }
+            } else {
+                let exportText = generatedShareText ?? buildStandaloneExportText(format: format, paperSize: paperSize)
+                ShareLink(
+                    item: exportText,
+                    subject: Text("\(docTitle) (\(format) \(paperSize))")
+                ) {
+                    HStack(spacing: ToneTokens.Spacing.space2) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: ToneTokens.TouchTargets.iconMd, weight: .medium))
+                        Text(docTitle)
+                            .toneFont(.base, weight: .medium)
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(theme.colors.inkOnSecondary.color(for: colorScheme))
+                    .padding(.horizontal, ToneTokens.Spacing.space4)
+                    .frame(maxWidth: .infinity, minHeight: ToneTokens.TouchTargets.iosMinPt)
+                    .background(theme.colors.secondary.color(for: colorScheme))
+                    .toneClipped(.md)
+                    .toneBorder(theme.colors.border.color(for: colorScheme), radius: ToneTokens.Radii.md, lineWidth: 1.0)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(docTitle)
             }
         }
     }
+
+    private func buildStandaloneExportText(format: String, paperSize: String) -> String {
+        var lines: [String] = [
+            "# \(block.title ?? "导出文档")",
+            "导出规格：\(format)（\(paperSize)）",
+        ]
+        if let desc = block.description, !desc.isEmpty {
+            lines.append(desc)
+        }
+        for param in block.parameters {
+            lines.append("- \(param.label)：\(param.value)")
+        }
+        return lines.joined(separator: "\n")
+    }
 }
 
-// MARK: - 14. RunAgentButton (width-locked running indicator)
+// MARK: - 14. RunAgentButton (width-locked running indicator, zero fake success on unhandled callbacks)
 
 struct ToneRunAgentButtonBlockView: View {
+    @Environment(\.toneIRDemotePrimaryActions) private var demotePrimaryActions
+
     let block: ToneIRBlock
     let callbacks: ToneIRCallbacks
 
-    @State private var isRunning: Bool = false
-    @State private var didTrigger: Bool = false
+    @State private var showUnboundNotice: Bool = false
 
     var body: some View {
+        let uri = (block.action?.actionURI ?? block.action?.target ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
         VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
             ToneButton(
                 block.title ?? "运行智能分析",
                 systemImage: "sparkles",
-                variant: .primary,
-                isLoading: isRunning,
+                variant: demotePrimaryActions ? .secondary : .primary,
                 fullWidth: true
             ) {
-                isRunning = true
-                let uri = block.action?.actionURI ?? block.action?.target ?? ""
+                guard callbacks.hasActionHandler, !uri.isEmpty else {
+                    showUnboundNotice = true
+                    return
+                }
+                showUnboundNotice = false
                 var params: [String: String] = [:]
                 if let rawParams = block.action?.params {
                     for (k, v) in rawParams {
@@ -459,14 +631,13 @@ struct ToneRunAgentButtonBlockView: View {
                     }
                 }
                 callbacks.onAction(uri, params)
-                isRunning = false
-                didTrigger = true
             }
 
-            if didTrigger {
+            if showUnboundNotice {
                 ToneInlineBanner(
-                    title: "已派发执行任务",
-                    tone: .ai
+                    title: "当前视图未绑定可执行动作",
+                    message: "请在联网工作区视图中打开后再试。",
+                    tone: .neutral
                 )
             }
         }

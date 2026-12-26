@@ -17,39 +17,100 @@ public enum ToneMarkdownMediaLoadOutcome: Sendable, Equatable, Hashable {
 /// - Fenced code blocks (`IBM Plex Mono` / monospace, horizontal scroll, language badge, one-tap Copy)
 /// - Compact GFM tables (horizontal scroll, column alignment, `.monospacedDigit()`, Tone UI hairlines)
 /// - Authenticated inline image & PDF previews with zero-XSS URL sanitization
+/// - Pre-parsed `ToneIdentifiedMarkdownBlock` streaming (`EquatableView` `O(1)/token` diff skipping) & `LazyVStack` virtualization
 public struct ToneMarkdownView: View {
     public typealias MediaLoader = @Sendable (ToneMarkdownMediaReference) async -> ToneMarkdownMediaLoadOutcome
 
-    @Environment(\.toneTheme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
-
-    private let content: String
+    private let identifiedBlocks: [ToneIdentifiedMarkdownBlock]
+    private let isLazy: Bool
     private let onCopyCode: (@MainActor (String) -> Void)?
     private let onLoadMedia: MediaLoader?
 
     public init(
         content: String,
+        isLazy: Bool = false,
         onCopyCode: (@MainActor (String) -> Void)? = nil,
         onLoadMedia: MediaLoader? = nil
     ) {
-        self.content = content
+        self.identifiedBlocks = ToneMarkdownParser.parseIdentified(content)
+        self.isLazy = isLazy
+        self.onCopyCode = onCopyCode
+        self.onLoadMedia = onLoadMedia
+    }
+
+    public init(
+        _ markdown: String,
+        isLazy: Bool = false,
+        onCopyCode: (@MainActor (String) -> Void)? = nil,
+        onLoadMedia: MediaLoader? = nil
+    ) {
+        self.identifiedBlocks = ToneMarkdownParser.parseIdentified(markdown)
+        self.isLazy = isLazy
+        self.onCopyCode = onCopyCode
+        self.onLoadMedia = onLoadMedia
+    }
+
+    public init(
+        blocks: [ToneIdentifiedMarkdownBlock],
+        isLazy: Bool = false,
+        onCopyCode: (@MainActor (String) -> Void)? = nil,
+        onLoadMedia: MediaLoader? = nil
+    ) {
+        self.identifiedBlocks = blocks
+        self.isLazy = isLazy
         self.onCopyCode = onCopyCode
         self.onLoadMedia = onLoadMedia
     }
 
     public var body: some View {
-        let blocks = ToneMarkdownParser.parse(content)
-        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                blockView(block)
+        Group {
+            if isLazy {
+                LazyVStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
+                    blocksContent
+                }
+            } else {
+                VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
+                    blocksContent
+                }
             }
         }
         .textSelection(.enabled)
     }
 
     @ViewBuilder
-    private func blockView(_ block: ToneMarkdownBlock) -> some View {
-        switch block {
+    private var blocksContent: some View {
+        ForEach(identifiedBlocks) { item in
+            switch item.block {
+            case let .media(reference):
+                ToneMarkdownInlineMediaView(
+                    reference: reference,
+                    onLoadMedia: onLoadMedia
+                )
+            case let .codeBlock(language, code) where onCopyCode != nil:
+                ToneMarkdownCodeBlockView(
+                    language: language,
+                    code: code,
+                    onCopyCode: onCopyCode
+                )
+            default:
+                EquatableView(content: ToneEquatableMarkdownBlockView(identifiedBlock: item))
+            }
+        }
+    }
+}
+
+private struct ToneEquatableMarkdownBlockView: View, Equatable {
+    let identifiedBlock: ToneIdentifiedMarkdownBlock
+
+    nonisolated static func == (lhs: ToneEquatableMarkdownBlockView, rhs: ToneEquatableMarkdownBlockView) -> Bool {
+        lhs.identifiedBlock == rhs.identifiedBlock
+    }
+
+    @Environment(\.toneTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        switch identifiedBlock.block {
         case let .heading(level, text):
             renderInline(text)
                 .toneFont(headingStyle(for: level), weight: .semibold)
@@ -97,7 +158,7 @@ public struct ToneMarkdownView: View {
             ToneMarkdownCodeBlockView(
                 language: language,
                 code: code,
-                onCopyCode: onCopyCode
+                onCopyCode: nil
             )
 
         case let .table(table):
@@ -106,7 +167,7 @@ public struct ToneMarkdownView: View {
         case let .media(reference):
             ToneMarkdownInlineMediaView(
                 reference: reference,
-                onLoadMedia: onLoadMedia
+                onLoadMedia: nil
             )
 
         case let .paragraph(text):

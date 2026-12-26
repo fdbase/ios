@@ -36,6 +36,7 @@ public struct TonePressButtonStyle: ButtonStyle {
 public struct ToneButton: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let title: String
     private let systemImage: String?
@@ -148,7 +149,7 @@ public struct ToneButton: View {
         case .primary, .danger, .ghost:
             return .clear
         case .secondary:
-            return theme.colors.border.color(for: colorScheme)
+            return theme.colors.borderColor(subtle: false, for: colorScheme, contrast: colorSchemeContrast)
         case .dangerOutline:
             return theme.colors.dangerBorder.color(for: colorScheme)
         }
@@ -169,6 +170,7 @@ public struct ToneButton: View {
 public struct ToneIconButton: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let systemImage: String
     private let accessibilityLabelText: String
@@ -207,7 +209,9 @@ public struct ToneIconButton: View {
                 .background(isBordered ? theme.colors.bgSurface.color(for: colorScheme) : .clear)
                 .toneClipped(.md)
                 .toneBorder(
-                    isBordered ? theme.colors.border.color(for: colorScheme) : .clear,
+                    isBordered
+                        ? theme.colors.borderColor(subtle: false, for: colorScheme, contrast: colorSchemeContrast)
+                        : .clear,
                     radius: ToneTokens.Radii.md,
                     lineWidth: isBordered ? 1.0 : 0.0
                 )

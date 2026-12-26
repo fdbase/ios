@@ -1,5 +1,6 @@
 import FDBCore
 import Foundation
+import os
 
 /// Protocol for validating L1 Tone IR (`tone.blocks/v1`) documents.
 public protocol ToneIRValidator: Sendable {
@@ -17,6 +18,40 @@ public enum ToneIRParseResult: Sendable, Equatable {
     }
 }
 
+public struct ToneIRValidationError: Error, Sendable, Equatable, Hashable {
+    public let issues: [ToneIRValidationIssue]
+
+    public init(issues: [ToneIRValidationIssue]) {
+        self.issues = issues
+    }
+}
+
+/// Immutable proof token that a `ToneIRDocument` has passed schema and XSS validation,
+/// allowing SwiftUI views to render without re-walking the AST on body re-evaluations.
+public struct ToneIRValidatedDocument: Sendable, Equatable, Hashable {
+    public let document: ToneIRDocument
+    public let blockCount: Int
+    public let maxDepth: Int
+
+    fileprivate init(document: ToneIRDocument, blockCount: Int, maxDepth: Int) {
+        self.document = document
+        self.blockCount = blockCount
+        self.maxDepth = maxDepth
+    }
+
+    public static func validate(
+        _ document: ToneIRDocument,
+        using validator: any ToneIRValidator = DefaultToneIRValidator.shared
+    ) -> Result<ToneIRValidatedDocument, ToneIRValidationError> {
+        switch validator.validate(document) {
+        case let .valid(blockCount, maxDepth):
+            return .success(ToneIRValidatedDocument(document: document, blockCount: blockCount, maxDepth: maxDepth))
+        case let .invalid(issues):
+            return .failure(ToneIRValidationError(issues: issues))
+        }
+    }
+}
+
 /// Static security and schema validator for L1 Tone IR (`tone.blocks/v1`),
 /// 100% isomorphic with `server/pkg/extsdk/tone_ir.go` and `contracts/tone-ir-golden.json`.
 public struct DefaultToneIRValidator: ToneIRValidator, Sendable {
@@ -27,6 +62,11 @@ public struct DefaultToneIRValidator: ToneIRValidator, Sendable {
     public static let actionURIPattern = #"^action://[a-z][a-z0-9_]{0,63}/[a-z][a-z0-9_]{0,63}$"#
     public static let allowedPaperSizes: Set<String> = ["A4", "Letter"]
     public static let maxRawJSONDepth: Int = ToneIRDocument.maxBlockDepth + 8
+    public static let maxMemoizedDocuments: Int = 128
+
+    private static let fieldKeyRegex = try? NSRegularExpression(pattern: fieldKeyPattern)
+    private static let ontologyURIRegex = try? NSRegularExpression(pattern: ontologyURIPattern)
+    private static let actionURIRegex = try? NSRegularExpression(pattern: actionURIPattern)
 
     private static let singleFieldKeyNames: Set<String> = [
         "field_key",
@@ -48,13 +88,39 @@ public struct DefaultToneIRValidator: ToneIRValidator, Sendable {
         #"\bsrcdoc\s*="#,
         #"\bexpression\s*\("#,
     ]
+    private static let xssRegexes: [NSRegularExpression] = xssPatterns.compactMap {
+        try? NSRegularExpression(pattern: $0, options: [.caseInsensitive])
+    }
+
+    private struct ValidationCacheState: Sendable {
+        var entries: [ToneIRDocument: ToneIRValidationResult] = [:]
+        var insertionOrder: [ToneIRDocument] = []
+        var hits: Int = 0
+        var misses: Int = 0
+    }
+
+    private static let validationCache = OSAllocatedUnfairLock(initialState: ValidationCacheState())
+
+    public static var validationCacheStats: (hits: Int, misses: Int) {
+        validationCache.withLock { ($0.hits, $0.misses) }
+    }
+
+    public static func resetValidationCache() {
+        validationCache.withLock { state in
+            state.entries.removeAll(keepingCapacity: false)
+            state.insertionOrder.removeAll(keepingCapacity: false)
+            state.hits = 0
+            state.misses = 0
+        }
+    }
 
     public init() {}
 
     public static func containsXSSVector(_ raw: String) -> Bool {
         guard !raw.isEmpty else { return false }
-        for pattern in xssPatterns {
-            if matches(raw, pattern: pattern, caseInsensitive: true) {
+        let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        for regex in xssRegexes {
+            if regex.firstMatch(in: raw, range: range) != nil {
                 return true
             }
         }
@@ -62,6 +128,33 @@ public struct DefaultToneIRValidator: ToneIRValidator, Sendable {
     }
 
     public func validate(_ document: ToneIRDocument) -> ToneIRValidationResult {
+        if let cached = Self.validationCache.withLock({ state -> ToneIRValidationResult? in
+            if let hit = state.entries[document] {
+                state.hits += 1
+                return hit
+            }
+            return nil
+        }) {
+            return cached
+        }
+
+        let computed = performUncachedValidation(document)
+        Self.validationCache.withLock { state in
+            state.misses += 1
+            if state.entries[document] == nil {
+                if state.insertionOrder.count >= Self.maxMemoizedDocuments,
+                   let evicted = state.insertionOrder.first {
+                    state.insertionOrder.removeFirst()
+                    state.entries.removeValue(forKey: evicted)
+                }
+                state.insertionOrder.append(document)
+            }
+            state.entries[document] = computed
+        }
+        return computed
+    }
+
+    private func performUncachedValidation(_ document: ToneIRDocument) -> ToneIRValidationResult {
         var issues: [ToneIRValidationIssue] = []
 
         if document.schemaVersion != ToneIRDocument.currentSchemaVersion {
@@ -634,7 +727,7 @@ public struct DefaultToneIRValidator: ToneIRValidator, Sendable {
         issues: inout [ToneIRValidationIssue]
     ) {
         checkStringXSS(path: path, value: value, issues: &issues)
-        if !Self.matches(value, pattern: Self.fieldKeyPattern, caseInsensitive: false) {
+        if !Self.matches(value, regex: Self.fieldKeyRegex) {
             issues.append(
                 ToneIRValidationIssue(
                     path: path,
@@ -651,7 +744,7 @@ public struct DefaultToneIRValidator: ToneIRValidator, Sendable {
         issues: inout [ToneIRValidationIssue]
     ) {
         checkStringXSS(path: path, value: value, issues: &issues)
-        if value.contains("..") || !Self.matches(value, pattern: Self.ontologyURIPattern, caseInsensitive: false) {
+        if value.contains("..") || !Self.matches(value, regex: Self.ontologyURIRegex) {
             issues.append(
                 ToneIRValidationIssue(
                     path: path,
@@ -668,7 +761,7 @@ public struct DefaultToneIRValidator: ToneIRValidator, Sendable {
         issues: inout [ToneIRValidationIssue]
     ) {
         checkStringXSS(path: path, value: value, issues: &issues)
-        if value.contains("..") || !Self.matches(value, pattern: Self.actionURIPattern, caseInsensitive: false) {
+        if value.contains("..") || !Self.matches(value, regex: Self.actionURIRegex) {
             issues.append(
                 ToneIRValidationIssue(
                     path: path,
@@ -711,9 +804,8 @@ public struct DefaultToneIRValidator: ToneIRValidator, Sendable {
         }
     }
 
-    private static func matches(_ text: String, pattern: String, caseInsensitive: Bool) -> Bool {
-        let options: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return false }
+    private static func matches(_ text: String, regex: NSRegularExpression?) -> Bool {
+        guard let regex else { return false }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return regex.firstMatch(in: text, range: range) != nil
     }

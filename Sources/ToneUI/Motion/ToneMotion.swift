@@ -26,9 +26,9 @@ public enum ToneSpringKind: String, Sendable, Hashable, CaseIterable {
 
 /// Calm, interruptible physics motion wrappers with mandatory `accessibilityReduceMotion` guard.
 public enum ToneMotion: Sendable {
-    public static let pressScaleButton: CGFloat = 0.98
-    public static let pressScaleIcon: CGFloat = 0.95
-    public static let pressScaleCard: CGFloat = 0.99
+    public static let pressScaleButton: CGFloat = ToneTokens.Motion.PressScale.button
+    public static let pressScaleIcon: CGFloat = ToneTokens.Motion.PressScale.icon
+    public static let pressScaleCard: CGFloat = ToneTokens.Motion.PressScale.card
 
     public static func preset(for kind: ToneSpringKind) -> ToneSpringPreset {
         kind.preset
@@ -38,8 +38,7 @@ public enum ToneMotion: Sendable {
     /// Tone UI single-source spring animation otherwise.
     public static func animation(_ kind: ToneSpringKind, reduceMotion: Bool) -> Animation? {
         guard !reduceMotion else { return nil }
-        let p = kind.preset
-        return .spring(response: p.response, dampingFraction: p.dampingFraction)
+        return kind.preset.animation
     }
 
     /// Executes a state change with the requested Tone spring, collapsing to an instant

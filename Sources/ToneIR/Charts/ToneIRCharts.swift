@@ -4,11 +4,12 @@ import SwiftUI
 import ToneUI
 
 /// Native renderer for all 9 canonical Tone UI L3 chart types:
-/// - Apple Swift Charts (`LineArea`, `Bar`, `Combo`, `Donut`, `Heatmap`)
+/// - Apple Swift Charts (`LineArea`, `Bar`, `Combo`, `Donut`, `Heatmap`) — preserves built-in iOS Audio Graphs & mark-level VoiceOver
 /// - SwiftUI `Canvas` / `Shape` (`Funnel`, `MatrixHeatmap`, `RadialGauge`, `BreakdownBar`)
 public struct ToneChartView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let spec: ToneIRChartSpec
     private let title: String?
@@ -30,8 +31,6 @@ public struct ToneChartView: View {
                 emptyChartPlaceholder
             } else if let chartType = spec.resolvedChartType {
                 chartBody(for: chartType)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(accessibilitySummary(for: chartType))
             } else {
                 ToneInlineBanner(
                     title: "暂不支持此图表类型",
@@ -57,12 +56,20 @@ public struct ToneChartView: View {
             ToneHeatmapChart(points: spec.data)
         case .funnel:
             ToneFunnelChart(points: spec.data)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(accessibilitySummary(for: chartType))
         case .matrixHeatmap:
             ToneMatrixHeatmapChart(points: spec.data)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(accessibilitySummary(for: chartType))
         case .radialGauge:
             ToneRadialGaugeChart(points: spec.data)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(accessibilitySummary(for: chartType))
         case .breakdownBar:
             ToneBreakdownBarChart(points: spec.data)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(accessibilitySummary(for: chartType))
         }
     }
 
@@ -70,11 +77,11 @@ public struct ToneChartView: View {
         VStack(spacing: ToneTokens.Spacing.space2) {
             Image(systemName: "chart.bar")
                 .font(.system(size: ToneTokens.TouchTargets.iconLg, weight: .regular))
-                .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                 .accessibilityHidden(true)
             Text("暂无可展示的图表数据")
                 .toneFont(.caption, weight: .regular)
-                .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
         }
         .frame(maxWidth: .infinity, minHeight: 140)
         .background(theme.colors.bgSubtle.color(for: colorScheme))
@@ -82,7 +89,7 @@ public struct ToneChartView: View {
         .overlay(
             RoundedRectangle(cornerRadius: ToneTokens.Radii.md, style: .continuous)
                 .strokeBorder(
-                    theme.colors.border.color(for: colorScheme),
+                    theme.colors.borderColor(subtle: false, for: colorScheme, contrast: colorSchemeContrast),
                     style: StrokeStyle(lineWidth: 1.0, dash: [5, 4])
                 )
         )
@@ -100,6 +107,7 @@ public struct ToneChartView: View {
 private struct IndexedChartDatum: Identifiable {
     let id: Int
     let label: String
+    let uniqueCategory: String
     let value: Double
     let secondary: Double?
     let row: String?
@@ -125,16 +133,49 @@ private enum ToneChartFormatting {
     }
 
     static func indexed(_ points: [ToneIRChartPoint]) -> [IndexedChartDatum] {
-        points.enumerated().map { idx, pt in
-            IndexedChartDatum(
+        var labelOccurrences: [String: Int] = [:]
+        return points.enumerated().map { idx, pt in
+            let seen = labelOccurrences[pt.label, default: 0]
+            labelOccurrences[pt.label] = seen + 1
+            let uniqueCat = seen == 0 ? pt.label : "\(pt.label) (\(seen + 1))"
+            return IndexedChartDatum(
                 id: idx,
                 label: pt.label,
+                uniqueCategory: uniqueCat,
                 value: pt.value,
                 secondary: pt.secondary,
                 row: pt.row,
                 col: pt.col
             )
         }
+    }
+
+    static func tickIndices(count: Int, maxTicks: Int = 5) -> [Int] {
+        guard count > 0 else { return [] }
+        if count <= maxTicks {
+            return Array(0..<count)
+        }
+        let step = max(1, (count - 1) / max(maxTicks - 1, 1))
+        var ticks = Array(stride(from: 0, to: count, by: step))
+        if ticks.last != count - 1 {
+            ticks.append(count - 1)
+        }
+        return ticks
+    }
+
+    static func sequentialBucketValue(
+        for value: Double,
+        minVal: Double,
+        maxVal: Double,
+        palette: ToneColorPalette,
+        colorScheme: ColorScheme
+    ) -> ToneColorValue {
+        let seq = palette.chartSequential
+        guard !seq.isEmpty else { return palette.chart1.value(for: colorScheme) }
+        let span = max(maxVal - minVal, 0.0001)
+        let normalized = min(max((value - minVal) / span, 0.0), 1.0)
+        let bucket = min(Int((normalized * Double(seq.count)).rounded(.down)), seq.count - 1)
+        return seq[max(bucket, 0)].value(for: colorScheme)
     }
 
     static func sequentialColor(
@@ -144,12 +185,13 @@ private enum ToneChartFormatting {
         palette: ToneColorPalette,
         colorScheme: ColorScheme
     ) -> Color {
-        let seq = palette.chartSequential
-        guard !seq.isEmpty else { return palette.chart1.color(for: colorScheme) }
-        let span = max(maxVal - minVal, 0.0001)
-        let normalized = min(max((value - minVal) / span, 0.0), 1.0)
-        let bucket = min(Int((normalized * Double(seq.count)).rounded(.down)), seq.count - 1)
-        return seq[max(bucket, 0)].color(for: colorScheme)
+        sequentialBucketValue(
+            for: value,
+            minVal: minVal,
+            maxVal: maxVal,
+            palette: palette,
+            colorScheme: colorScheme
+        ).color
     }
 
     static func seriesColor(
@@ -163,117 +205,244 @@ private enum ToneChartFormatting {
     }
 }
 
-// MARK: - 1. LineArea (Swift Charts: LineMark + AreaMark)
+// MARK: - 1. LineArea (LTTB decimation + vectorized iOS 18 AreaPlot/LinePlot + interactive crosshair)
 
 private struct ToneLineAreaChart: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     let points: [ToneIRChartPoint]
 
+    @State private var selectedIndex: Int?
+
     var body: some View {
-        let data = ToneChartFormatting.indexed(points)
+        let decimated = ToneChartLTTB.decimate(points, threshold: ToneChartLTTB.defaultThreshold)
+        let data = ToneChartFormatting.indexed(decimated)
+        let ticks = ToneChartFormatting.tickIndices(count: data.count)
         let strokeColor = theme.colors.chart1.color(for: colorScheme)
         let areaFill = LinearGradient(
             colors: [strokeColor.opacity(0.14), strokeColor.opacity(0.0)],
             startPoint: .top,
             endPoint: .bottom
         )
-
-        Chart(data) { item in
-            AreaMark(
-                x: .value("类别", item.label),
-                y: .value("数值", item.value)
-            )
-            .interpolationMethod(.monotone)
-            .foregroundStyle(areaFill)
-
-            LineMark(
-                x: .value("类别", item.label),
-                y: .value("数值", item.value)
-            )
-            .interpolationMethod(.monotone)
-            .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round))
-            .foregroundStyle(strokeColor)
-
-            PointMark(
-                x: .value("类别", item.label),
-                y: .value("数值", item.value)
-            )
-            .symbolSize(24)
-            .foregroundStyle(strokeColor)
+        let clampedSelection = selectedIndex.flatMap { idx in
+            (idx >= 0 && idx < data.count) ? data[idx] : nil
         }
-        .chartYAxis {
-            AxisMarks(position: .leading) { _ in
-                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                    .foregroundStyle(theme.colors.borderSubtle.color(for: colorScheme))
-                AxisValueLabel()
-                    .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+
+        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
+            if let selected = clampedSelection {
+                HStack(spacing: ToneTokens.Spacing.space2) {
+                    Text(selected.label)
+                        .toneFont(.xs, weight: .medium)
+                        .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
+                    Text(ToneChartFormatting.number(selected.value))
+                        .toneFont(.sm, weight: .semibold, monospacedDigits: true)
+                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                }
+                .padding(.horizontal, ToneTokens.Spacing.space2)
+                .padding(.vertical, ToneTokens.Spacing.space1)
+                .background(theme.colors.bgElevated.color(for: colorScheme))
+                .toneClipped(.sm)
+                .toneBorder(
+                    theme.colors.borderColor(subtle: false, for: colorScheme, contrast: colorSchemeContrast),
+                    radius: ToneTokens.Radii.sm,
+                    lineWidth: 1.0
+                )
             }
-        }
-        .chartXAxis {
-            AxisMarks { _ in
-                AxisValueLabel()
-                    .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+
+            Chart {
+                if data.count > 48 {
+                    AreaPlot(
+                        data,
+                        x: .value("序号", \.id),
+                        y: .value("数值", \.value)
+                    )
+                    .interpolationMethod(.monotone)
+                    .foregroundStyle(areaFill)
+
+                    LinePlot(
+                        data,
+                        x: .value("序号", \.id),
+                        y: .value("数值", \.value)
+                    )
+                    .interpolationMethod(.monotone)
+                    .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round))
+                    .foregroundStyle(strokeColor)
+                } else {
+                    ForEach(data) { item in
+                        AreaMark(
+                            x: .value("序号", item.id),
+                            y: .value("数值", item.value)
+                        )
+                        .interpolationMethod(.monotone)
+                        .foregroundStyle(areaFill)
+
+                        LineMark(
+                            x: .value("序号", item.id),
+                            y: .value("数值", item.value)
+                        )
+                        .interpolationMethod(.monotone)
+                        .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round))
+                        .foregroundStyle(strokeColor)
+                        .accessibilityLabel(item.label)
+                        .accessibilityValue(ToneChartFormatting.number(item.value))
+
+                        if data.count <= 24 {
+                            PointMark(
+                                x: .value("序号", item.id),
+                                y: .value("数值", item.value)
+                            )
+                            .symbolSize(24)
+                            .foregroundStyle(strokeColor)
+                        }
+                    }
+                }
+
+                if let selected = clampedSelection {
+                    RuleMark(x: .value("选中", selected.id))
+                        .lineStyle(StrokeStyle(lineWidth: 1.0, dash: [4, 3]))
+                        .foregroundStyle(theme.colors.borderStrong.color(for: colorScheme))
+
+                    PointMark(
+                        x: .value("选中", selected.id),
+                        y: .value("数值", selected.value)
+                    )
+                    .symbolSize(48)
+                    .foregroundStyle(strokeColor)
+                }
             }
+            .chartXSelection(value: $selectedIndex)
+            .chartYAxis {
+                AxisMarks(position: .leading) { _ in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(theme.colors.borderColor(subtle: true, for: colorScheme, contrast: colorSchemeContrast))
+                    AxisValueLabel()
+                        .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
+                }
+            }
+            .chartXAxis {
+                AxisMarks(values: ticks) { value in
+                    if let idx = value.as(Int.self), idx >= 0, idx < data.count {
+                        AxisValueLabel {
+                            Text(data[idx].label)
+                                .toneFont(.xs, weight: .regular)
+                                .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            .frame(height: 196)
+            .sensoryFeedback(.selection, trigger: selectedIndex)
         }
-        .frame(height: 196)
     }
 }
 
-// MARK: - 2. Bar (Swift Charts: BarMark)
+// MARK: - 2. Bar (Swift Charts: horizontally scrollable on > 6 categories + interactive selection)
 
 private struct ToneBarChart: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     let points: [ToneIRChartPoint]
+
+    @State private var selectedCategory: String?
 
     var body: some View {
         let data = ToneChartFormatting.indexed(points)
         let barColor = theme.colors.chart1.color(for: colorScheme)
+        let selectedDatum = selectedCategory.flatMap { cat in
+            data.first { $0.uniqueCategory == cat }
+        }
 
-        Chart(data) { item in
-            BarMark(
-                x: .value("类别", item.label),
-                y: .value("数值", item.value)
-            )
-            .foregroundStyle(barColor)
-            .clipShape(RoundedRectangle(cornerRadius: 4.0, style: .continuous))
-        }
-        .chartYAxis {
-            AxisMarks(position: .leading) { _ in
-                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                    .foregroundStyle(theme.colors.borderSubtle.color(for: colorScheme))
-                AxisValueLabel()
-                    .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
+            if let selectedDatum {
+                HStack(spacing: ToneTokens.Spacing.space2) {
+                    Text(selectedDatum.label)
+                        .toneFont(.xs, weight: .medium)
+                        .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
+                    Text(ToneChartFormatting.number(selectedDatum.value))
+                        .toneFont(.sm, weight: .semibold, monospacedDigits: true)
+                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                }
+                .padding(.horizontal, ToneTokens.Spacing.space2)
+                .padding(.vertical, ToneTokens.Spacing.space1)
+                .background(theme.colors.bgElevated.color(for: colorScheme))
+                .toneClipped(.sm)
+                .toneBorder(
+                    theme.colors.borderColor(subtle: false, for: colorScheme, contrast: colorSchemeContrast),
+                    radius: ToneTokens.Radii.sm,
+                    lineWidth: 1.0
+                )
+            }
+
+            let baseChart = Chart(data) { item in
+                BarMark(
+                    x: .value("类别", item.uniqueCategory),
+                    y: .value("数值", item.value)
+                )
+                .foregroundStyle(
+                    selectedCategory == nil || selectedCategory == item.uniqueCategory
+                        ? barColor
+                        : barColor.opacity(0.45)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 4.0, style: .continuous))
+                .accessibilityLabel(item.label)
+                .accessibilityValue(ToneChartFormatting.number(item.value))
+            }
+            .chartXSelection(value: $selectedCategory)
+            .chartYAxis {
+                AxisMarks(position: .leading) { _ in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(theme.colors.borderColor(subtle: true, for: colorScheme, contrast: colorSchemeContrast))
+                    AxisValueLabel()
+                        .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
+                }
+            }
+            .chartXAxis {
+                AxisMarks { _ in
+                    AxisValueLabel()
+                        .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
+                }
+            }
+            .frame(height: 196)
+            .sensoryFeedback(.selection, trigger: selectedCategory)
+
+            if data.count > 6 {
+                baseChart
+                    .chartScrollableAxes(.horizontal)
+                    .chartXVisibleDomain(length: 6)
+            } else {
+                baseChart
             }
         }
-        .chartXAxis {
-            AxisMarks { _ in
-                AxisValueLabel()
-                    .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
-            }
-        }
-        .frame(height: 196)
     }
 }
 
-// MARK: - 3. Combo (Swift Charts: BarMark + LineMark)
+// MARK: - 3. Combo (BarMark + LineMark + trailing secondary ratio axis + interactive selection)
 
 private struct ToneComboChart: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     let points: [ToneIRChartPoint]
+
+    @State private var selectedCategory: String?
 
     var body: some View {
         let data = ToneChartFormatting.indexed(points)
         let primaryMax = max(data.map(\.value).max() ?? 1.0, 1.0)
         let secondaryValues = data.compactMap(\.secondary)
         let secondaryMax = max(secondaryValues.max() ?? 1.0, 0.0001)
+        let isRatioSecondary = secondaryMax <= 1.5
         let barColor = theme.colors.chart2.color(for: colorScheme)
         let lineColor = theme.colors.chart4.color(for: colorScheme)
+        let selectedDatum = selectedCategory.flatMap { cat in
+            data.first { $0.uniqueCategory == cat }
+        }
 
         VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
             HStack(spacing: ToneTokens.Spacing.space4) {
@@ -281,43 +450,76 @@ private struct ToneComboChart: View {
                 if !secondaryValues.isEmpty {
                     legendSwatch(color: lineColor, label: "比率趋势")
                 }
+                Spacer()
+                if let selectedDatum {
+                    let secSummary: String = {
+                        guard let sec = selectedDatum.secondary else { return "" }
+                        let formatted = isRatioSecondary ? ToneChartFormatting.percent(sec) : ToneChartFormatting.number(sec)
+                        return " / \(formatted)"
+                    }()
+                    Text("\(selectedDatum.label)：\(ToneChartFormatting.number(selectedDatum.value))\(secSummary)")
+                        .toneFont(.xs, weight: .semibold, monospacedDigits: true)
+                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                }
             }
 
             Chart(data) { item in
                 BarMark(
-                    x: .value("类别", item.label),
+                    x: .value("类别", item.uniqueCategory),
                     y: .value("主指标", item.value)
                 )
                 .foregroundStyle(barColor)
                 .clipShape(RoundedRectangle(cornerRadius: 4.0, style: .continuous))
+                .accessibilityLabel(item.label)
+                .accessibilityValue(ToneChartFormatting.number(item.value))
 
                 if let sec = item.secondary {
                     let scaled = (sec / secondaryMax) * primaryMax
                     LineMark(
-                        x: .value("类别", item.label),
+                        x: .value("类别", item.uniqueCategory),
                         y: .value("比率趋势", scaled)
                     )
                     .interpolationMethod(.monotone)
                     .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round))
                     .foregroundStyle(lineColor)
 
-                    PointMark(
-                        x: .value("类别", item.label),
-                        y: .value("比率趋势", scaled)
-                    )
-                    .symbolSize(24)
-                    .foregroundStyle(lineColor)
+                    if data.count <= 24 {
+                        PointMark(
+                            x: .value("类别", item.uniqueCategory),
+                            y: .value("比率趋势", scaled)
+                        )
+                        .symbolSize(24)
+                        .foregroundStyle(lineColor)
+                    }
                 }
             }
+            .chartXSelection(value: $selectedCategory)
             .chartYAxis {
                 AxisMarks(position: .leading) { _ in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                        .foregroundStyle(theme.colors.borderSubtle.color(for: colorScheme))
+                        .foregroundStyle(theme.colors.borderColor(subtle: true, for: colorScheme, contrast: colorSchemeContrast))
                     AxisValueLabel()
-                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                        .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
+                }
+                if !secondaryValues.isEmpty {
+                    AxisMarks(position: .trailing) { mark in
+                        if let scaledVal = mark.as(Double.self) {
+                            let unscaled = (scaledVal / primaryMax) * secondaryMax
+                            AxisValueLabel {
+                                Text(
+                                    isRatioSecondary
+                                        ? ToneChartFormatting.percent(unscaled)
+                                        : ToneChartFormatting.number(unscaled)
+                                )
+                                .toneFont(.xs, weight: .regular, monospacedDigits: true)
+                                .foregroundStyle(lineColor)
+                            }
+                        }
+                    }
                 }
             }
             .frame(height: 196)
+            .sensoryFeedback(.selection, trigger: selectedCategory)
         }
     }
 
@@ -328,7 +530,7 @@ private struct ToneComboChart: View {
                 .frame(width: 8, height: 8)
             Text(label)
                 .toneFont(.xs, weight: .medium)
-                .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
         }
     }
 }
@@ -338,6 +540,7 @@ private struct ToneComboChart: View {
 private struct ToneDonutChart: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     let points: [ToneIRChartPoint]
 
@@ -360,6 +563,8 @@ private struct ToneDonutChart: View {
                             colorScheme: colorScheme
                         )
                     )
+                    .accessibilityLabel(item.label)
+                    .accessibilityValue("\(ToneChartFormatting.number(item.value))，占比 \(ToneChartFormatting.percent(max(item.value, 0.0) / total))")
                 }
                 .frame(height: 184)
 
@@ -369,8 +574,9 @@ private struct ToneDonutChart: View {
                         .foregroundStyle(theme.colors.ink.color(for: colorScheme))
                     Text("总计")
                         .toneFont(.xs, weight: .medium)
-                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                        .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                 }
+                .accessibilityHidden(true)
             }
 
             VStack(spacing: ToneTokens.Spacing.space2) {
@@ -394,7 +600,7 @@ private struct ToneDonutChart: View {
                             .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
                         Text(ToneChartFormatting.percent(max(item.value, 0.0) / total))
                             .toneFont(.xs, weight: .medium, monospacedDigits: true)
-                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                             .frame(minWidth: 40, alignment: .trailing)
                     }
                 }
@@ -408,18 +614,20 @@ private struct ToneDonutChart: View {
 private struct ToneHeatmapChart: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     let points: [ToneIRChartPoint]
 
     var body: some View {
-        let data = ToneChartFormatting.indexed(points)
+        let decimated = ToneChartLTTB.decimate(points, threshold: 90)
+        let data = ToneChartFormatting.indexed(decimated)
         let minVal = data.map(\.value).min() ?? 0.0
         let maxVal = data.map(\.value).max() ?? 1.0
 
         VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
             Chart(data) { item in
                 RectangleMark(
-                    x: .value("时间", item.label),
+                    x: .value("时间", item.uniqueCategory),
                     y: .value("强度", "活跃")
                 )
                 .foregroundStyle(
@@ -432,12 +640,14 @@ private struct ToneHeatmapChart: View {
                     )
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 4.0, style: .continuous))
+                .accessibilityLabel(item.label)
+                .accessibilityValue(ToneChartFormatting.number(item.value))
             }
             .chartYAxis(.hidden)
             .chartXAxis {
                 AxisMarks { _ in
                     AxisValueLabel()
-                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                        .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                 }
             }
             .frame(height: 88)
@@ -445,7 +655,7 @@ private struct ToneHeatmapChart: View {
             HStack(spacing: ToneTokens.Spacing.space1_5) {
                 Text("低")
                     .toneFont(.xs, weight: .regular)
-                    .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                    .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                 ForEach(0..<theme.colors.chartSequential.count, id: \.self) { idx in
                     RoundedRectangle(cornerRadius: 2.0, style: .continuous)
                         .fill(theme.colors.chartSequential[idx].color(for: colorScheme))
@@ -453,7 +663,7 @@ private struct ToneHeatmapChart: View {
                 }
                 Text("高")
                     .toneFont(.xs, weight: .regular)
-                    .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                    .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
             }
         }
     }
@@ -464,6 +674,7 @@ private struct ToneHeatmapChart: View {
 private struct ToneFunnelChart: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     let points: [ToneIRChartPoint]
 
@@ -521,7 +732,7 @@ private struct ToneFunnelChart: View {
                             .foregroundStyle(theme.colors.ink.color(for: colorScheme))
                         Text(ToneChartFormatting.percent(conversion))
                             .toneFont(.xs, weight: .medium, monospacedDigits: true)
-                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                             .frame(minWidth: 42, alignment: .trailing)
                     }
                 }
@@ -530,13 +741,20 @@ private struct ToneFunnelChart: View {
     }
 }
 
-// MARK: - 7. MatrixHeatmap (SwiftUI Canvas + Headers)
+// MARK: - 7. MatrixHeatmap (sticky row headers + single-pass Canvas cell & WCAG ink rendering)
 
 private struct ToneMatrixHeatmapChart: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     let points: [ToneIRChartPoint]
+
+    private struct MatrixCellRenderSpec {
+        let fill: Color
+        let ink: Color
+        let text: String
+    }
 
     var body: some View {
         let rows = orderedUnique(points.map { $0.row ?? $0.label })
@@ -547,83 +765,91 @@ private struct ToneMatrixHeatmapChart: View {
             points.map { ("\($0.row ?? $0.label)|\($0.col ?? "值")", $0.value) },
             uniquingKeysWith: { _, latest in latest }
         )
-        let cellColors: [[Color]] = rows.map { row in
+        let fallbackBg = theme.colors.bgSubtle.value(for: colorScheme)
+        let cellSpecs: [[MatrixCellRenderSpec]] = rows.map { row in
             cols.map { col in
                 if let val = lookup["\(row)|\(col)"] {
-                    return ToneChartFormatting.sequentialColor(
+                    let bgValue = ToneChartFormatting.sequentialBucketValue(
                         for: val,
                         minVal: minVal,
                         maxVal: maxVal,
                         palette: theme.colors,
                         colorScheme: colorScheme
                     )
+                    let bestInk = ToneContrast.bestInk(on: bgValue)
+                    return MatrixCellRenderSpec(
+                        fill: bgValue.color,
+                        ink: bestInk.color,
+                        text: ToneChartFormatting.number(val)
+                    )
                 }
-                return theme.colors.bgSubtle.color(for: colorScheme)
+                return MatrixCellRenderSpec(
+                    fill: fallbackBg.color,
+                    ink: ToneContrast.bestInk(on: fallbackBg).color,
+                    text: "—"
+                )
             }
         }
+
+        let headerHeight: CGFloat = 20.0
         let cellHeight: CGFloat = 36.0
         let cellWidth: CGFloat = 76.0
         let gap: CGFloat = 4.0
 
-        ScrollView(.horizontal, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
-                HStack(spacing: gap) {
-                    Text("")
-                        .frame(width: 68, alignment: .leading)
-                    ForEach(cols, id: \.self) { col in
-                        Text(col)
-                            .toneFont(.xs, weight: .medium)
-                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
-                            .frame(width: cellWidth, alignment: .center)
-                            .lineLimit(1)
-                    }
-                }
+        HStack(alignment: .top, spacing: ToneTokens.Spacing.space2) {
+            // Sticky row-header column pinned outside horizontal ScrollView
+            VStack(alignment: .leading, spacing: gap) {
+                Color.clear
+                    .frame(width: 68, height: headerHeight)
 
-                HStack(alignment: .top, spacing: gap) {
-                    VStack(alignment: .leading, spacing: gap) {
-                        ForEach(rows, id: \.self) { row in
-                            Text(row)
+                ForEach(rows, id: \.self) { row in
+                    Text(row)
+                        .toneFont(.xs, weight: .medium)
+                        .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
+                        .frame(width: 68, height: cellHeight, alignment: .leading)
+                        .lineLimit(1)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: gap) {
+                    HStack(spacing: gap) {
+                        ForEach(cols, id: \.self) { col in
+                            Text(col)
                                 .toneFont(.xs, weight: .medium)
-                                .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
-                                .frame(width: 68, height: cellHeight, alignment: .leading)
+                                .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
+                                .frame(width: cellWidth, height: headerHeight, alignment: .center)
                                 .lineLimit(1)
                         }
                     }
 
-                    ZStack(alignment: .topLeading) {
-                        Canvas { context, _ in
-                            for (rIdx, rowColors) in cellColors.enumerated() {
-                                for (cIdx, color) in rowColors.enumerated() {
-                                    let rect = CGRect(
-                                        x: CGFloat(cIdx) * (cellWidth + gap),
-                                        y: CGFloat(rIdx) * (cellHeight + gap),
-                                        width: cellWidth,
-                                        height: cellHeight
-                                    )
-                                    let path = Path(roundedRect: rect, cornerRadius: 6.0, style: .continuous)
-                                    context.fill(path, with: .color(color))
-                                }
-                            }
-                        }
-                        .frame(
-                            width: CGFloat(max(cols.count, 1)) * (cellWidth + gap) - gap,
-                            height: CGFloat(max(rows.count, 1)) * (cellHeight + gap) - gap
-                        )
+                    Canvas { context, _ in
+                        for (rIdx, rowCells) in cellSpecs.enumerated() {
+                            for (cIdx, spec) in rowCells.enumerated() {
+                                let rect = CGRect(
+                                    x: CGFloat(cIdx) * (cellWidth + gap),
+                                    y: CGFloat(rIdx) * (cellHeight + gap),
+                                    width: cellWidth,
+                                    height: cellHeight
+                                )
+                                let path = Path(roundedRect: rect, cornerRadius: 6.0, style: .continuous)
+                                context.fill(path, with: .color(spec.fill))
 
-                        VStack(spacing: gap) {
-                            ForEach(rows, id: \.self) { row in
-                                HStack(spacing: gap) {
-                                    ForEach(cols, id: \.self) { col in
-                                        let text = lookup["\(row)|\(col)"].map(ToneChartFormatting.number) ?? "—"
-                                        Text(text)
-                                            .toneFont(.xs, weight: .semibold, monospacedDigits: true)
-                                            .foregroundStyle(theme.colors.ink.color(for: colorScheme))
-                                            .frame(width: cellWidth, height: cellHeight)
-                                    }
-                                }
+                                let label = Text(spec.text)
+                                    .font(ToneTypography.font(for: .xs, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(spec.ink)
+                                context.draw(
+                                    label,
+                                    at: CGPoint(x: rect.midX, y: rect.midY),
+                                    anchor: .center
+                                )
                             }
                         }
                     }
+                    .frame(
+                        width: CGFloat(max(cols.count, 1)) * (cellWidth + gap) - gap,
+                        height: CGFloat(max(rows.count, 1)) * (cellHeight + gap) - gap
+                    )
                 }
             }
         }
@@ -640,21 +866,19 @@ private struct ToneMatrixHeatmapChart: View {
     }
 }
 
-// MARK: - 8. RadialGauge (SwiftUI Canvas)
+// MARK: - 8. RadialGauge (SwiftUI Canvas, accurate 0.0...1.0 & multi-slice denominator math)
 
 private struct ToneRadialGaugeChart: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     let points: [ToneIRChartPoint]
 
     var body: some View {
-        let primaryVal = max(points.first?.value ?? 0.0, 0.0)
-        let sumTotal = points.reduce(0.0) { $0 + max($1.value, 0.0) }
-        let denominator = sumTotal > 0.0 ? max(sumTotal, 100.0) : 100.0
-        let ratio = min(max(primaryVal / denominator, 0.0), 1.0)
+        let ratio = ToneChartLTTB.radialGaugeRatio(for: points)
         let primaryLabel = points.first?.label ?? "进度"
-        let trackColor = theme.colors.border.color(for: colorScheme)
+        let trackColor = theme.colors.borderColor(subtle: false, for: colorScheme, contrast: colorSchemeContrast)
         let activeColor = ratio >= 0.85
             ? theme.colors.chart4.color(for: colorScheme)
             : theme.colors.chart5.color(for: colorScheme)
@@ -705,7 +929,7 @@ private struct ToneRadialGaugeChart: View {
                         .foregroundStyle(theme.colors.ink.color(for: colorScheme))
                     Text(primaryLabel)
                         .toneFont(.xs, weight: .medium)
-                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                        .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                 }
                 .padding(.top, ToneTokens.Spacing.space3)
             }
@@ -718,6 +942,7 @@ private struct ToneRadialGaugeChart: View {
 private struct ToneBreakdownBarChart: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     let points: [ToneIRChartPoint]
 
@@ -761,7 +986,7 @@ private struct ToneBreakdownBarChart: View {
                             .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
                         Text(ToneChartFormatting.percent(max(item.value, 0.0) / total))
                             .toneFont(.xs, weight: .medium, monospacedDigits: true)
-                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                             .frame(minWidth: 40, alignment: .trailing)
                     }
                 }

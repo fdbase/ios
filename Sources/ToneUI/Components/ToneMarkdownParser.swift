@@ -50,6 +50,102 @@ public enum ToneMarkdownBlock: Sendable, Equatable, Hashable {
     case paragraph(String)
 }
 
+/// Stable `Identifiable` + `Equatable` Markdown block keyed by its invariant UTF-8 start offset
+/// so SwiftUI `ForEach` + `EquatableView` skip `O(N)` diffing on frozen blocks during 120Hz streaming.
+public struct ToneIdentifiedMarkdownBlock: Identifiable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let startUTF8Offset: Int
+    public let consumedUTF8Bytes: Int
+    public let isClosedFence: Bool
+    public let block: ToneMarkdownBlock
+
+    public init(
+        id: String? = nil,
+        startUTF8Offset: Int,
+        consumedUTF8Bytes: Int,
+        isClosedFence: Bool = true,
+        block: ToneMarkdownBlock
+    ) {
+        self.id = id ?? "md_blk_\(startUTF8Offset)"
+        self.startUTF8Offset = startUTF8Offset
+        self.consumedUTF8Bytes = consumedUTF8Bytes
+        self.isClosedFence = isClosedFence
+        self.block = block
+    }
+}
+
+/// Incremental `O(1)/token` Markdown block accumulator for 120Hz SSE streaming.
+///
+/// Closed upstream blocks are permanently frozen in `frozenBlocks` with invariant UTF-8 offset IDs;
+/// each `append(_:)` only re-parses the trailing `tailBuffer` (`O(|activeBlock|)`).
+public struct StreamingMarkdownAccumulator: Sendable, Equatable {
+    public private(set) var rawText: String = ""
+    public private(set) var frozenBlocks: [ToneIdentifiedMarkdownBlock] = []
+    public private(set) var activeTailBlocks: [ToneIdentifiedMarkdownBlock] = []
+    public private(set) var lastReparsedUTF8Bytes: Int = 0
+
+    private var tailBuffer: String = ""
+    private var tailBaseUTF8Offset: Int = 0
+
+    public var blocks: [ToneIdentifiedMarkdownBlock] {
+        frozenBlocks + activeTailBlocks
+    }
+
+    public init(initialText: String = "") {
+        if !initialText.isEmpty {
+            append(initialText)
+        }
+    }
+
+    public mutating func reset(to text: String = "") {
+        rawText = ""
+        frozenBlocks = []
+        activeTailBlocks = []
+        tailBuffer = ""
+        tailBaseUTF8Offset = 0
+        lastReparsedUTF8Bytes = 0
+        if !text.isEmpty {
+            append(text)
+        }
+    }
+
+    public mutating func append(_ delta: String) {
+        guard !delta.isEmpty else { return }
+        rawText.append(delta)
+        tailBuffer.append(delta)
+        lastReparsedUTF8Bytes = tailBuffer.utf8.count
+
+        let parsedTail = ToneMarkdownParser.parseIdentified(tailBuffer, baseUTF8Offset: tailBaseUTF8Offset)
+
+        // Keep at least the trailing 2 blocks in `tailBuffer` so multi-line transitions
+        // (e.g., a header row becoming a GFM table once `| --- |` arrives on the next line)
+        // never freeze prematurely, while all earlier closed blocks freeze permanently.
+        if parsedTail.count > 2 {
+            let freezeLimit = parsedTail.count - 2
+            var canFreezeCount = 0
+            for candidate in parsedTail.prefix(freezeLimit) {
+                guard candidate.isClosedFence else { break }
+                canFreezeCount += 1
+            }
+
+            if canFreezeCount > 0 {
+                let bytesToDrop = parsedTail[canFreezeCount].startUTF8Offset - tailBaseUTF8Offset
+                if bytesToDrop > 0 && bytesToDrop <= tailBuffer.utf8.count {
+                    frozenBlocks.append(contentsOf: parsedTail.prefix(canFreezeCount))
+                    let utf8View = tailBuffer.utf8
+                    let newStart = utf8View.index(utf8View.startIndex, offsetBy: bytesToDrop)
+                    tailBuffer = String(tailBuffer[newStart...])
+                    tailBaseUTF8Offset += bytesToDrop
+                    activeTailBlocks = Array(parsedTail.dropFirst(canFreezeCount))
+                    return
+                }
+            }
+        }
+
+        activeTailBlocks = parsedTail
+    }
+}
+
 /// Zero-dependency native Swift 6 GFM block parser with streaming-safe fenced code blocks,
 /// aligned pipe tables, standalone inline media references, and strict inline URI sanitization.
 public enum ToneMarkdownParser: Sendable {
@@ -62,17 +158,28 @@ public enum ToneMarkdownParser: Sendable {
 
     /// Parses Markdown text into an ordered array of ``ToneMarkdownBlock`` nodes.
     public static func parse(_ rawContent: String) -> [ToneMarkdownBlock] {
-        let normalized = rawContent
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        parseIdentified(rawContent, baseUTF8Offset: 0).map(\.block)
+    }
 
-        var blocks: [ToneMarkdownBlock] = []
+    /// Parses Markdown text into identified blocks carrying invariant UTF-8 start offsets for `O(1)/token` streaming.
+    public static func parseIdentified(
+        _ rawContent: String,
+        baseUTF8Offset: Int = 0
+    ) -> [ToneIdentifiedMarkdownBlock] {
+        let slices = splitLinesWithUTF8Offsets(rawContent)
+        let lines = slices.map(\.content)
+
+        var rawBlocks: [(startByte: Int, isClosedFence: Bool, block: ToneMarkdownBlock)] = []
         var paragraphBuffer: [String] = []
+        var paragraphStartByte = 0
 
         func flushParagraph() {
             if !paragraphBuffer.isEmpty {
-                blocks.append(.paragraph(paragraphBuffer.joined(separator: "\n")))
+                rawBlocks.append((
+                    startByte: paragraphStartByte,
+                    isClosedFence: true,
+                    block: .paragraph(paragraphBuffer.joined(separator: "\n"))
+                ))
                 paragraphBuffer.removeAll(keepingCapacity: true)
             }
         }
@@ -80,6 +187,7 @@ public enum ToneMarkdownParser: Sendable {
         var index = 0
         while index < lines.count {
             let rawLine = lines[index]
+            let lineStartByte = slices[index].startByte
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
 
             if trimmed.isEmpty {
@@ -92,22 +200,26 @@ public enum ToneMarkdownParser: Sendable {
             if let fence = parseOpeningFence(rawLine) {
                 flushParagraph()
                 var codeLines: [String] = []
+                var isClosed = false
                 index += 1
                 while index < lines.count {
                     let candidate = lines[index]
                     if isClosingFence(candidate, marker: fence.marker, minCount: fence.count) {
+                        isClosed = true
                         index += 1
                         break
                     }
                     codeLines.append(candidate)
                     index += 1
                 }
-                blocks.append(
-                    .codeBlock(
+                rawBlocks.append((
+                    startByte: lineStartByte,
+                    isClosedFence: isClosed,
+                    block: .codeBlock(
                         language: fence.language,
                         code: codeLines.joined(separator: "\n")
                     )
-                )
+                ))
                 continue
             }
 
@@ -115,7 +227,11 @@ public enum ToneMarkdownParser: Sendable {
             if index + 1 < lines.count,
                let parsedTable = parseTable(lines: lines, startIndex: index) {
                 flushParagraph()
-                blocks.append(.table(parsedTable.table))
+                rawBlocks.append((
+                    startByte: lineStartByte,
+                    isClosedFence: true,
+                    block: .table(parsedTable.table)
+                ))
                 index = parsedTable.nextIndex
                 continue
             }
@@ -123,7 +239,11 @@ public enum ToneMarkdownParser: Sendable {
             // 3. ATX Heading (# .. ######)
             if let heading = parseHeading(trimmed) {
                 flushParagraph()
-                blocks.append(.heading(level: heading.level, text: heading.text))
+                rawBlocks.append((
+                    startByte: lineStartByte,
+                    isClosedFence: true,
+                    block: .heading(level: heading.level, text: heading.text)
+                ))
                 index += 1
                 continue
             }
@@ -131,7 +251,11 @@ public enum ToneMarkdownParser: Sendable {
             // 4. Thematic break (---, ***, ___)
             if isThematicBreak(trimmed) {
                 flushParagraph()
-                blocks.append(.thematicBreak)
+                rawBlocks.append((
+                    startByte: lineStartByte,
+                    isClosedFence: true,
+                    block: .thematicBreak
+                ))
                 index += 1
                 continue
             }
@@ -148,14 +272,22 @@ public enum ToneMarkdownParser: Sendable {
                     quoteLines.append(cleaned)
                     index += 1
                 }
-                blocks.append(.quote(quoteLines.joined(separator: "\n")))
+                rawBlocks.append((
+                    startByte: lineStartByte,
+                    isClosedFence: true,
+                    block: .quote(quoteLines.joined(separator: "\n"))
+                ))
                 continue
             }
 
             // 6. Unordered bullet list item
             if let bulletText = parseBullet(trimmed) {
                 flushParagraph()
-                blocks.append(.bullet(bulletText))
+                rawBlocks.append((
+                    startByte: lineStartByte,
+                    isClosedFence: true,
+                    block: .bullet(bulletText)
+                ))
                 index += 1
                 continue
             }
@@ -163,7 +295,11 @@ public enum ToneMarkdownParser: Sendable {
             // 7. Ordered list item (`1. item`)
             if let ordered = parseOrderedItem(trimmed) {
                 flushParagraph()
-                blocks.append(.orderedItem(number: ordered.number, text: ordered.text))
+                rawBlocks.append((
+                    startByte: lineStartByte,
+                    isClosedFence: true,
+                    block: .orderedItem(number: ordered.number, text: ordered.text)
+                ))
                 index += 1
                 continue
             }
@@ -171,18 +307,88 @@ public enum ToneMarkdownParser: Sendable {
             // 8. Standalone inline image/PDF reference `![alt](src)`
             if let mediaRef = parseStandaloneMedia(trimmed) {
                 flushParagraph()
-                blocks.append(.media(mediaRef))
+                rawBlocks.append((
+                    startByte: lineStartByte,
+                    isClosedFence: true,
+                    block: .media(mediaRef)
+                ))
                 index += 1
                 continue
             }
 
             // 9. Plain paragraph line
+            if paragraphBuffer.isEmpty {
+                paragraphStartByte = lineStartByte
+            }
             paragraphBuffer.append(rawLine)
             index += 1
         }
 
         flushParagraph()
-        return blocks
+
+        let totalBytes = rawContent.utf8.count
+        var identified: [ToneIdentifiedMarkdownBlock] = []
+        identified.reserveCapacity(rawBlocks.count)
+        for idx in 0..<rawBlocks.count {
+            let entry = rawBlocks[idx]
+            let nextByte = (idx + 1 < rawBlocks.count) ? rawBlocks[idx + 1].startByte : totalBytes
+            let startOffset = baseUTF8Offset + entry.startByte
+            identified.append(
+                ToneIdentifiedMarkdownBlock(
+                    startUTF8Offset: startOffset,
+                    consumedUTF8Bytes: max(0, nextByte - entry.startByte),
+                    isClosedFence: entry.isClosedFence,
+                    block: entry.block
+                )
+            )
+        }
+        return identified
+    }
+
+    private struct LineSlice {
+        let startByte: Int
+        let content: String
+    }
+
+    private static func splitLinesWithUTF8Offsets(_ rawContent: String) -> [LineSlice] {
+        var slices: [LineSlice] = []
+        let scalars = rawContent.unicodeScalars
+        var lineStart = scalars.startIndex
+        var lineStartByte = 0
+        var byteCursor = 0
+        var idx = scalars.startIndex
+
+        while idx < scalars.endIndex {
+            let scalar = scalars[idx]
+            if scalar == "\r" {
+                let content = String(rawContent[lineStart..<idx])
+                slices.append(LineSlice(startByte: lineStartByte, content: content))
+                let nextIdx = scalars.index(after: idx)
+                if nextIdx < scalars.endIndex && scalars[nextIdx] == "\n" {
+                    byteCursor += 2
+                    idx = scalars.index(after: nextIdx)
+                } else {
+                    byteCursor += 1
+                    idx = nextIdx
+                }
+                lineStart = idx
+                lineStartByte = byteCursor
+            } else if scalar == "\n" {
+                let content = String(rawContent[lineStart..<idx])
+                slices.append(LineSlice(startByte: lineStartByte, content: content))
+                byteCursor += 1
+                idx = scalars.index(after: idx)
+                lineStart = idx
+                lineStartByte = byteCursor
+            } else {
+                byteCursor += scalar.utf8.count
+                idx = scalars.index(after: idx)
+            }
+        }
+
+        let trailing = String(rawContent[lineStart..<scalars.endIndex])
+        slices.append(LineSlice(startByte: lineStartByte, content: trailing))
+        return slices
     }
 
     /// Strips dangerous URI schemes (`javascript:`, `data:`, `file:`, `vbscript:`, `blob:`,

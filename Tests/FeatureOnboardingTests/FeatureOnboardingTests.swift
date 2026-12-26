@@ -230,6 +230,18 @@ private struct MockOIDCLauncher: OIDCAuthLauncherProtocol {
     }
 }
 
+private struct MockLANDiscoveryBrowser: LANDiscoveryBrowserProtocol {
+    let workspaces: [DiscoveredLANWorkspace]
+
+    func discoverWorkspaces() -> AsyncStream<[DiscoveredLANWorkspace]> {
+        let snapshot = workspaces
+        return AsyncStream { continuation in
+            continuation.yield(snapshot)
+            continuation.finish()
+        }
+    }
+}
+
 // MARK: - Tests
 
 @Suite("FeatureOnboarding ViewModel")
@@ -571,6 +583,116 @@ struct FeatureOnboardingTests {
         #expect(exchangeReq.codeVerifier == "verifier_abc")
         #expect(authenticated?.name == "Enterprise Org")
         #expect(vm.hasPendingOIDCSession == false)
+    }
+
+    @MainActor
+    @Test("Full fdb://pair URI pasted into input verifies QR SPKI match, blocks QR SPKI mismatch, and enforces hardBlockBelow skew")
+    func pastedPairURIQRFingerprintVerificationAndSkewGate() async throws {
+        let api = MockOnboardingAPIClient()
+        let vault = MockCredentialVault()
+        let cache = MockOfflineCache()
+        let registrar = MockSPKIRegistrar()
+
+        let lanOrigin = "https://office-lan.local:8443"
+        let qrPin = "sha256/QREXPECTEDPIN5555555555555555555555555555555="
+        let attackerPin = "sha256/ATTACKERMITMPIN66666666666666666666666666666="
+
+        // 1. Pasting full fdb://pair URI when server presents MITM / mismatched certificate blocks trust
+        await api.setCapabilities([
+            .failure(FDBAppError.tlsError(detail: "untrusted_certificate host=office-lan.local subject=MITM spki=\(attackerPin)")),
+        ])
+        let vmMismatch = OnboardingViewModel(
+            apiClient: api,
+            credentialVault: vault,
+            offlineCacheStore: cache,
+            spkiPinRegistrar: registrar
+        )
+        vmMismatch.pairCodeInput = "fdb://pair?origin=https%3A%2F%2Foffice-lan.local%3A8443&code=PAIR-MITM&spki=sha256%2FQREXPECTEDPIN5555555555555555555555555555555%3D"
+        await vmMismatch.previewPairCode()
+
+        let mismatchPrompt = try #require(vmMismatch.untrustedCertificate)
+        #expect(mismatchPrompt.qrFingerprintVerification == .mismatched(expected: qrPin))
+        await vmMismatch.confirmTrustCertificate()
+        #expect(try await vault.readSPKIPins(for: OnboardingViewModel.deriveServerID(lanOrigin)).isEmpty)
+        #expect(vmMismatch.error?.recoveryAction == .contactAdmin)
+
+        // 2. Matching QR fingerprint marks .matched, trusts on confirm, and enforces hardBlockBelow during pair preview
+        await api.setCapabilities([
+            .failure(FDBAppError.tlsError(detail: "untrusted_certificate host=office-lan.local subject=FDBase Office spki=\(qrPin)")),
+            .success(CachedResponse(value: ServerCapabilities(serverVersion: "3.0.0", hardBlockBelow: "2.0.0"), etag: nil, notModified: false)),
+        ])
+        await api.setPreviewResult(
+            .success(
+                PairCodePreview(
+                    orgName: "办公室节点",
+                    origin: lanOrigin,
+                    username: "lin",
+                    displayName: "林工",
+                    expiresAt: "2026-12-26T12:00:00Z"
+                )
+            )
+        )
+
+        let vmMatch = OnboardingViewModel(
+            apiClient: api,
+            credentialVault: vault,
+            offlineCacheStore: cache,
+            spkiPinRegistrar: registrar,
+            clientVersion: "0.1.0"
+        )
+        await vmMatch.handleScannedOrPastedPairInput(
+            "fdb://pair?origin=https%3A%2F%2Foffice-lan.local%3A8443&code=PAIR-OK&spki=sha256%2FQREXPECTEDPIN5555555555555555555555555555555%3D"
+        )
+        let matchedPrompt = try #require(vmMatch.untrustedCertificate)
+        #expect(matchedPrompt.qrFingerprintVerification == .matched)
+
+        await vmMatch.confirmTrustCertificate()
+        #expect(try await vault.readSPKIPins(for: OnboardingViewModel.deriveServerID(lanOrigin)) == [qrPin])
+        // Hard-blocked by server capabilities -> pairConfirmation MUST NOT open
+        #expect(vmMatch.isHardBlocked == true)
+        #expect(vmMatch.pairConfirmation == nil)
+    }
+
+    @MainActor
+    @Test("Bonjour LAN discovery surfaces workspaces, supports 1-tap selection, and resetForNewServer clears state")
+    func bonjourLANDiscoveryAndResetForNewServer() async throws {
+        let resolved = try #require(
+            BonjourLANDiscoveryBrowser.resolveWorkspace(
+                serviceName: "StarCore-HQ",
+                domain: "local.",
+                txt: ["org_name": "星核内网节点", "host": "starcore.local", "port": "8443"]
+            )
+        )
+        #expect(resolved.displayName == "星核内网节点")
+        #expect(resolved.origin == "https://starcore.local:8443")
+
+        let api = MockOnboardingAPIClient()
+        let vault = MockCredentialVault()
+        let cache = MockOfflineCache()
+        let lanBrowser = MockLANDiscoveryBrowser(workspaces: [resolved])
+        await api.setCapabilities([
+            .success(CachedResponse(value: ServerCapabilities(serverVersion: "0.6.0"), etag: nil, notModified: false)),
+        ])
+
+        let vm = OnboardingViewModel(
+            apiClient: api,
+            credentialVault: vault,
+            offlineCacheStore: cache,
+            lanDiscoveryBrowser: lanBrowser
+        )
+        vm.startLANDiscovery()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        #expect(vm.discoveredLANWorkspaces == [resolved])
+
+        await vm.selectDiscoveredWorkspace(resolved)
+        #expect(vm.normalizedServerURL == "https://starcore.local:8443")
+        #expect(vm.capabilities?.serverVersion == "0.6.0")
+
+        vm.resetForNewServer()
+        #expect(vm.serverURLInput.isEmpty)
+        #expect(vm.normalizedServerURL == nil)
+        #expect(vm.capabilities == nil)
+        vm.stopLANDiscovery()
     }
 
     @MainActor

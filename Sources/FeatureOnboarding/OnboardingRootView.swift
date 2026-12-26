@@ -3,9 +3,9 @@ import SwiftUI
 import ToneIR
 import ToneUI
 
-/// Pure Tone UI v1.3 Onboarding flow supporting server discovery, version skew gate,
-/// password login, enterprise OIDC PKCE, two-step anti-CSRF `fdb://pair` confirmation,
-/// and TOFU / certificate fingerprint rotation.
+/// Pure Tone UI v1.3 Onboarding flow supporting Bonjour LAN discovery, VisionKit QR pairing,
+/// version skew gate, password login, enterprise OIDC, two-step anti-CSRF `fdb://pair` confirmation,
+/// and QR-verified TOFU / certificate fingerprint rotation.
 public struct OnboardingRootView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
@@ -51,6 +51,7 @@ public struct OnboardingRootView: View {
 private struct OnboardingContentView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     @Bindable var viewModel: OnboardingViewModel
     let canNavigateBack: Bool
@@ -68,6 +69,16 @@ private struct OnboardingContentView: View {
                             action: onNavigateBack
                         )
                     }
+                },
+                trailing: {
+                    if !viewModel.isHardBlocked {
+                        ToneIconButton(
+                            systemImage: "qrcode.viewfinder",
+                            accessibilityLabel: "扫码连接工作区"
+                        ) {
+                            viewModel.openQRScanner()
+                        }
+                    }
                 }
             )
 
@@ -75,7 +86,14 @@ private struct OnboardingContentView: View {
                 VStack(alignment: .leading, spacing: ToneTokens.Spacing.sectionGap) {
                     if let error = viewModel.error {
                         ToneHumanErrorView(error: error) {
-                            viewModel.clearError()
+                            let shouldRetry = error.isRetryable
+                                || error.recoveryAction == .retry
+                                || error.recoveryAction == .checkNetwork
+                            if shouldRetry {
+                                Task { await viewModel.retryLastFailedAction() }
+                            } else {
+                                viewModel.clearError()
+                            }
                         }
                     }
 
@@ -86,7 +104,15 @@ private struct OnboardingContentView: View {
                     }
 
                     if let capabilities = viewModel.capabilities, !viewModel.isHardBlocked {
-                        authenticationSection(capabilities: capabilities)
+                        if capabilities.setupRequired {
+                            ToneInlineBanner(
+                                title: "工作区尚未完成初始化",
+                                message: "请联系团队管理员在桌面端或网页端完成首次初始化设置后再登录。",
+                                tone: .warning
+                            )
+                        } else {
+                            authenticationSection(capabilities: capabilities)
+                        }
                     }
 
                     if !viewModel.isHardBlocked {
@@ -102,6 +128,15 @@ private struct OnboardingContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.colors.bg.color(for: colorScheme))
+        .onAppear {
+            if canNavigateBack && viewModel.authenticatedProfile != nil {
+                viewModel.resetForNewServer()
+            }
+            viewModel.startLANDiscovery()
+        }
+        .onDisappear {
+            viewModel.stopLANDiscovery()
+        }
         .sheet(isPresented: $viewModel.isPresentingQRScanner) {
             PairQRScannerSheet(
                 error: viewModel.qrScannerError,
@@ -154,9 +189,57 @@ private struct OnboardingContentView: View {
                         .toneFont(.lg, weight: .semibold)
                         .foregroundStyle(theme.colors.ink.color(for: colorScheme))
 
-                    Text("输入团队提供的工作区网址以检测可用的登录方式。")
+                    Text("输入团队提供的工作区网址、选择局域网服务或扫码快速连接。")
                         .toneFont(.caption, weight: .regular)
-                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                        .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
+                }
+
+                if !viewModel.discoveredLANWorkspaces.isEmpty {
+                    VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
+                        Text("附近发现的工作区")
+                            .toneFont(.xs, weight: .medium)
+                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
+
+                        ForEach(viewModel.discoveredLANWorkspaces) { workspace in
+                            Button {
+                                Task { await viewModel.selectDiscoveredWorkspace(workspace) }
+                            } label: {
+                                HStack(spacing: ToneTokens.Spacing.space3) {
+                                    Image(systemName: "wifi")
+                                        .font(.system(size: ToneTokens.TouchTargets.iconMd, weight: .medium))
+                                        .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
+                                        .accessibilityHidden(true)
+
+                                    VStack(alignment: .leading, spacing: ToneTokens.Spacing.space0_5) {
+                                        Text(workspace.displayName)
+                                            .toneFont(.sm, weight: .semibold)
+                                            .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                                            .lineLimit(1)
+                                        Text(workspace.hostLabel)
+                                            .toneFont(.xs, weight: .regular)
+                                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
+                                            .lineLimit(1)
+                                    }
+
+                                    Spacer()
+
+                                    Image(systemName: "arrow.right.circle")
+                                        .font(.system(size: ToneTokens.TouchTargets.iconMd, weight: .regular))
+                                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                                }
+                                .padding(.horizontal, ToneTokens.Spacing.space3)
+                                .frame(minHeight: ToneTokens.TouchTargets.iosMinPt)
+                                .background(theme.colors.bgSubtle.color(for: colorScheme))
+                                .toneClipped(.md)
+                                .toneBorder(
+                                    theme.colors.borderColor(subtle: false, for: colorScheme, contrast: colorSchemeContrast),
+                                    radius: ToneTokens.Radii.md,
+                                    lineWidth: 1.0
+                                )
+                            }
+                            .buttonStyle(TonePressButtonStyle(pressedScale: ToneMotion.pressScaleCard))
+                        }
+                    }
                 }
 
                 ToneTextField(
@@ -280,13 +363,16 @@ private struct OnboardingContentView: View {
     private var pairCodeSection: some View {
         ToneCard {
             VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
-                Text("使用配对码快速连接")
-                    .toneFont(.base, weight: .semibold)
-                    .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                HStack(spacing: ToneTokens.Spacing.space2) {
+                    Text("扫码或使用配对码快速连接")
+                        .toneFont(.base, weight: .semibold)
+                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                    Spacer()
+                }
 
-                Text("扫描电脑端显示的配对二维码，或输入一次性配对码，核对工作区信息后即可安全连接。")
+                Text("扫描电脑端显示的配对二维码，或输入一次性配对码与完整配对链接，核对工作区信息后即可安全连接。")
                     .toneFont(.caption, weight: .regular)
-                    .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                    .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
 
                 ToneButton(
                     "扫描配对二维码",
@@ -302,9 +388,10 @@ private struct OnboardingContentView: View {
                 ToneDivider(subtle: true)
 
                 ToneTextField(
-                    label: "一次性配对码",
-                    placeholder: "输入配对码",
-                    text: $viewModel.pairCodeInput
+                    label: "一次性配对码或配对链接",
+                    placeholder: "输入配对码或粘贴配对链接",
+                    text: $viewModel.pairCodeInput,
+                    accessibilityIdentifier: "onboarding_pair_code_input"
                 )
                 .autocorrectionDisabled()
                 #if os(iOS)
@@ -315,7 +402,8 @@ private struct OnboardingContentView: View {
                     "核对配对信息",
                     variant: .secondary,
                     isLoading: viewModel.isPreviewingPair,
-                    fullWidth: true
+                    fullWidth: true,
+                    accessibilityIdentifier: "onboarding_preview_pair_btn"
                 ) {
                     Task { await viewModel.previewPairCode() }
                 }
@@ -347,7 +435,7 @@ private struct OnboardingContentView: View {
 
                         Text("仅包含脱敏后的稳定性诊断与匿名版本信息，不包含任何业务数据或账号凭据。")
                             .toneFont(.xs, weight: .regular)
-                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                             .multilineTextAlignment(.leading)
                     }
 
@@ -444,25 +532,60 @@ private struct CertificateTrustSheet: View {
     let onTrust: () -> Void
     let onCancel: () -> Void
 
+    private var isBlockedByQRMismatch: Bool {
+        if case .mismatched = prompt.qrFingerprintVerification {
+            return true
+        }
+        return false
+    }
+
     var body: some View {
         ToneSheet(
             title: prompt.isPinMismatch ? "服务器安全指纹已变更" : "核对私有服务器证书",
             onClose: onCancel
         ) {
             VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
-                ToneInlineBanner(
-                    title: prompt.isPinMismatch ? "安全指纹与之前记录不一致" : "该工作区使用私有安全证书",
-                    message: prompt.isPinMismatch
-                        ? "请先向管理员确认服务器是否刚刚更新了证书，确认无误后再信任新指纹。"
-                        : "请与团队管理员核对下方证书指纹，确认属于您的私有工作区后再继续。",
-                    tone: prompt.isPinMismatch ? .danger : .warning
-                )
+                switch prompt.qrFingerprintVerification {
+                case .matched:
+                    ToneInlineBanner(
+                        title: "证书安全指纹已与配对二维码核对一致",
+                        message: "当前私有服务器的证书指纹与您扫描的工作区配对二维码完全匹配，可安全信任。",
+                        tone: .success
+                    )
+
+                case let .mismatched(expected):
+                    ToneInlineBanner(
+                        title: "服务器证书指纹与配对二维码不一致",
+                        message: "当前网络返回的证书与配对二维码记录的指纹不匹配，已阻止连接，请联系管理员核实。",
+                        tone: .danger
+                    )
+                    ToneL2Disclosure(
+                        title: "查看配对二维码中的期望指纹",
+                        copyPayload: expected,
+                        copyLabel: "复制期望指纹"
+                    ) {
+                        Text(expected)
+                            .toneFont(.code, weight: .regular)
+                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                case .none:
+                    ToneInlineBanner(
+                        title: prompt.isPinMismatch ? "安全指纹与之前记录不一致" : "该工作区使用私有安全证书",
+                        message: prompt.isPinMismatch
+                            ? "请先向管理员确认服务器是否刚刚更新了证书，确认无误后再信任新指纹。"
+                            : "请与团队管理员核对下方证书指纹，确认属于您的私有工作区后再继续。",
+                        tone: prompt.isPinMismatch ? .danger : .warning
+                    )
+                }
 
                 ToneL2Disclosure(
-                    title: "查看新证书安全指纹",
+                    title: "查看当前服务器证书安全指纹",
                     initiallyExpanded: true,
                     copyPayload: prompt.actualFingerprint,
-                    copyLabel: "复制新指纹"
+                    copyLabel: "复制证书指纹"
                 ) {
                     VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
                         Text("主机：\(prompt.host)")
@@ -480,17 +603,19 @@ private struct CertificateTrustSheet: View {
                 }
 
                 VStack(spacing: ToneTokens.Spacing.space2) {
-                    ToneButton(
-                        prompt.isPinMismatch ? "确认信任新指纹" : "信任并继续",
-                        variant: .primary,
-                        fullWidth: true
-                    ) {
-                        onTrust()
+                    if !isBlockedByQRMismatch {
+                        ToneButton(
+                            prompt.isPinMismatch ? "确认信任新指纹" : "信任并继续",
+                            variant: .primary,
+                            fullWidth: true
+                        ) {
+                            onTrust()
+                        }
                     }
 
                     ToneButton(
                         "取消连接",
-                        variant: .secondary,
+                        variant: isBlockedByQRMismatch ? .primary : .secondary,
                         fullWidth: true
                     ) {
                         onCancel()

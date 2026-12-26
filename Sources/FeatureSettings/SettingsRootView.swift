@@ -4,7 +4,7 @@ import ToneIR
 import ToneUI
 
 /// Pure Tone UI v1.3 settings view hosting workspace switching, Light/Dark/System theme picker,
-/// active sessions management, clean logout, and collapsible L2 diagnostics.
+/// active sessions management, two-step confirmed logout with offline draft protection, and collapsible L2 diagnostics.
 public struct SettingsRootView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
@@ -38,6 +38,7 @@ public struct SettingsRootView: View {
 private struct SettingsContentView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     @Bindable var viewModel: SettingsViewModel
 
@@ -61,7 +62,13 @@ private struct SettingsContentView: View {
                 VStack(alignment: .leading, spacing: ToneTokens.Spacing.sectionGap) {
                     if let error = viewModel.error {
                         ToneHumanErrorView(error: error) {
+                            let shouldReload = error.isRetryable
+                                || error.recoveryAction == .retry
+                                || error.recoveryAction == .checkNetwork
                             viewModel.clearError()
+                            if shouldReload {
+                                Task { await viewModel.load() }
+                            }
                         }
                     }
 
@@ -87,6 +94,28 @@ private struct SettingsContentView: View {
                 await viewModel.load()
             }
         }
+        .sheet(isPresented: $viewModel.isShowingLogoutConfirmation) {
+            ToneConfirmationSheet(
+                title: "退出当前工作区",
+                message: "退出后将清除本机保存的该工作区登录凭证与离线缓存记录。",
+                warningTitle: viewModel.pendingOfflineDraftCount > 0
+                    ? "尚有 \(viewModel.pendingOfflineDraftCount) 项离线待发送内容未同步"
+                    : nil,
+                warningMessage: viewModel.pendingOfflineDraftCount > 0
+                    ? "继续退出将永久丢弃这些尚未同步的离线草稿，建议联网同步后再退出。"
+                    : nil,
+                confirmTitle: "确认退出",
+                isDestructive: true,
+                isLoading: viewModel.isLoggingOut,
+                onConfirm: {
+                    Task { await viewModel.confirmLogout() }
+                },
+                onCancel: {
+                    viewModel.cancelLogout()
+                }
+            )
+            .presentationDetents([.medium])
+        }
     }
 
     private var workspaceSection: some View {
@@ -97,15 +126,18 @@ private struct SettingsContentView: View {
                     .foregroundStyle(theme.colors.ink.color(for: colorScheme))
 
                 if let active = viewModel.activeServer {
+                    let hostDisplay = viewModel.activeServerHostDisplay
                     HStack(spacing: ToneTokens.Spacing.space2) {
                         VStack(alignment: .leading, spacing: ToneTokens.Spacing.space0_5) {
                             Text(active.name)
                                 .toneFont(.base, weight: .semibold)
                                 .foregroundStyle(theme.colors.ink.color(for: colorScheme))
-                            Text(active.baseURL)
-                                .toneFont(.xs, weight: .regular)
-                                .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
-                                .lineLimit(1)
+                            if !hostDisplay.isEmpty && hostDisplay.lowercased() != active.name.lowercased() {
+                                Text(hostDisplay)
+                                    .toneFont(.xs, weight: .regular)
+                                    .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
+                                    .lineLimit(1)
+                            }
                         }
                         Spacer()
                         ToneBadge("当前", tone: .neutral)
@@ -118,7 +150,7 @@ private struct SettingsContentView: View {
                     VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
                         Text("切换其他工作区")
                             .toneFont(.xs, weight: .medium)
-                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
 
                         ForEach(otherServers) { server in
                             Button {
@@ -178,20 +210,22 @@ private struct SettingsContentView: View {
                 .toneFont(.sm, weight: isSelected ? .semibold : .medium)
                 .foregroundStyle(
                     isSelected
-                        ? theme.colors.inkOnPrimary.color(for: colorScheme)
+                        ? theme.colors.ink.color(for: colorScheme)
                         : theme.colors.inkSecondary.color(for: colorScheme)
                 )
                 .frame(maxWidth: .infinity, minHeight: ToneTokens.TouchTargets.iosMinPt)
                 .background(
                     isSelected
-                        ? theme.colors.primary.color(for: colorScheme)
+                        ? theme.colors.bgSelected.color(for: colorScheme)
                         : theme.colors.bgSubtle.color(for: colorScheme)
                 )
                 .toneClipped(.md)
                 .toneBorder(
-                    isSelected ? .clear : theme.colors.border.color(for: colorScheme),
+                    isSelected
+                        ? theme.colors.borderStrong.color(for: colorScheme)
+                        : theme.colors.borderColor(subtle: false, for: colorScheme, contrast: colorSchemeContrast),
                     radius: ToneTokens.Radii.md,
-                    lineWidth: isSelected ? 0.0 : 1.0
+                    lineWidth: isSelected ? 1.5 : 1.0
                 )
                 .contentShape(ToneShapes.rect(.md))
         }
@@ -202,7 +236,12 @@ private struct SettingsContentView: View {
     }
 
     private var sessionsSection: some View {
-        ToneCard {
+        let sessionsWithIP = viewModel.sessions.filter {
+            guard let ip = $0.ipAddr?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+            return !ip.isEmpty
+        }
+
+        return ToneCard {
             VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
                 Text("已登录设备")
                     .toneFont(.lg, weight: .semibold)
@@ -225,6 +264,7 @@ private struct SettingsContentView: View {
                             if index > 0 {
                                 ToneDivider(subtle: true)
                             }
+                            let isRevoking = viewModel.revokingSessionIDs.contains(session.id)
                             HStack(alignment: .center, spacing: ToneTokens.Spacing.space3) {
                                 VStack(alignment: .leading, spacing: ToneTokens.Spacing.space0_5) {
                                     Text(session.displayClientLabel)
@@ -232,11 +272,10 @@ private struct SettingsContentView: View {
                                         .foregroundStyle(theme.colors.ink.color(for: colorScheme))
 
                                     let timeText = HumanFormat.relativeTime(from: session.lastSeenAt ?? session.createdAt)
-                                    let subtitle = HumanFormat.joinCalm([session.ipAddr ?? "", timeText])
-                                    if !subtitle.isEmpty {
-                                        Text(subtitle)
+                                    if !timeText.isEmpty {
+                                        Text(timeText)
                                             .toneFont(.xs, weight: .regular, monospacedDigits: true)
-                                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                                     }
                                 }
 
@@ -245,8 +284,31 @@ private struct SettingsContentView: View {
                                 if session.current {
                                     ToneBadge("当前设备", tone: .neutral)
                                 } else {
-                                    ToneButton("下线", variant: .dangerOutline) {
+                                    ToneButton(
+                                        "下线",
+                                        variant: .dangerOutline,
+                                        isLoading: isRevoking,
+                                        isDisabled: isRevoking
+                                    ) {
                                         Task { await viewModel.revokeSession(session.id) }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !sessionsWithIP.isEmpty {
+                            ToneL2Disclosure(title: "查看设备网络记录") {
+                                VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
+                                    ForEach(sessionsWithIP) { session in
+                                        HStack {
+                                            Text(session.displayClientLabel)
+                                                .toneFont(.xs, weight: .medium)
+                                                .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
+                                            Spacer()
+                                            Text(session.ipAddr ?? "—")
+                                                .toneFont(.code, weight: .regular, monospacedDigits: true)
+                                                .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                                        }
                                     }
                                 }
                             }
@@ -256,7 +318,6 @@ private struct SettingsContentView: View {
             }
         }
     }
-
 
     private var helpFeedbackSection: some View {
         ToneCard {
@@ -315,7 +376,10 @@ private struct SettingsContentView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("附带脱敏后的版本与诊断信息")
+                .accessibilityValue(viewModel.feedbackIncludeDiagnostics ? "已勾选" : "未勾选")
+                .accessibilityIdentifier("settings_feedback_include_diagnostics")
 
+                // Single Primary CTA in viewport (P0-05)
                 ToneButton(
                     "提交反馈",
                     variant: .primary,
@@ -371,7 +435,7 @@ private struct SettingsContentView: View {
                     }
                     Spacer()
                     ToneButton(
-                        "重置匿名 ID",
+                        "重置匿名标识",
                         variant: .secondary,
                         accessibilityIdentifier: "settings_reset_install_id_btn"
                     ) {
@@ -424,6 +488,9 @@ private struct SettingsContentView: View {
                 diagnosticRow(label: "客户端版本", value: viewModel.appVersion)
                 diagnosticRow(label: "服务端版本", value: viewModel.serverVersion.isEmpty ? "—" : viewModel.serverVersion)
                 diagnosticRow(label: "协议版本", value: viewModel.apiVersion)
+                if let baseURL = viewModel.activeServer?.baseURL, !baseURL.isEmpty {
+                    diagnosticRow(label: "连接源地址", value: baseURL)
+                }
 
                 if !viewModel.diagnosticSummary.isEmpty {
                     ToneDivider(subtle: true)
@@ -446,6 +513,7 @@ private struct SettingsContentView: View {
             Text(value)
                 .toneFont(.xs, weight: .regular, monospacedDigits: true)
                 .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                .lineLimit(1)
         }
     }
 
@@ -458,7 +526,7 @@ private struct SettingsContentView: View {
             fullWidth: true,
             accessibilityIdentifier: "settings_logout_btn"
         ) {
-            Task { await viewModel.logout() }
+            Task { await viewModel.requestLogout() }
         }
     }
 }

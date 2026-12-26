@@ -5,6 +5,7 @@ import Testing
 
 private actor MockApprovalsAPIClient: FDBAPIClientProtocol {
     var listResult: Result<[ApprovalItem], any Error> = .success([])
+    var countSummary = ApprovalCountSummary()
     var detailResult: Result<ApprovalItem, any Error> = .failure(FDBAppError.httpStatus(404))
     var timelineResult: Result<[ApprovalTimelineEntry], any Error> = .success([])
     var decideResult: Result<DecideApprovalResponse, any Error> = .failure(FDBAppError.httpStatus(500))
@@ -12,8 +13,10 @@ private actor MockApprovalsAPIClient: FDBAPIClientProtocol {
     var lastDecision: ApprovalDecision?
     var lastIdempotencyKey: String?
     var decideCallCount = 0
+    var fetchCountCalls = 0
 
     func setListResult(_ result: Result<[ApprovalItem], any Error>) { listResult = result }
+    func setCountSummary(_ summary: ApprovalCountSummary) { countSummary = summary }
     func setDetailResult(_ result: Result<ApprovalItem, any Error>) { detailResult = result }
     func setTimelineResult(_ result: Result<[ApprovalTimelineEntry], any Error>) { timelineResult = result }
     func setDecideResult(_ result: Result<DecideApprovalResponse, any Error>) { decideResult = result }
@@ -58,7 +61,10 @@ private actor MockApprovalsAPIClient: FDBAPIClientProtocol {
     func listApprovals(endpoint: ServerEndpoint, status: String?, spaceSlug: String?, limit: Int?, offset: Int?) async throws -> [ApprovalItem] {
         try listResult.get()
     }
-    func fetchApprovalCount(endpoint: ServerEndpoint, status: String?, spaceSlug: String?) async throws -> ApprovalCountSummary { ApprovalCountSummary() }
+    func fetchApprovalCount(endpoint: ServerEndpoint, status: String?, spaceSlug: String?) async throws -> ApprovalCountSummary {
+        fetchCountCalls += 1
+        return countSummary
+    }
     func fetchApproval(endpoint: ServerEndpoint, approvalID: String) async throws -> ApprovalItem {
         try detailResult.get()
     }
@@ -182,6 +188,8 @@ struct FeatureApprovalsTests {
         #expect(await api.lastDecision?.note == "同意按季度政策执行")
         #expect(vm.selectedApproval?.status == .approved)
         #expect(vm.feedbackMessage == "已批准该项申请")
+        #expect(vm.completedDecisionCounter == 1)
+        #expect(vm.lastCompletedDecisionAction == .approve)
         #expect(lastPendingCount == 0)
     }
 
@@ -217,5 +225,68 @@ struct FeatureApprovalsTests {
 
         #expect(vm.error?.title == "该审批已被处理")
         #expect(vm.selectedApproval?.status == .pending)
+    }
+
+    @MainActor
+    @Test("Surfaces calm retryable HumanError when biometric verification fails, queries authoritative count on deep-linked decision, and extracts DiffReviewBlock")
+    func biometricFailureFeedbackDeepLinkedCountAndDiffExtraction() async throws {
+        let api = MockApprovalsAPIClient()
+        let cache = MockApprovalsCache()
+        let failingBiometric = MockBiometricAuth(shouldSucceed: false)
+        var reportedPending: Int?
+
+        let deepLinkedItem = ApprovalItem(
+            id: "appr_deep_9",
+            title: "调整合同信用额度",
+            riskLevel: .l3,
+            status: .pending,
+            scope: ["finance:write", "contract:approve"],
+            payload: [
+                "before": .object(["credit_limit": .string("100,000"), "tier": .string("Standard")]),
+                "after": .object(["credit_limit": .string("250,000"), "tier": .string("Enterprise")]),
+            ],
+            expiresAt: "2026-12-26T02:00:00Z"
+        )
+
+        // Check DiffReviewBlock & expiry extraction
+        let diffBlock = try #require(ApprovalsViewModel.extractDiffReviewBlock(from: deepLinkedItem))
+        #expect(diffBlock.blockType == .diffReviewBlock)
+        #expect(diffBlock.items.count == 2)
+
+        let refNow = try #require(HumanFormat.parseISO8601("2026-12-26T01:30:00Z"))
+        let expiryBadge = try #require(ApprovalsViewModel.formattedExpiryBadge(expiresAt: deepLinkedItem.expiresAt, now: refNow))
+        #expect(expiryBadge.isUrgent == true)
+        #expect(expiryBadge.label.contains("30"))
+
+        await api.setDetailResult(.success(deepLinkedItem))
+        await api.setCountSummary(ApprovalCountSummary(count: 4, pending: 4))
+        await api.setDecideResult(.success(DecideApprovalResponse(id: "appr_deep_9", status: .approved)))
+
+        // 1. Biometric failure MUST surface calm retryable HumanError instead of silently returning
+        let vmFailBio = ApprovalsViewModel(
+            endpoint: endpoint,
+            apiClient: api,
+            offlineCacheStore: cache,
+            biometricAuth: failingBiometric
+        )
+        await vmFailBio.openApprovalDetail(approvalID: "appr_deep_9")
+        await vmFailBio.requestDecision(.approve)
+        #expect(await api.decideCallCount == 0)
+        #expect(vmFailBio.error?.title == "未完成身份验证")
+        #expect(vmFailBio.error?.isRetryable == true)
+
+        // 2. Deep-linked decision (list never loaded) queries fetchApprovalCount so remaining 4 pending items stay accurate
+        let passingBiometric = MockBiometricAuth(shouldSucceed: true)
+        let vmDeep = ApprovalsViewModel(
+            endpoint: endpoint,
+            apiClient: api,
+            offlineCacheStore: cache,
+            biometricAuth: passingBiometric,
+            onPendingCountChanged: { reportedPending = $0 }
+        )
+        await vmDeep.openApprovalDetail(approvalID: "appr_deep_9")
+        await vmDeep.requestDecision(.approve)
+        #expect(await api.fetchCountCalls == 1)
+        #expect(reportedPending == 4)
     }
 }

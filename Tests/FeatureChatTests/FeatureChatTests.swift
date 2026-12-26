@@ -2,6 +2,7 @@ import FDBCore
 import FeatureChat
 import Foundation
 import Testing
+import ToneIR
 import ToneUI
 
 private actor MockChatAPIClient: FDBAPIClientProtocol {
@@ -15,6 +16,7 @@ private actor MockChatAPIClient: FDBAPIClientProtocol {
     )
     var markedReadSeqs: [Int64] = []
     var stopCallCount = 0
+    var sendPayloads: [String] = []
     var triggerRunPrompts: [String] = []
     var canceledRunIDs: [String] = []
     var binaryByKey: [String: SpaceBinaryFile] = [:]
@@ -90,7 +92,8 @@ private actor MockChatAPIClient: FDBAPIClientProtocol {
     }
 
     func sendMessage(endpoint: ServerEndpoint, conversationID: String, request: SendMessageRequest) async throws -> SendMessageResult {
-        try sendResult.get()
+        sendPayloads.append(request.content)
+        return try sendResult.get()
     }
 
     func triggerConversationAgentRun(
@@ -132,8 +135,12 @@ private actor MockChatAPIClient: FDBAPIClientProtocol {
 
 private actor MockChatOfflineCache: OfflineCacheStoreProtocol {
     var cachedMessages: [ChatMessage] = []
+    var outbox: [OutboxMutation] = []
 
-    func clearServerCache(serverID: String) async throws {}
+    func clearServerCache(serverID: String) async throws {
+        cachedMessages = []
+        outbox.removeAll { $0.serverID == serverID }
+    }
     func upsertServerProfile(_ profile: ServerProfile) async throws {}
     func listServerProfiles() async throws -> [ServerProfile] { [] }
     func getActiveServerProfile() async throws -> ServerProfile? { nil }
@@ -151,10 +158,21 @@ private actor MockChatOfflineCache: OfflineCacheStoreProtocol {
     func readApprovals(for serverID: String) async throws -> [ApprovalItem] { [] }
     func cacheBrand(_ brand: BrandConfig, etag: String?, for serverID: String) async throws {}
     func readBrand(for serverID: String) async throws -> BrandConfig? { nil }
-    func enqueueOutboxMutation(_ mutation: OutboxMutation) async throws {}
-    func listPendingOutboxMutations(for serverID: String) async throws -> [OutboxMutation] { [] }
+    func enqueueOutboxMutation(_ mutation: OutboxMutation) async throws {
+        struct InvalidUUIDKeyError: Error {}
+        guard UUID(uuidString: mutation.idempotencyKey) != nil else {
+            throw InvalidUUIDKeyError()
+        }
+        outbox.removeAll { $0.idempotencyKey == mutation.idempotencyKey }
+        outbox.append(mutation)
+    }
+    func listPendingOutboxMutations(for serverID: String) async throws -> [OutboxMutation] {
+        outbox.filter { $0.serverID == serverID }
+    }
     func recordOutboxFailure(idempotencyKey: String, lastError: String?) async throws {}
-    func removeOutboxMutation(idempotencyKey: String) async throws {}
+    func removeOutboxMutation(idempotencyKey: String) async throws {
+        outbox.removeAll { $0.idempotencyKey == idempotencyKey }
+    }
 }
 
 private final class MockChatSSEClient: FDBSSEClientProtocol, Sendable {
@@ -293,6 +311,7 @@ struct FeatureChatTests {
 
         #expect(vm.title == "季度分析")
         #expect(vm.isStreaming == false)
+        #expect(vm.streamingTurn == nil)
         #expect(vm.messages.count == 2)
 
         let assistant = try #require(vm.messages.last?.message)
@@ -500,6 +519,195 @@ struct FeatureChatTests {
         await vm.sendMessage()
         #expect(vm.messages.isEmpty)
         #expect(vm.composerInput == "不会被发送")
+    }
+
+    @MainActor
+    @Test("120Hz StreamingTurnBuffer coalesces bursts of rapid deltas, freezes Markdown blocks, preserves stable uiID across message.created, and retains inlineToneIR across reload")
+    func streamingTurnCoalescingStableIdentityAndToneIRPersistence() async throws {
+        let api = MockChatAPIClient()
+        let cache = MockChatOfflineCache()
+
+        let vm = ChatViewModel(
+            endpoint: endpoint,
+            conversationID: "conv_120hz",
+            apiClient: api,
+            sseClient: MockChatSSEClient(),
+            offlineCacheStore: cache,
+            readReceiptDebounceNanoseconds: 0,
+            streamCoalesceNanoseconds: 50_000_000
+        )
+
+        // Seed 1 historical message — its array MUST NOT mutate while 60 deltas arrive
+        await api.setMessagesResult(
+            .success([
+                ChatMessage(id: "m_hist_1", conversationID: "conv_120hz", role: .user, content: "生成代码与指标", seq: 1),
+            ])
+        )
+        await vm.loadMessages()
+        #expect(vm.messages.count == 1)
+
+        // Burst 60 rapid text deltas + thinking deltas synchronously inside a single frame window
+        await vm.handleSSEFrame(
+            SSEFrame(id: "2", event: "thinking_delta", data: #"{"data":{"run_id":"r_120","delta":"先整理结构，"}}"#, seq: 2)
+        )
+        await vm.handleSSEFrame(
+            SSEFrame(id: "3", event: "thinking_delta", data: #"{"data":{"run_id":"r_120","delta":"再输出代码示例。"}}"#, seq: 3)
+        )
+
+        let turn = try #require(vm.streamingTurn)
+        let initialTurnUUID = turn.turnUUID
+
+        let markdownPieces: [String] = [
+            "## 执行摘要\n\n",
+            "核心服务运行平稳。\n\n",
+            "```swift\n",
+            "let status = 200\n",
+            "```\n\n",
+            "| 指标 | 数值 |\n",
+            "| --- | ---: |\n",
+            "| 延迟 | 12ms |\n",
+        ] + Array(repeating: "补充说明。", count: 52)
+
+        for (idx, piece) in markdownPieces.enumerated() {
+            let escaped = piece
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\n", with: "\\n")
+            await vm.handleSSEFrame(
+                SSEFrame(
+                    id: "\(10 + idx)",
+                    event: "text_delta",
+                    data: #"{"data":{"run_id":"r_120","delta":"\#(escaped)"}}"#,
+                    seq: Int64(10 + idx)
+                )
+            )
+        }
+
+        // Historical `messages` array untouched during active streaming
+        #expect(vm.messages.count == 1)
+        #expect(turn.rawDeltaIngressCount == 62)
+        // Because all 62 deltas arrived inside the 50ms window, 0 or 1 flush has occurred so far
+        #expect(turn.coalescedFlushCount <= 2)
+
+        // Attach inline ToneIR card + server message.created ID transition
+        let toneIRFrame = #"{"data":{"run_id":"r_120","document":{"schema_version":"tone.blocks/v1","blocks":[{"id":"ms_1","type":"MetricStrip","items":[{"label":"吞吐","value":"98%"}]}]}}}"#
+        await vm.handleSSEFrame(SSEFrame(id: "80", event: "tone_ir", data: toneIRFrame, seq: 80))
+        await vm.handleSSEFrame(
+            SSEFrame(
+                id: "81",
+                event: "message.created",
+                data: #"{"data":{"id":502,"seq":2,"sender_type":"agent","run_id":"r_120","content_md":"ignored_because_deltas_exist"}}"#,
+                seq: 81
+            )
+        )
+        #expect(vm.streamingTurn?.turnUUID == initialTurnUUID)
+        #expect(vm.streamingTurn?.serverMessageID == "502")
+
+        await vm.handleSSEFrame(
+            SSEFrame(id: "82", event: "run.completed", data: #"{"data":{"message_id":502,"seq":2,"run_id":"r_120"}}"#, seq: 82)
+        )
+
+        #expect(vm.streamingTurn == nil)
+        #expect(vm.messages.count == 2)
+        let finalizedItem = try #require(vm.messages.last)
+        // Stable SwiftUI bubble identity preserved across stream -> finalization
+        #expect(finalizedItem.id == initialTurnUUID)
+        #expect(finalizedItem.message.id == "502")
+        #expect(finalizedItem.message.thinking == "先整理结构，再输出代码示例。")
+        #expect(finalizedItem.validatedToneIR != nil)
+        #expect(finalizedItem.markdownBlocks.contains {
+            if case .codeBlock(language: "swift", code: "let status = 200") = $0.block {
+                return true
+            }
+            return false
+        })
+        #expect(finalizedItem.markdownBlocks.contains {
+            if case .table = $0.block { return true }
+            return false
+        })
+
+        // Simulate server reload where listMessages returns plain ChatMessage without inlineToneIR;
+        // ChatViewModel restores cached inlineToneIR by message ID / seq
+        await api.setMessagesResult(.success(vm.messages.map(\.message)))
+        await vm.loadMessages()
+        #expect(vm.messages.last?.inlineToneIR?.blocks.first?.id == "ms_1")
+    }
+
+    @MainActor
+    @Test("Offline sendMessage enqueues chatMessageDraft into Outbox, supports withdrawal, and replays automatically on reconnect")
+    func offlineOutboxDraftQueueCancelAndReplay() async throws {
+        let api = MockChatAPIClient()
+        let cache = MockChatOfflineCache()
+
+        // Network down initially
+        await api.setSendResult(.failure(FDBAppError.networkUnavailable()))
+
+        let vm = ChatViewModel(
+            endpoint: endpoint,
+            conversationID: "conv_offline",
+            apiClient: api,
+            sseClient: MockChatSSEClient(),
+            offlineCacheStore: cache,
+            readReceiptDebounceNanoseconds: 0
+        )
+
+        vm.composerInput = "草稿一：稍后撤回"
+        await vm.sendMessage()
+
+        #expect(vm.isOffline == true)
+        #expect(vm.error == nil)
+        #expect(vm.pendingOfflineDraftCount == 1)
+        let storedFirst = try await cache.listPendingOutboxMutations(for: "srv_1")
+        #expect(storedFirst.count == 1)
+        #expect(storedFirst[0].payloadJSON.contains("\"conversation_id\""))
+        #expect(storedFirst[0].payloadJSON.contains("\"optimistic_message_id\""))
+
+        // Withdraw first draft -> restores composer text when empty
+        let firstKey = try #require(vm.messages.first?.outboxIdempotencyKey)
+        #expect(UUID(uuidString: firstKey) != nil)
+        await vm.cancelOfflineDraft(idempotencyKey: firstKey)
+        #expect(vm.pendingOfflineDraftCount == 0)
+        #expect(vm.composerInput == "草稿一：稍后撤回")
+        #expect(try await cache.listPendingOutboxMutations(for: "srv_1").isEmpty)
+
+        // Enqueue a second draft while offline + seed a minimal shell-compatible snake_case row without optimistic_message_id
+        vm.composerInput = "草稿二：联网后自动发送"
+        await vm.sendMessage()
+        try await cache.enqueueOutboxMutation(
+            OutboxMutation(
+                idempotencyKey: "00000000-0000-4000-8000-000000000099",
+                serverID: "srv_1",
+                mutationType: .chatMessageDraft,
+                payloadJSON: #"{"conversation_id":"conv_offline","content":"草稿三：跨模块格式兼容"}"#,
+                createdAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000.0) + 50
+            )
+        )
+        #expect(vm.pendingOfflineDraftCount == 1)
+        #expect(vm.messages.first?.isPendingOfflineOutbox == true)
+
+        // Network recovers -> loadMessages replays pending outbox draft and clears outbox
+        await api.setMessagesResult(.success([]))
+        await api.setSendResult(
+            .success(
+                SendMessageResult(
+                    userMessage: ChatMessage(
+                        id: "srv_msg_99",
+                        conversationID: "conv_offline",
+                        role: .user,
+                        content: "草稿二：联网后自动发送",
+                        seq: 5
+                    ),
+                    lastSeq: 5
+                )
+            )
+        )
+        await vm.loadMessages()
+
+        #expect(vm.isOffline == false)
+        #expect(vm.pendingOfflineDraftCount == 0)
+        #expect(try await cache.listPendingOutboxMutations(for: "srv_1").isEmpty)
+        #expect(await api.sendPayloads.suffix(2) == ["草稿二：联网后自动发送", "草稿三：跨模块格式兼容"])
+        #expect(vm.messages.last?.message.id == "srv_msg_99")
+        #expect(vm.messages.last?.isPendingOfflineOutbox == false)
     }
 
     @MainActor

@@ -38,6 +38,7 @@ public struct HubRootView: View {
 private struct HubContentView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
     @Bindable var viewModel: HubViewModel
 
@@ -107,6 +108,7 @@ private struct HubContentView: View {
                         || !viewModel.dynamicWidgets.isEmpty
                         || !viewModel.fallbackCards.isEmpty {
                         workspaceSlotsSection
+                            .toneIRDemotePrimaryActions(viewModel.isChatAvailable)
                     }
                 }
                 .padding(.horizontal, ToneTokens.Spacing.space4)
@@ -119,11 +121,19 @@ private struct HubContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.colors.bg.color(for: colorScheme))
         .task {
-            if viewModel.conversations.isEmpty
+            if viewModel.lastSuccessfulLoadEpochMs == nil
+                && viewModel.conversations.isEmpty
                 && viewModel.spaces.isEmpty
                 && viewModel.extensionApps.isEmpty
                 && !viewModel.isLoading {
                 await viewModel.load()
+            } else {
+                await viewModel.refreshOnForegroundIfNeeded()
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                Task { await viewModel.refreshOnForegroundIfNeeded() }
             }
         }
         .sheet(item: $viewModel.selectedExtensionApp) { app in
@@ -334,6 +344,7 @@ private struct HubContentView: View {
             ToneIRActionFeedbackBanner(
                 isExecuting: viewModel.toneIRActionSession.isExecuting,
                 outcome: viewModel.toneIRActionSession.outcome,
+                exportedPayload: viewModel.toneIRActionSession.exportedPayload,
                 onOpenApproval: { approvalID in
                     viewModel.openApprovalDetail(approvalID)
                 },
@@ -402,6 +413,7 @@ private struct HubExtensionAppDetailSheet: View {
                     ToneIRActionFeedbackBanner(
                         isExecuting: viewModel.toneIRActionSession.isExecuting,
                         outcome: viewModel.toneIRActionSession.outcome,
+                        exportedPayload: viewModel.toneIRActionSession.exportedPayload,
                         onOpenApproval: { approvalID in
                             onClose()
                             viewModel.openApprovalDetail(approvalID)

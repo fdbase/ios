@@ -3,8 +3,8 @@ import SwiftUI
 import ToneIR
 import ToneUI
 
-/// Pure Tone UI v1.3 spaces explorer with directory tree drill-down, read-only file preview,
-/// global/space search, and `ui-manifest` mobile fallback summary cards.
+/// Pure Tone UI v1.3 spaces explorer with native `NavigationStack` swipe-back drill-down,
+/// virtualized `ToneMarkdownView` read-only file preview, global/space search, and `ui-manifest` slots.
 public struct SpacesRootView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
@@ -40,30 +40,148 @@ public struct SpacesRootView: View {
     }
 }
 
+private enum SpacesNavigationNode: Hashable {
+    case tree(spaceSlug: String, path: String, depth: Int)
+    case filePreview(spaceSlug: String, path: String)
+    case search(query: String, spaceSlug: String?)
+}
+
 private struct SpacesContentView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     @Bindable var viewModel: SpacesViewModel
     let initialSpaceSlug: String?
 
+    @State private var navigationStack: [SpacesNavigationNode] = []
+    @State private var isSyncingStack: Bool = false
+
     var body: some View {
+        NavigationStack(path: $navigationStack) {
+            paneContainer(for: .list)
+                #if os(iOS)
+                .toolbar(.hidden, for: .navigationBar)
+                #endif
+                .navigationDestination(for: SpacesNavigationNode.self) { node in
+                    Group {
+                        switch node {
+                        case .tree:
+                            paneContainer(for: .tree)
+                        case .filePreview:
+                            paneContainer(for: .filePreview)
+                        case .search:
+                            paneContainer(for: .search)
+                        }
+                    }
+                    #if os(iOS)
+                    .toolbar(.hidden, for: .navigationBar)
+                    #endif
+                }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.colors.bg.color(for: colorScheme))
+        .task(id: initialSpaceSlug) {
+            if viewModel.spaces.isEmpty && !viewModel.isLoading {
+                await viewModel.loadSpaces()
+            }
+            if let initialSpaceSlug, !initialSpaceSlug.isEmpty {
+                await viewModel.openSpaceBySlug(initialSpaceSlug)
+                syncStackFromViewModel()
+            }
+        }
+        .onChange(of: viewModel.pane) { _, _ in
+            syncStackFromViewModel()
+        }
+        .onChange(of: viewModel.currentPath) { _, _ in
+            syncStackFromViewModel()
+        }
+        .onChange(of: viewModel.previewFile?.path) { _, _ in
+            syncStackFromViewModel()
+        }
+        .onChange(of: viewModel.previewMedia?.filename) { _, _ in
+            syncStackFromViewModel()
+        }
+        .onChange(of: viewModel.unsupportedPreviewMetadata?.path) { _, _ in
+            syncStackFromViewModel()
+        }
+        .onChange(of: navigationStack) { oldStack, newStack in
+            guard !isSyncingStack else { return }
+            if newStack.count < oldStack.count {
+                let steps = oldStack.count - newStack.count
+                Task {
+                    for _ in 0..<steps {
+                        _ = await viewModel.navigateUp()
+                    }
+                    syncStackFromViewModel()
+                }
+            }
+        }
+    }
+
+    private func syncStackFromViewModel() {
+        let desired = buildDesiredStack()
+        guard navigationStack != desired else { return }
+        isSyncingStack = true
+        navigationStack = desired
+        Task { @MainActor in
+            isSyncingStack = false
+        }
+    }
+
+    private func buildDesiredStack() -> [SpacesNavigationNode] {
+        var stack: [SpacesNavigationNode] = []
+        if let space = viewModel.activeSpace {
+            for (depth, ancestorPath) in viewModel.pathStack.enumerated() {
+                stack.append(.tree(spaceSlug: space.slug, path: ancestorPath, depth: depth))
+            }
+            if viewModel.pane == .tree || viewModel.pane == .filePreview || viewModel.pane == .search {
+                stack.append(
+                    .tree(
+                        spaceSlug: space.slug,
+                        path: viewModel.currentPath,
+                        depth: viewModel.pathStack.count
+                    )
+                )
+            }
+            if viewModel.pane == .filePreview {
+                stack.append(
+                    .filePreview(
+                        spaceSlug: space.slug,
+                        path: viewModel.previewFile?.path
+                            ?? viewModel.unsupportedPreviewMetadata?.path
+                            ?? viewModel.previewMedia?.filename
+                            ?? ""
+                    )
+                )
+            }
+        }
+        if viewModel.pane == .search {
+            stack.append(.search(query: viewModel.searchQuery, spaceSlug: viewModel.activeSpace?.slug))
+        }
+        return stack
+    }
+
+    private func paneContainer(for targetPane: SpacesPane) -> some View {
         VStack(spacing: 0) {
             ToneHeaderBar(
-                title: headerTitle,
-                subtitle: headerSubtitle,
+                title: headerTitle(for: targetPane),
+                subtitle: headerSubtitle(for: targetPane),
                 leading: {
-                    if viewModel.pane != .list {
+                    if targetPane != .list {
                         ToneIconButton(
                             systemImage: "chevron.left",
                             accessibilityLabel: "返回上一级"
                         ) {
-                            Task { _ = await viewModel.navigateUp() }
+                            Task {
+                                _ = await viewModel.navigateUp()
+                                syncStackFromViewModel()
+                            }
                         }
                     }
                 },
                 trailing: {
-                    if viewModel.pane == .list {
+                    if targetPane == .list {
                         ToneIconButton(
                             systemImage: "arrow.clockwise",
                             accessibilityLabel: "刷新空间列表",
@@ -75,7 +193,7 @@ private struct SpacesContentView: View {
                 }
             )
 
-            if viewModel.pane != .filePreview {
+            if targetPane != .filePreview {
                 searchBar
             }
 
@@ -89,14 +207,13 @@ private struct SpacesContentView: View {
                         )
                     }
 
-                    if let error = viewModel.error {
+                    if let error = viewModel.error, viewModel.pane == targetPane {
                         ToneHumanErrorView(error: error) {
-                            viewModel.clearError()
-                            Task { await viewModel.loadSpaces() }
+                            Task { await viewModel.retryCurrentPane() }
                         }
                     }
 
-                    switch viewModel.pane {
+                    switch targetPane {
                     case .list:
                         spacesListContent
                     case .tree:
@@ -112,20 +229,11 @@ private struct SpacesContentView: View {
             }
             .scrollDismissesKeyboard(.interactively)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.colors.bg.color(for: colorScheme))
-        .task(id: initialSpaceSlug) {
-            if viewModel.spaces.isEmpty && !viewModel.isLoading {
-                await viewModel.loadSpaces()
-            }
-            if let initialSpaceSlug, !initialSpaceSlug.isEmpty {
-                await viewModel.openSpaceBySlug(initialSpaceSlug)
-            }
-        }
     }
 
-    private var headerTitle: String {
-        switch viewModel.pane {
+    private func headerTitle(for targetPane: SpacesPane) -> String {
+        switch targetPane {
         case .list:
             return "空间"
         case .tree:
@@ -140,8 +248,8 @@ private struct SpacesContentView: View {
         }
     }
 
-    private var headerSubtitle: String? {
-        switch viewModel.pane {
+    private func headerSubtitle(for targetPane: SpacesPane) -> String? {
+        switch targetPane {
         case .tree:
             return viewModel.currentPath.isEmpty ? nil : viewModel.currentPath
         case .filePreview:
@@ -178,17 +286,17 @@ private struct SpacesContentView: View {
         .padding(.top, ToneTokens.Spacing.space3)
     }
 
+    private var hasSpaceExtensions: Bool {
+        !viewModel.nativeWidgets.isEmpty
+            || !viewModel.dynamicSlots.isEmpty
+            || !viewModel.fallbackCards.isEmpty
+    }
+
     @ViewBuilder
     private var spacesListContent: some View {
         if viewModel.isLoading && viewModel.spaces.isEmpty {
-            ToneCard {
-                HStack(spacing: ToneTokens.Spacing.space3) {
-                    ToneSpinner(size: ToneTokens.TouchTargets.iconMd)
-                    Text("正在加载空间列表…")
-                        .toneFont(.sm, weight: .regular)
-                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
-                }
-            }
+            ToneSkeletonCard(lineCount: 2)
+            ToneSkeletonCard(lineCount: 2)
         } else if viewModel.spaces.isEmpty {
             ToneCard {
                 ToneEmptyState(
@@ -211,7 +319,7 @@ private struct SpacesContentView: View {
                                 if let desc = space.description, !desc.isEmpty {
                                     Text(desc)
                                         .toneFont(.caption, weight: .regular)
-                                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                                        .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                                         .lineLimit(2)
                                 }
                             }
@@ -229,9 +337,7 @@ private struct SpacesContentView: View {
             }
         }
 
-        if !viewModel.nativeWidgets.isEmpty
-            || !viewModel.dynamicSlots.isEmpty
-            || !viewModel.fallbackCards.isEmpty {
+        if hasSpaceExtensions {
             spaceExtensionsSection
         }
     }
@@ -245,6 +351,7 @@ private struct SpacesContentView: View {
             ToneIRActionFeedbackBanner(
                 isExecuting: viewModel.toneIRActionSession.isExecuting,
                 outcome: viewModel.toneIRActionSession.outcome,
+                exportedPayload: viewModel.toneIRActionSession.exportedPayload,
                 onOpenApproval: { approvalID in
                     viewModel.openApprovalDetail(approvalID)
                 },
@@ -298,14 +405,7 @@ private struct SpacesContentView: View {
     @ViewBuilder
     private var treeContent: some View {
         if viewModel.isLoading && viewModel.treeNodes.isEmpty {
-            ToneCard {
-                HStack(spacing: ToneTokens.Spacing.space3) {
-                    ToneSpinner(size: ToneTokens.TouchTargets.iconMd)
-                    Text("正在读取目录…")
-                        .toneFont(.sm, weight: .regular)
-                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
-                }
-            }
+            ToneSkeletonCard(lineCount: 4)
         } else if viewModel.treeNodes.isEmpty {
             ToneCard {
                 ToneEmptyState(
@@ -316,7 +416,7 @@ private struct SpacesContentView: View {
             }
         } else {
             ToneCard(padding: 0) {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(Array(viewModel.treeNodes.enumerated()), id: \.element.id) { index, node in
                         if index > 0 {
                             ToneDivider(subtle: true)
@@ -340,7 +440,7 @@ private struct SpacesContentView: View {
                                     if node.kind == .file {
                                         Text(HumanFormat.byteSize(node.sizeBytes))
                                             .toneFont(.xs, weight: .regular, monospacedDigits: true)
-                                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                                     }
                                 }
 
@@ -360,26 +460,23 @@ private struct SpacesContentView: View {
                 }
             }
         }
+
+        if hasSpaceExtensions {
+            spaceExtensionsSection
+        }
     }
 
     @ViewBuilder
     private var filePreviewContent: some View {
         if viewModel.isLoading {
-            ToneCard {
-                HStack(spacing: ToneTokens.Spacing.space3) {
-                    ToneSpinner(size: ToneTokens.TouchTargets.iconMd)
-                    Text("正在加载文档内容…")
-                        .toneFont(.sm, weight: .regular)
-                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
-                }
-            }
+            ToneSkeletonCard(lineCount: 5)
         } else if let media = viewModel.previewMedia {
             ToneCard {
                 VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
                     HStack(spacing: ToneTokens.Spacing.space2) {
                         Text(HumanFormat.byteSize(media.sizeBytes))
                             .toneFont(.xs, weight: .medium, monospacedDigits: true)
-                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                         if let mimeLabel = HumanFormat.mimeTypeLabel(media.mimeType) {
                             ToneBadge(mimeLabel, tone: .neutral)
                         }
@@ -403,7 +500,7 @@ private struct SpacesContentView: View {
                     HStack(spacing: ToneTokens.Spacing.space2) {
                         Text(HumanFormat.byteSize(meta.sizeBytes))
                             .toneFont(.xs, weight: .medium, monospacedDigits: true)
-                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                         if let mimeLabel = HumanFormat.mimeTypeLabel(meta.mimeType) {
                             ToneBadge(mimeLabel, tone: .neutral)
                         }
@@ -428,7 +525,7 @@ private struct SpacesContentView: View {
                     HStack(spacing: ToneTokens.Spacing.space2) {
                         Text(HumanFormat.byteSize(file.sizeBytes))
                             .toneFont(.xs, weight: .medium, monospacedDigits: true)
-                            .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
+                            .foregroundStyle(theme.colors.mutedInkColor(for: colorScheme, contrast: colorSchemeContrast))
                         if let mimeLabel = HumanFormat.mimeTypeLabel(file.mimeType) {
                             ToneBadge(mimeLabel, tone: .neutral)
                         }
@@ -446,6 +543,7 @@ private struct SpacesContentView: View {
                     } else if isMarkdownFile(file) {
                         ToneMarkdownView(
                             content: file.content,
+                            isLazy: true,
                             onLoadMedia: { reference in
                                 await viewModel.loadInlineMarkdownMedia(
                                     rawSource: reference.source,
@@ -456,12 +554,16 @@ private struct SpacesContentView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
                         Text(file.content)
-                            .toneFont(.base, weight: .regular)
+                            .toneFont(.code, weight: .regular)
                             .foregroundStyle(theme.colors.ink.color(for: colorScheme))
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
+            }
+
+            if hasSpaceExtensions {
+                spaceExtensionsSection
             }
         } else {
             ToneCard {
@@ -477,14 +579,7 @@ private struct SpacesContentView: View {
     @ViewBuilder
     private var searchContent: some View {
         if viewModel.isSearching {
-            ToneCard {
-                HStack(spacing: ToneTokens.Spacing.space3) {
-                    ToneSpinner(size: ToneTokens.TouchTargets.iconMd)
-                    Text("正在搜索工作区文档…")
-                        .toneFont(.sm, weight: .regular)
-                        .foregroundStyle(theme.colors.inkMuted.color(for: colorScheme))
-                }
-            }
+            ToneSkeletonCard(lineCount: 3)
         } else if viewModel.searchHits.isEmpty {
             ToneCard {
                 ToneEmptyState(
@@ -494,33 +589,36 @@ private struct SpacesContentView: View {
                 )
             }
         } else {
-            ForEach(viewModel.searchHits) { hit in
-                Button {
-                    Task { await viewModel.openSearchHit(hit) }
-                } label: {
-                    ToneCard {
-                        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
-                            HStack(spacing: ToneTokens.Spacing.space2) {
-                                Text(hit.title)
-                                    .toneFont(.base, weight: .semibold)
-                                    .foregroundStyle(theme.colors.ink.color(for: colorScheme))
-                                    .lineLimit(1)
-                                Spacer()
-                                if !hit.spaceSlug.isEmpty {
-                                    ToneBadge(hit.spaceSlug, tone: .neutral)
+            LazyVStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
+                ForEach(viewModel.searchHits) { hit in
+                    Button {
+                        Task { await viewModel.openSearchHit(hit) }
+                    } label: {
+                        ToneCard {
+                            VStack(alignment: .leading, spacing: ToneTokens.Spacing.space2) {
+                                HStack(spacing: ToneTokens.Spacing.space2) {
+                                    Text(hit.title)
+                                        .toneFont(.base, weight: .semibold)
+                                        .foregroundStyle(theme.colors.ink.color(for: colorScheme))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    let displayBadge = viewModel.spaceDisplayName(for: hit.spaceSlug)
+                                    if !displayBadge.isEmpty {
+                                        ToneBadge(displayBadge, tone: .neutral)
+                                    }
                                 }
-                            }
 
-                            if !hit.snippet.isEmpty {
-                                Text(hit.snippet)
-                                    .toneFont(.caption, weight: .regular)
-                                    .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
-                                    .lineLimit(3)
+                                if !hit.snippet.isEmpty {
+                                    Text(hit.snippet)
+                                        .toneFont(.caption, weight: .regular)
+                                        .foregroundStyle(theme.colors.inkSecondary.color(for: colorScheme))
+                                        .lineLimit(3)
+                                }
                             }
                         }
                     }
+                    .buttonStyle(TonePressButtonStyle(pressedScale: ToneMotion.pressScaleCard))
                 }
-                .buttonStyle(TonePressButtonStyle(pressedScale: ToneMotion.pressScaleCard))
             }
         }
     }
