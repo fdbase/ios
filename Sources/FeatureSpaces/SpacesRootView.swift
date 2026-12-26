@@ -198,7 +198,7 @@ private struct SpacesContentView: View {
             }
 
             ScrollView {
-                VStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
+                LazyVStack(alignment: .leading, spacing: ToneTokens.Spacing.space4) {
                     if viewModel.isOffline {
                         let isOfflineSearchBanner = targetPane == .search && viewModel.isShowingOfflineSearchResults
                         ToneInlineBanner(
@@ -346,7 +346,7 @@ private struct SpacesContentView: View {
     }
 
     private var spaceExtensionsSection: some View {
-        VStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
+        LazyVStack(alignment: .leading, spacing: ToneTokens.Spacing.space3) {
             Text("扩展功能")
                 .toneFont(.lg, weight: .semibold)
                 .foregroundStyle(theme.colors.ink.color(for: colorScheme))

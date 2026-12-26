@@ -818,4 +818,48 @@ struct FDBCoreContractsTests {
                 == .ontology(spaceSlug: "supply", namespace: "procurement", objectType: "purchase_order", objectID: "po_101")
         )
     }
+
+    @Test("MobileFallbackMode.fromWire maps bare tone_ir and tone_ir_compact without falling back to hide")
+    func mobileFallbackModeMapsBareToneIRAndCompact() throws {
+        #expect(MobileFallbackMode.fromWire("tone_ir") == .toneIRCompact)
+        #expect(MobileFallbackMode.fromWire("  TONE_IR  ") == .toneIRCompact)
+        #expect(MobileFallbackMode.fromWire("tone_ir_compact") == .toneIRCompact)
+        #expect(MobileFallbackMode.fromWire(" TONE_IR_COMPACT ") == .toneIRCompact)
+        #expect(MobileFallbackMode.fromWire("summary_card") == .summaryCard)
+        #expect(MobileFallbackMode.fromWire("link") == .link)
+        #expect(MobileFallbackMode.fromWire("hide") == .hide)
+        #expect(MobileFallbackMode.fromWire("hidden") == .hide)
+        #expect(MobileFallbackMode.fromWire("unknown_future_mode") == .hide)
+        #expect(MobileFallbackMode.fromWire(nil) == .hide)
+
+        let bareShorthand = try decoder.decode(MobileFallbackPolicy.self, from: Data("\"tone_ir\"".utf8))
+        #expect(bareShorthand.mode == .toneIRCompact)
+
+        let compactShorthand = try decoder.decode(MobileFallbackPolicy.self, from: Data("\"tone_ir_compact\"".utf8))
+        #expect(compactShorthand.mode == .toneIRCompact)
+
+        let bareObject = try decoder.decode(
+            MobileFallbackPolicy.self,
+            from: Data(#"{"mode":"tone_ir","title_zh":"原生摘要"}"#.utf8)
+        )
+        #expect(bareObject.mode == .toneIRCompact)
+        #expect(bareObject.titleZh == "原生摘要")
+
+        let slotJSON = """
+        {
+          "id": "ext_pm_overview",
+          "slot": "nav.workspace",
+          "extension": "ext-pm",
+          "title": "Projects",
+          "render_tier": "l2_iframe",
+          "entry_url": "/apps/ext-pm/",
+          "meta": {
+            "platforms": ["web", "desktop"],
+            "mobile_fallback": "tone_ir"
+          }
+        }
+        """
+        let decodedSlot = try decoder.decode(UIManifestSlot.self, from: Data(slotJSON.utf8))
+        #expect(decodedSlot.meta?.mobileFallback?.mode == .toneIRCompact)
+    }
 }

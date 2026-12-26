@@ -1570,6 +1570,225 @@ public struct OntologyQueryObjectsRequest: Sendable, Codable, Equatable, Hashabl
     }
 }
 
+public struct OntologyAggregateSpec: Sendable, Codable, Equatable, Hashable {
+    public let alias: String
+    public let op: String
+    public let property: String?
+
+    public init(alias: String, op: String, property: String? = nil) {
+        self.alias = alias
+        self.op = op
+        self.property = property
+    }
+}
+
+/// Parsed canonical `ontology://<namespace>/<object_type>` (or `ontology://<space>/<namespace>/<object_type>`) URI.
+public struct OntologyObjectURI: Sendable, Equatable, Hashable {
+    public let spaceSlug: String?
+    public let namespace: String
+    public let objectType: String
+    public let rawURI: String
+
+    public init(spaceSlug: String? = nil, namespace: String, objectType: String) {
+        self.spaceSlug = spaceSlug
+        self.namespace = namespace
+        self.objectType = objectType
+        if let spaceSlug, !spaceSlug.isEmpty {
+            self.rawURI = "ontology://\(spaceSlug)/\(namespace)/\(objectType)"
+        } else {
+            self.rawURI = "ontology://\(namespace)/\(objectType)"
+        }
+    }
+
+    public static func parse(_ raw: String?) -> OntologyObjectURI? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        let lowerPrefix = "ontology://"
+        guard trimmed.lowercased().hasPrefix(lowerPrefix) else { return nil }
+        let remainder = String(trimmed.dropFirst(lowerPrefix.count))
+        let pathOnly = remainder.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first
+            .map(String.init) ?? remainder
+        let parts = pathOnly.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        if parts.count == 2 {
+            let ns = parts[0]
+            let obj = parts[1]
+            guard isValidIdent(ns), isValidIdent(obj) else { return nil }
+            return OntologyObjectURI(spaceSlug: nil, namespace: ns, objectType: obj)
+        }
+        if parts.count == 3 {
+            let space = parts[0]
+            let ns = parts[1]
+            let obj = parts[2]
+            guard isValidSpaceSlug(space), isValidIdent(ns), isValidIdent(obj) else { return nil }
+            return OntologyObjectURI(spaceSlug: space, namespace: ns, objectType: obj)
+        }
+        return nil
+    }
+
+    private static func isValidIdent(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= 64 else { return false }
+        for scalar in value.unicodeScalars {
+            let v = scalar.value
+            let isLetter = (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
+            let isDigit = v >= 0x30 && v <= 0x39
+            let isAllowedPunct = v == 0x5F || v == 0x2D
+            if !isLetter && !isDigit && !isAllowedPunct {
+                return false
+            }
+        }
+        return value != "." && value != ".."
+    }
+
+    private static func isValidSpaceSlug(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= 64 else { return false }
+        for scalar in value.unicodeScalars {
+            let v = scalar.value
+            let isLower = v >= 0x61 && v <= 0x7A
+            let isDigit = v >= 0x30 && v <= 0x39
+            let isAllowedPunct = v == 0x2D || v == 0x5F
+            if !isLower && !isDigit && !isAllowedPunct {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+public struct OntologyBatchQueryItem: Sendable, Codable, Equatable, Hashable {
+    public let key: String?
+    public let spaceSlug: String?
+    public let namespace: String
+    public let objectType: String
+    public let filters: [OntologyQueryFilter]
+    public let whereClause: [String: AnyJSONValue]?
+    public let sort: [OntologyQuerySort]
+    public let aggregates: [OntologyAggregateSpec]
+    public let limit: Int?
+    public let offset: Int?
+
+    public init(
+        key: String? = nil,
+        spaceSlug: String? = nil,
+        namespace: String,
+        objectType: String,
+        filters: [OntologyQueryFilter] = [],
+        whereClause: [String: AnyJSONValue]? = nil,
+        sort: [OntologyQuerySort] = [],
+        aggregates: [OntologyAggregateSpec] = [],
+        limit: Int? = nil,
+        offset: Int? = nil
+    ) {
+        self.key = key
+        self.spaceSlug = spaceSlug
+        self.namespace = namespace
+        self.objectType = objectType
+        self.filters = filters
+        self.whereClause = whereClause
+        self.sort = sort
+        self.aggregates = aggregates
+        self.limit = limit
+        self.offset = offset
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case key
+        case spaceSlug = "space_slug"
+        case namespace
+        case objectType = "object_type"
+        case filters
+        case whereClause = "where"
+        case sort
+        case aggregates
+        case limit
+        case offset
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(key, forKey: .key)
+        try container.encodeIfPresent(spaceSlug, forKey: .spaceSlug)
+        try container.encode(namespace, forKey: .namespace)
+        try container.encode(objectType, forKey: .objectType)
+        if !filters.isEmpty { try container.encode(filters, forKey: .filters) }
+        try container.encodeIfPresent(whereClause, forKey: .whereClause)
+        if !sort.isEmpty { try container.encode(sort, forKey: .sort) }
+        if !aggregates.isEmpty { try container.encode(aggregates, forKey: .aggregates) }
+        try container.encodeIfPresent(limit, forKey: .limit)
+        try container.encodeIfPresent(offset, forKey: .offset)
+    }
+}
+
+public struct OntologyBatchQueryRequest: Sendable, Codable, Equatable, Hashable {
+    public static let maxBatchQueryItems = 32
+
+    public let spaceSlug: String?
+    public let queries: [OntologyBatchQueryItem]
+
+    public init(spaceSlug: String? = nil, queries: [OntologyBatchQueryItem]) {
+        self.spaceSlug = spaceSlug
+        self.queries = queries
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case spaceSlug = "space_slug"
+        case queries
+    }
+}
+
+public struct OntologyBatchQueryItemResult: Sendable, Codable, Equatable, Hashable {
+    public let key: String?
+    public let index: Int
+    public let result: OntologyQueryObjectsResult?
+    public let error: String?
+    public let code: String?
+
+    public init(
+        key: String? = nil,
+        index: Int,
+        result: OntologyQueryObjectsResult? = nil,
+        error: String? = nil,
+        code: String? = nil
+    ) {
+        self.key = key
+        self.index = index
+        self.result = result
+        self.error = error
+        self.code = code
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case key
+        case index
+        case result
+        case error
+        case code
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        key = try container.decodeIfPresent(String.self, forKey: .key)
+        index = try container.decodeIfPresent(Int.self, forKey: .index) ?? 0
+        result = try container.decodeIfPresent(OntologyQueryObjectsResult.self, forKey: .result)
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+        code = try container.decodeIfPresent(String.self, forKey: .code)
+    }
+}
+
+public struct OntologyBatchQueryResult: Sendable, Codable, Equatable, Hashable {
+    public let results: [OntologyBatchQueryItemResult]
+
+    public init(results: [OntologyBatchQueryItemResult] = []) {
+        self.results = results
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        results = try container.decodeIfPresent([OntologyBatchQueryItemResult].self, forKey: .results) ?? []
+    }
+}
+
 public struct OntologyQueryObjectsResult: Sendable, Codable, Equatable, Hashable {
     public let ontologyURI: String
     public let namespace: String
@@ -1578,6 +1797,7 @@ public struct OntologyQueryObjectsResult: Sendable, Codable, Equatable, Hashable
     public let items: [OntologyObjectInstance]
     public let total: Int
     public let hasMore: Bool
+    public let aggregations: [String: AnyJSONValue]
 
     public init(
         ontologyURI: String = "",
@@ -1586,7 +1806,8 @@ public struct OntologyQueryObjectsResult: Sendable, Codable, Equatable, Hashable
         backingKind: String = "",
         items: [OntologyObjectInstance] = [],
         total: Int = 0,
-        hasMore: Bool = false
+        hasMore: Bool = false,
+        aggregations: [String: AnyJSONValue] = [:]
     ) {
         self.ontologyURI = ontologyURI
         self.namespace = namespace
@@ -1595,6 +1816,7 @@ public struct OntologyQueryObjectsResult: Sendable, Codable, Equatable, Hashable
         self.items = items
         self.total = total
         self.hasMore = hasMore
+        self.aggregations = aggregations
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1605,6 +1827,7 @@ public struct OntologyQueryObjectsResult: Sendable, Codable, Equatable, Hashable
         case items
         case total
         case hasMore = "has_more"
+        case aggregations
     }
 
     public init(from decoder: any Decoder) throws {
@@ -1616,6 +1839,7 @@ public struct OntologyQueryObjectsResult: Sendable, Codable, Equatable, Hashable
         items = try container.decodeIfPresent([OntologyObjectInstance].self, forKey: .items) ?? []
         total = try container.decodeIfPresent(Int.self, forKey: .total) ?? items.count
         hasMore = try container.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+        aggregations = try container.decodeIfPresent([String: AnyJSONValue].self, forKey: .aggregations) ?? [:]
     }
 }
 

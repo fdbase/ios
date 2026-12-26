@@ -32,6 +32,7 @@ public final class DynamicToneIRSlotController {
 
     public var state: DynamicToneIRSlotState = .idle
     public let actionSession: ToneIRActionSession
+    public let ontologyRuntime: ToneIROntologyRuntime
 
     private let endpoint: ServerEndpoint
     private let apiClient: any FDBAPIClientProtocol
@@ -76,6 +77,12 @@ public final class DynamicToneIRSlotController {
         self.actionSession = ToneIRActionSession(
             endpoint: endpoint,
             apiClient: apiClient,
+            locale: locale
+        )
+        self.ontologyRuntime = ToneIROntologyRuntime(
+            endpoint: endpoint,
+            apiClient: apiClient,
+            defaultSpaceSlugProvider: defaultSpaceSlug,
             locale: locale
         )
     }
@@ -160,6 +167,9 @@ public final class DynamicToneIRSlotController {
 
             if let doc = validatedDocument {
                 state = .loaded(document: doc, isRefreshing: false)
+                if ToneIROntologyRuntime.documentHasDynamicBindings(doc) {
+                    await ontologyRuntime.resolveBindings(for: doc, activeFilters: activeFilterQuery)
+                }
             }
         } catch {
             let presented = HumanError.present(anyError: error, locale: locale)
@@ -308,7 +318,8 @@ public struct DynamicToneIRSlotView: View {
 
                     ToneIRDocumentView(
                         document: document,
-                        callbacks: controller.makeCallbacks()
+                        callbacks: controller.makeCallbacks(),
+                        ontologyRuntime: controller.ontologyRuntime
                     )
                 }
 
@@ -330,7 +341,8 @@ public struct DynamicToneIRSlotView: View {
                 if let embedded = controller.staticEmbeddedFallbackDocument {
                     ToneIRDocumentView(
                         document: embedded,
-                        callbacks: controller.makeCallbacks()
+                        callbacks: controller.makeCallbacks(),
+                        ontologyRuntime: controller.ontologyRuntime
                     )
                 }
             }

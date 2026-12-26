@@ -132,39 +132,46 @@ public struct ToneIRBlockView: View {
 public struct ToneIRDocumentView: View {
     @Environment(\.toneTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.toneIROntologyRuntime) private var environmentOntologyRuntime
 
     private let document: ToneIRDocument
     private let prevalidated: ToneIRValidatedDocument?
     private let callbacks: ToneIRCallbacks
     private let validator: any ToneIRValidator
     private let surfaceStyleOverride: ToneIRSurfaceStyle?
+    private let ontologyRuntimeOverride: ToneIROntologyRuntime?
 
     public init(
         document: ToneIRDocument,
         callbacks: ToneIRCallbacks = ToneIRCallbacks(),
         validator: any ToneIRValidator = DefaultToneIRValidator.shared,
-        surfaceStyle: ToneIRSurfaceStyle? = nil
+        surfaceStyle: ToneIRSurfaceStyle? = nil,
+        ontologyRuntime: ToneIROntologyRuntime? = nil
     ) {
         self.document = document
         self.prevalidated = nil
         self.callbacks = callbacks
         self.validator = validator
         self.surfaceStyleOverride = surfaceStyle
+        self.ontologyRuntimeOverride = ontologyRuntime
     }
 
     public init(
         validatedDocument: ToneIRValidatedDocument,
         callbacks: ToneIRCallbacks = ToneIRCallbacks(),
-        surfaceStyle: ToneIRSurfaceStyle? = nil
+        surfaceStyle: ToneIRSurfaceStyle? = nil,
+        ontologyRuntime: ToneIROntologyRuntime? = nil
     ) {
         self.document = validatedDocument.document
         self.prevalidated = validatedDocument
         self.callbacks = callbacks
         self.validator = DefaultToneIRValidator.shared
         self.surfaceStyleOverride = surfaceStyle
+        self.ontologyRuntimeOverride = ontologyRuntime
     }
 
     public var body: some View {
+        let activeRuntime = ontologyRuntimeOverride ?? environmentOntologyRuntime
         let validationResult: ToneIRValidationResult = {
             if let prevalidated {
                 return .valid(blockCount: prevalidated.blockCount, maxDepth: prevalidated.maxDepth)
@@ -198,6 +205,14 @@ public struct ToneIRDocumentView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .toneIROntologyRuntime(activeRuntime)
+                .task(id: document) {
+                    guard let activeRuntime,
+                          ToneIROntologyRuntime.documentHasDynamicBindings(document) else {
+                        return
+                    }
+                    await activeRuntime.resolveBindings(for: document)
+                }
 
             case let .invalid(issues):
                 let diag = issues.map { "\($0.code) @ \($0.path): \($0.message)" }.joined(separator: "\n")

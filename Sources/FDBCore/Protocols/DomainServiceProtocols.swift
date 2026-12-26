@@ -307,6 +307,10 @@ public protocol OntologyClientProtocol: Sendable {
         namespace: String?,
         limit: Int?
     ) async throws -> [OntologyActionExecutionRecord]
+    func batchQueryOntologyObjects(
+        endpoint: ServerEndpoint,
+        request: OntologyBatchQueryRequest
+    ) async throws -> OntologyBatchQueryResult
 }
 
 public extension OntologyClientProtocol {
@@ -359,6 +363,14 @@ public extension OntologyClientProtocol {
     ) async throws -> [OntologyActionExecutionRecord] {
         _ = (endpoint, spaceSlug, namespace, limit)
         return []
+    }
+
+    func batchQueryOntologyObjects(
+        endpoint: ServerEndpoint,
+        request: OntologyBatchQueryRequest
+    ) async throws -> OntologyBatchQueryResult {
+        _ = (endpoint, request)
+        return OntologyBatchQueryResult(results: [])
     }
 }
 
