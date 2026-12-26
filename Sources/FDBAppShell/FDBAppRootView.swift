@@ -402,12 +402,17 @@ public final class FDBAppShellRouter {
         await transitionAfterServerEnded(endedServer, clearInMemorySPKIPins: false, using: container)
     }
 
-    /// Full user-initiated logout: evicts in-memory SPKI pins for the logged-out server and
-    /// transitions to any remaining authenticated workspace or Onboarding.
+    /// Full user-initiated logout: clears stored auth secrets, SQLite cache & ServerProfile
+    /// (idempotent when invoked after `SettingsViewModel.logout()`, and self-sufficient when
+    /// invoked directly from `VersionHardBlockView`), evicts SPKI pins for the logged-out server,
+    /// and transitions to any remaining authenticated workspace or Onboarding.
     public func handleLoggedOut(using container: AppContainer) async {
         guard let endedServer = activeServer else { return }
         await container.abortAndPurgeVoiceCapture(for: endedServer.id, reason: "logout")
         container.themePreferenceStore.saveCachedBrandSync(nil, for: endedServer.id)
+        try? await container.credentialVault.clearServer(endedServer.id)
+        try? await container.offlineCacheStore.clearServerCache(serverID: endedServer.id)
+        try? await container.offlineCacheStore.removeServerProfile(serverID: endedServer.id)
         await transitionAfterServerEnded(endedServer, clearInMemorySPKIPins: true, using: container)
     }
 

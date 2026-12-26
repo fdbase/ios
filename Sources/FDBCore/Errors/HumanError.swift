@@ -392,9 +392,9 @@ public enum HumanErrorPresenter: Sendable {
                 #"(?i)("(?:password|passwd|secret|token|access_token|refresh_token|api_key|apikey|authorization|cookie|private_key|client_secret|code_verifier|desktop_token|session_cookie)"\s*:\s*")(?!\[REDACTED)([^"]*)(")"#,
                 "$1[REDACTED]$3"
             ),
-            // 9. fdb://pair deep-link one-time pairing codes
+            // 9. fdb://pair deep-link one-time pairing codes (matches code= as first or subsequent query parameter)
             (
-                #"(?i)(fdb://pair\?[^\s#]*?[?&]code=)(?!\[REDACTED)[^&\s#]+"#,
+                #"(?i)(fdb://pair\?(?:[^\s#'"]*?&)?code=)(?!\[REDACTED)[^&\s#'"]+"#,
                 "$1[REDACTED]"
             ),
             // 10. HTTP Cookie headers & fdbase_session cookie values

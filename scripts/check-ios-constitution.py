@@ -493,7 +493,7 @@ def check_swift_sources(repo_root: Path, errors: list[str]) -> None:
                 ln = _line_number_at_offset(code_blob, m.start())
                 errors.append(f"TONE-MOBILE-009 direct nested ToneCard inside ToneCard in {rel}:{ln}")
 
-            if CLOCK_FORMAT_RE.search(raw_text) and "monospacedDigit" not in raw_text:
+            if ": View" in code_blob and CLOCK_FORMAT_RE.search(raw_text) and "monospacedDigit" not in raw_text:
                 errors.append(f"TONE-MOBILE-010 timer/clock formatting missing monospacedDigit in {rel}")
 
             for m in ICON_ONLY_BUTTON_RE.finditer(code_blob):

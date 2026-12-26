@@ -438,6 +438,7 @@ public actor AVAudioEngineVoiceProcessingAdapter: VoiceProcessingAudioInputProto
     private let enableHardwareEngine: Bool
     private let ringBuffer: SPSCAudioRingBuffer
     private var drainTask: Task<Void, Never>?
+    private var activeResampler: MonoAudioResampler?
     private var frameHandler: (@Sendable ([Float]) async -> Void)?
     private var isRunning: Bool = false
     private var targetSampleRate: Double = 16_000
@@ -595,6 +596,20 @@ public actor AVAudioEngineVoiceProcessingAdapter: VoiceProcessingAudioInputProto
     }
     #endif
 
+    /// Internal test seam staging unread hardware-rate samples into the SPSC ring buffer
+    /// with an active `MonoAudioResampler` so `teardownHardwareEngine()` residual tail resampling
+    /// can be deterministically verified on headless CI hosts without a physical mic.
+    func stageHardwareFramesForTesting(_ samples: [Float], hardwareSampleRate: Double) {
+        activeResampler = MonoAudioResampler(
+            sourceSampleRate: hardwareSampleRate,
+            targetSampleRate: targetSampleRate
+        )
+        _ = samples.withUnsafeBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return 0 }
+            return ringBuffer.write(base, count: samples.count)
+        }
+    }
+
     private func startDrainLoop(hardwareSampleRate: Double, targetRate: Double) {
         drainTask?.cancel()
         let spscRef = ringBuffer
@@ -603,6 +618,7 @@ public actor AVAudioEngineVoiceProcessingAdapter: VoiceProcessingAudioInputProto
             sourceSampleRate: hardwareSampleRate,
             targetSampleRate: targetRate
         )
+        activeResampler = resampler
         let chunkFrames = max(320, Int(hardwareSampleRate * 0.04))
 
         drainTask = Task {
@@ -621,10 +637,6 @@ public actor AVAudioEngineVoiceProcessingAdapter: VoiceProcessingAudioInputProto
     }
 
     private func teardownHardwareEngine() async {
-        let existingDrain = drainTask
-        drainTask = nil
-        existingDrain?.cancel()
-
         #if canImport(AVFoundation)
         if let box = engineBox {
             engineBox = nil
@@ -636,11 +648,23 @@ public actor AVAudioEngineVoiceProcessingAdapter: VoiceProcessingAudioInputProto
         }
         #endif
 
-        // Drain any residual samples remaining in the SPSC ring buffer before reset
+        if let existingDrain = drainTask {
+            drainTask = nil
+            existingDrain.cancel()
+            await existingDrain.value
+        }
+
+        let resampler = activeResampler
+        activeResampler = nil
+
+        // Drain any residual samples remaining in the SPSC ring buffer and resample to targetSampleRate before reset
         let remaining = ringBuffer.read(maxCount: ringBuffer.capacity)
         ringBuffer.reset()
         if !remaining.isEmpty, let handler = frameHandler {
-            await handler(remaining)
+            let convertedTail = resampler?.convert(monoSamples: remaining) ?? remaining
+            if !convertedTail.isEmpty {
+                await handler(convertedTail)
+            }
         }
     }
 }

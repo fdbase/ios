@@ -531,4 +531,39 @@ struct FDBAppShellTests {
         #expect(creds?.bearerToken == nil)
         #expect(creds?.spkiPins == [pin])
     }
+
+    @MainActor
+    @Test("Direct handleLoggedOut (VersionHardBlockView sign-out) wipes auth secrets, ServerProfile, cache, and SPKI pins so restoreSession never auto-restores")
+    func directHandleLoggedOutPurgesSecretsAndProfilePreventingPinlessRestore() async throws {
+        let (container, vault, _, cache, _) = makeTestContainer(tempDirName: "direct_hardblock_logout")
+        defer { Task { await cache.closeAll() } }
+
+        let server = ServerProfile(id: "srv_blocked", name: "旧版节点", baseURL: "https://blocked.example.com", isActive: true)
+        let pin = "sha256/EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE="
+        try await cache.upsertServerProfile(server)
+        try await vault.saveCredentials(
+            ServerCredentials(bearerToken: "fdb_blocked_tok", sessionCookie: "fdbase_session=s1", spkiPins: [pin]),
+            for: server.id
+        )
+
+        let router = FDBAppShellRouter()
+        await router.restoreSession(using: container)
+        #expect(router.activeServer?.id == server.id)
+
+        // Simulate VersionHardBlockView "退出当前工作区" calling handleLoggedOut directly without SettingsViewModel.logout()
+        await router.handleLoggedOut(using: container)
+        #expect(router.activeServer == nil)
+
+        let remainingCreds = try await vault.readCredentials(for: server.id)
+        #expect(remainingCreds?.hasAuthSecret != true)
+        let remainingPins = remainingCreds?.spkiPins ?? []
+        #expect(remainingPins.isEmpty)
+        let remainingProfiles = try await cache.listServerProfiles()
+        #expect(!remainingProfiles.contains(where: { $0.id == server.id }))
+
+        // Cold launch must NOT auto-restore the signed-out server
+        let relaunchedRouter = FDBAppShellRouter()
+        await relaunchedRouter.restoreSession(using: container)
+        #expect(relaunchedRouter.activeServer == nil)
+    }
 }

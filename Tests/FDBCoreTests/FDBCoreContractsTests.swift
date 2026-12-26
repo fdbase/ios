@@ -630,12 +630,22 @@ struct FDBCoreContractsTests {
         }
 
         // Additional iOS sandbox container path, Cookie header, and fdb://pair one-time code checks
+        // (both code= after origin= AND code= as the very first query item, plus quoted URIs)
         let iosExtra = "path=/var/mobile/Containers/Data/Application/12345678-ABCD-1234-ABCD-1234567890AB/Documents/db.sqlite "
-            + "link=fdb://pair?origin=https%3A%2F%2Fbox.example.com&code=PAIR-ONE-TIME-777\n"
+            + "link1=fdb://pair?origin=https%3A%2F%2Fbox.example.com&code=PAIR-ONE-TIME-777 "
+            + "link2=fdb://pair?code=PAIR-FIRST-111&origin=https%3A%2F%2Fbox.example.com "
+            + "quoted1=\"fdb://pair?code=PAIR-QUOTED-222\" "
+            + "quoted2='fdb://pair?origin=https%3A%2F%2Fbox.example.com&code=PAIR-QUOTED-333'\n"
             + "Cookie: fdbase_session=sess_cookie_999; theme=dark"
         let redactedExtra = HumanErrorPresenter.redactDiagnostic(iosExtra)
         #expect(!redactedExtra.contains("12345678-ABCD"))
         #expect(!redactedExtra.contains("PAIR-ONE-TIME-777"))
+        #expect(!redactedExtra.contains("PAIR-FIRST-111"))
+        #expect(!redactedExtra.contains("PAIR-QUOTED-222"))
+        #expect(!redactedExtra.contains("PAIR-QUOTED-333"))
+        #expect(redactedExtra.contains("link2=fdb://pair?code=[REDACTED]&origin=https%3A%2F%2Fbox.example.com"))
+        #expect(redactedExtra.contains("quoted1=\"fdb://pair?code=[REDACTED]\""))
+        #expect(redactedExtra.contains("quoted2='fdb://pair?origin=https%3A%2F%2Fbox.example.com&code=[REDACTED]'"))
         #expect(!redactedExtra.contains("sess_cookie_999"))
         #expect(redactedExtra.contains("/var/mobile/Containers/[REDACTED]/Documents/db.sqlite"))
 

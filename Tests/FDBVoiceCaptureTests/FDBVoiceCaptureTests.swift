@@ -1,6 +1,6 @@
 import CryptoKit
 import FDBCore
-import FDBVoiceCapture
+@testable import FDBVoiceCapture
 import Foundation
 import Testing
 
@@ -1260,5 +1260,44 @@ struct CaptureSessionSyncClientTests {
         } catch {
             Issue.record("Unexpected error type: \(error)")
         }
+    }
+
+    @Test("teardownHardwareEngine resamples residual 48kHz SPSC tail frames to 16kHz before delivering")
+    func teardownHardwareEngineResamplesResidualTailFrames() async throws {
+        actor FrameSink {
+            var chunks: [[Float]] = []
+            func append(_ frames: [Float]) {
+                chunks.append(frames)
+            }
+            func allSamples() -> [Float] {
+                chunks.flatMap { $0 }
+            }
+        }
+
+        let sink = FrameSink()
+        let adapter = AVAudioEngineVoiceProcessingAdapter(enableHardwareEngine: false)
+        await adapter.setCapturedFrameHandler { frames in
+            await sink.append(frames)
+        }
+        _ = try await adapter.startCapture(
+            sampleRate: 16_000,
+            enableVoiceProcessing: true,
+            mode: .voiceChat
+        )
+
+        // Stage 4,800 frames (100 ms at 48 kHz) of 440 Hz tone in the SPSC ring buffer
+        let hwRate = 48_000.0
+        let hwTail = (0..<4_800).map { i in
+            Float(0.4 * sin(2.0 * Double.pi * 440.0 * Double(i) / hwRate))
+        }
+        await adapter.stageHardwareFramesForTesting(hwTail, hardwareSampleRate: hwRate)
+
+        // stopCapture() invokes teardownHardwareEngine(), which MUST resample 4,800 @ 48kHz -> ~1,600 @ 16kHz
+        await adapter.stopCapture()
+
+        let delivered = await sink.allSamples()
+        #expect(delivered.count >= 1_550 && delivered.count <= 1_650)
+        let peak = delivered.map { abs($0) }.max() ?? 0
+        #expect(peak > 0.15)
     }
 }
